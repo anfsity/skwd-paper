@@ -1,3 +1,14 @@
+fn exit_immediately(code: i32) -> ! {
+    #[cfg(unix)]
+    unsafe {
+        libc::_exit(code)
+    }
+    #[cfg(not(unix))]
+    {
+        std::process::exit(code)
+    }
+}
+
 pub fn spawn_stdin_line_reader<F>(tag: &'static str, mut on_line: F)
 where
     F: FnMut(&str) + Send + 'static,
@@ -13,7 +24,7 @@ where
             match handle.read_line(&mut line) {
                 Ok(0) => {
                     let _ = writeln!(std::io::stderr(), "{tag}: stdin closed, exiting");
-                    unsafe { libc::_exit(0) };
+                    exit_immediately(0);
                 }
                 Ok(_) => {
                     let trimmed = line.trim();
@@ -23,7 +34,7 @@ where
                 }
                 Err(error) => {
                     let _ = writeln!(std::io::stderr(), "{tag}: stdin read error: {error}");
-                    unsafe { libc::_exit(0) };
+                    exit_immediately(0);
                 }
             }
         }
