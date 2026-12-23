@@ -8,9 +8,11 @@ authors.workspace = true
 description = "Font shaping and glyph rasterisation shared by Paper renderers"
 
 [dependencies]
-swash = "0.2.10"
-freetype-sys = "0.20.1"
+swash = { version = "0.2.10", features = ["scale"] }
 read-fonts = "0.35"
+
+[target.'cfg(not(windows))'.dependencies]
+freetype-sys = "0.20.1"
 
 [lints]
 workspace = true
