@@ -17,7 +17,7 @@ impl RotatingWriter {
         }
         let mut lock_path = path.as_os_str().to_owned();
         lock_path.push(".lock");
-        let lock = open_append(Path::new(&lock_path))?;
+        let lock = open_lock(Path::new(&lock_path))?;
         Ok(Self { path, lock })
     }
 
@@ -72,6 +72,19 @@ fn generation(path: &Path, index: usize) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(format!(".{index}"));
     PathBuf::from(name)
+}
+
+fn open_lock(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.create(true).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(path)?;
+    crate::files::secure_mode(path, 0o600);
+    Ok(file)
 }
 
 fn open_append(path: &Path) -> io::Result<File> {
