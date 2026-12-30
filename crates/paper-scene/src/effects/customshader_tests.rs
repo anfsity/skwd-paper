@@ -30,12 +30,12 @@ fn choices_switch_reset() {
     let project = project();
     let defaults = super::super::parse_properties(&project);
     assert_eq!(selected(&project, &defaults).unwrap()["style"], "red");
-    let green = Properties::from([("style".into(), vec![1.0])]);
+    let green = Properties::from([("style".into(), vec![1.0].into())]);
     assert_eq!(selected(&project, &green).unwrap()["style"], "green");
     assert!(change(&project, &defaults, &green) == Change::Reload);
     assert!(change(&project, &green, &Properties::new()) == Change::Reload);
     assert!(change(&project, &defaults, &Properties::new()) == Change::Unchanged);
-    assert!(selected(&project, &Properties::from([("style".into(), vec![9.0])])).is_err());
+    assert!(selected(&project, &Properties::from([("style".into(), vec![9.0].into())])).is_err());
 }
 
 #[test]
@@ -61,8 +61,8 @@ fn shader_rejection_recovers() {
     for (index, expected) in
         [(0.0, Some("red")), (2.0, None), (1.0, Some("green")), (0.0, Some("red"))]
     {
-        let assets = Assets::discover(Some("/nonexistent"))
-            .with_properties(Properties::from([("style".into(), vec![index])]))
+        let assets = Assets::new(None)
+            .with_properties(Properties::from([("style".into(), vec![index].into())]))
             .with_custom_shaders(&project)
             .unwrap();
         let model = crate::model::load_with(&package, &assets);
@@ -87,7 +87,7 @@ fn hidden_shader_rejected() {
         ("materials/test.json", br#"{"passes":[{"shader":{"user":"style"}}]}"#),
     ])).unwrap();
     let project = project();
-    let assets = Assets::discover(None)
+    let assets = Assets::new(None)
         .with_properties(super::super::parse_properties(&project))
         .with_custom_shaders(&project)
         .unwrap();

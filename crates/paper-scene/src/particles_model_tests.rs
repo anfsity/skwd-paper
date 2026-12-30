@@ -214,8 +214,7 @@ fn load_scene(
         files.push(("particles/child.json", child.as_bytes()));
     }
     let package = crate::pkg::Package::parse(crate::tests::build_pkg(&files)).unwrap();
-    crate::model::load_with(&package, &crate::effects::Assets::discover(Some("/nonexistent")))
-        .unwrap()
+    crate::model::load_with(&package, &crate::effects::Assets::new(None)).unwrap()
 }
 
 #[test]

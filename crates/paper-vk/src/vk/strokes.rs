@@ -188,6 +188,7 @@ impl DrawingStrokes {
                     render_pass: self.render_pass,
                     extent: self.extent,
                     vertex: Some(&input),
+                    depth: None,
                 },
             )
         }

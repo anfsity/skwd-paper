@@ -13,6 +13,8 @@ fn bone(parent: Option<u16>, bind: Transform) -> Bone {
     }
 }
 
+const ONE_BONE: Tracks = Tracks { bones: 1, attachments: 0, weights: 0 };
+
 pub(crate) fn fixture() -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(MAGIC_23);
@@ -237,8 +239,9 @@ fn degenerate_bind_pose() {
         masks: masks::Masks::default(),
         skipped_draw_order: false,
         skipped_constraints: 0,
-        skipped_morphs: false,
+        skinned_shapes: Vec::new(),
         springs: Vec::new(),
+        ik: None,
         spatial: false,
         native_bind_inverse: vec![None],
         bind_inverse,
@@ -661,10 +664,10 @@ fn old_track_mask() {
     bytes[9..13].copy_from_slice(&end.to_le_bytes());
     let track = find(&bytes, b"move\0loop\0").unwrap() + 10 + 16;
     bytes[track..track + 4].copy_from_slice(&1_u32.to_le_bytes());
-    let clips = parse_animations(&bytes, 0, 1, 1, false).unwrap();
+    let clips = parse_animations(&bytes, 0, ONE_BONE, 1, false).unwrap();
     assert_eq!(clips[0].disabled, Some(vec![true]));
     bytes[track..track + 4].copy_from_slice(&2_u32.to_le_bytes());
-    assert!(parse_animations(&bytes, 0, 1, 1, false).is_err());
+    assert!(parse_animations(&bytes, 0, ONE_BONE, 1, false).is_err());
 }
 
 #[test]
@@ -793,7 +796,7 @@ fn constraints_each_version() {
             (r#"{"se":false}"#, 0),
             (r#"{"se":"true","ge":true}"#, 0),
             (r#"{"se":true,"r":true}"#, 1),
-            (r#"{"ik":true}"#, 1),
+            (r#"{"ik":true}"#, 0),
             ("{", 1),
         ] {
             let mut bytes = fixture();
@@ -985,6 +988,10 @@ fn packaged(
     .unwrap()
 }
 
+fn gpu_assets() -> crate::effects::Assets {
+    crate::effects::Assets::new(None).with_hlsl(|| true)
+}
+
 fn authored_scene() -> serde_json::Value {
     serde_json::json!({"general":{"orthogonalprojection":{"width":3840,"height":2160}},
         "objects":[{"id":1,"image":"models/image.json","size":"32 32","origin":"1920 1080 0",
@@ -997,7 +1004,7 @@ const AUTHORED_VERTEX: &str = "#if SKINNING\nuniform mat4x3 g_Bones[BONECOUNT];\
 #[test]
 fn authored_loader_ownership() {
     let package = authored_package(&authored_scene(), &serde_json::json!({}), AUTHORED_VERTEX);
-    let assets = crate::effects::Assets::discover(Some("/nonexistent"));
+    let assets = gpu_assets();
     let model = crate::model::load_with(&package, &assets).unwrap();
     assert!(model.skipped.is_empty(), "{:?}", model.skipped);
     let layer = &model.layers[0];
@@ -1007,7 +1014,7 @@ fn authored_loader_ownership() {
     assert!(puppet.mesh.indices.is_empty());
     assert_eq!(skin.vertices.len(), puppet.mesh.vertices.len() * 80);
     assert_eq!(skin.indices, [0, 1, 2]);
-    assert_eq!(skin.palette.uniform, "g_Bones[BONECOUNT]");
+    assert_eq!(skin.palette.uniform.as_deref(), Some("g_Bones[BONECOUNT]"));
     let [Some(BonePose::Spatial(matrix))] = skin.palette.bones.as_ref() else {
         panic!("spatial palette");
     };
@@ -1023,7 +1030,7 @@ fn authored_loader_ownership() {
 
 #[test]
 fn authored_material_keyframes() {
-    let assets = crate::effects::Assets::discover(Some("/nonexistent"));
+    let assets = gpu_assets();
     for parented in [false, true] {
         let mut scene = authored_scene();
         let origin = serde_json::json!({"value":"1920 1080 0","animation":{
@@ -1054,11 +1061,11 @@ fn authored_material_keyframes() {
 
 #[test]
 fn authored_loader_rejections() {
-    let assets = crate::effects::Assets::discover(Some("/nonexistent"));
+    let assets = gpu_assets();
     let original = authored_scene();
     for (pointer, value) in [
         ("/objects/0/animationlayers/0/rate", serde_json::json!(-1)),
-        ("/objects/0/animationlayers/0/blend", serde_json::json!(2)),
+        ("/objects/0/animationlayers/0/blend", serde_json::json!(-1)),
         ("/objects/0/animationlayers/0/animation", serde_json::json!(99)),
         ("/objects/0/origin", serde_json::json!("nan 0 0")),
     ] {
@@ -1123,13 +1130,13 @@ fn frozen_palette_rejections() {
 #[test]
 fn dormant_fog_selector() {
     let vertex = format!("// [COMBO] {{\"combo\":\"FOG\",\"default\":1}}\n{AUTHORED_VERTEX}");
-    let assets = crate::effects::Assets::discover(Some("/nonexistent"));
+    let assets = gpu_assets();
     for enabled in [false, true] {
         let mut scene = authored_scene();
         scene["general"]["fogdistance"] = serde_json::json!(enabled);
         let package = authored_package(&scene, &serde_json::json!({}), &vertex);
         let model = crate::model::load_with(&package, &assets).unwrap();
-        assert_eq!(model.skipped.is_empty(), !enabled, "{:?}", model.skipped);
+        assert!(model.skipped.is_empty(), "{enabled}: {:?}", model.skipped);
     }
 }
 
@@ -1139,8 +1146,9 @@ fn shipped_puppet_loader() {
     let path = std::env::var_os("SKWD_PUPPET_SCENE_FIXTURE").expect("authored fixture path");
     let assets = std::env::var("SKWD_PUPPET_ASSET_ROOT").expect("authored assets path");
     let package = crate::pkg::Package::parse(std::fs::read(path).unwrap()).unwrap();
-    let model = crate::model::load_with(&package, &crate::effects::Assets::discover(Some(&assets)))
-        .unwrap();
+    let model =
+        crate::model::load_with(&package, &crate::effects::Assets::discover(Some(&assets), None))
+            .unwrap();
     assert!(model.skipped.is_empty(), "{:?}", model.skipped);
     assert_eq!(model.layers.len(), 1);
     assert_eq!(
@@ -1152,7 +1160,7 @@ fn shipped_puppet_loader() {
 
 #[test]
 fn authored_palette_keys() {
-    let assets = crate::effects::Assets::discover(Some("/nonexistent"));
+    let assets = gpu_assets();
     for count in ["1", "BONECOUNT"] {
         let source = AUTHORED_VERTEX.replace("[BONECOUNT]", &format!("[{count}]"));
         let package = authored_package(&authored_scene(), &serde_json::json!({}), &source);
@@ -1160,12 +1168,13 @@ fn authored_palette_keys() {
         assert!(model.skipped.is_empty(), "{:?}", model.skipped);
         let material = model.layers[0].material.as_ref().unwrap();
         let palette = &material.skin.as_ref().unwrap().palette;
-        assert_eq!(palette.uniform, format!("g_Bones[{count}]"));
+        let name = palette.uniform.clone().unwrap();
+        assert_eq!(name, format!("g_Bones[{count}]"));
         let [Some(BonePose::Spatial(matrix))] = palette.bones.as_ref() else {
             panic!("spatial palette");
         };
         let meta = crate::effects::PassMeta::of(&material.pass);
-        let values = std::collections::BTreeMap::from([(palette.uniform.clone(), matrix.to_vec())]);
+        let values = std::collections::BTreeMap::from([(name.clone(), matrix.to_vec())]);
         let bytes = meta.uniform_bytes_with(
             crate::effects::FrameClock::default(),
             None,
@@ -1176,13 +1185,8 @@ fn authored_palette_keys() {
             &values,
             true,
         );
-        let uniform = material
-            .pass
-            .vertex
-            .uniforms
-            .iter()
-            .find(|uniform| uniform.name == palette.uniform)
-            .unwrap();
+        let uniform =
+            material.pass.vertex.uniforms.iter().find(|uniform| uniform.name == name).unwrap();
         let expected: Vec<_> = matrix.iter().flat_map(|value| value.to_ne_bytes()).collect();
         assert_eq!(&bytes[uniform.offset..uniform.offset + 64], expected);
     }
@@ -1190,7 +1194,7 @@ fn authored_palette_keys() {
 
 #[test]
 fn authored_interface_rejections() {
-    let assets = crate::effects::Assets::discover(Some("/nonexistent"));
+    let assets = crate::effects::Assets::new(None);
     for declaration in [
         "attribute vec3 a_Position;",
         "attribute uvec4 a_BlendIndices;",
@@ -1219,15 +1223,15 @@ fn authored_interface_rejections() {
 
 #[test]
 fn authored_bound_parameters() {
-    let mut assets = crate::effects::Assets::discover(Some("/nonexistent"));
+    let mut assets = gpu_assets();
     let mut scene = authored_scene();
     scene["objects"][0]["animationlayers"][0]["rate"] =
         serde_json::json!({"user":"rate","value":0});
     scene["objects"][0]["animationlayers"][0]["blend"] =
         serde_json::json!({"user":"blend","value":1});
-    for (rate, blend, admitted) in [(0.0, 1.0, true), (-1.0, 1.0, false), (0.0, 2.0, false)] {
-        assets.properties.insert("rate".into(), vec![rate]);
-        assets.properties.insert("blend".into(), vec![blend]);
+    for (rate, blend, admitted) in [(0.0, 1.0, true), (-1.0, 1.0, false), (0.0, -1.0, false)] {
+        assets.properties.insert("rate".into(), vec![rate].into());
+        assets.properties.insert("blend".into(), vec![blend].into());
         let package = authored_package(&scene, &serde_json::json!({}), AUTHORED_VERTEX);
         let model = crate::model::load_with(&package, &assets).unwrap();
         assert_eq!(model.skipped.is_empty(), admitted, "{:?}", model.skipped);
@@ -1236,7 +1240,7 @@ fn authored_bound_parameters() {
 
 #[test]
 fn authored_animation_ids() {
-    let mut assets = crate::effects::Assets::discover(Some("/nonexistent"));
+    let mut assets = gpu_assets();
     let mut scene = authored_scene();
     for raw in [
         serde_json::json!(1.5),
@@ -1254,7 +1258,7 @@ fn authored_animation_ids() {
     scene["objects"][0]["animationlayers"][0]["animation"] =
         serde_json::json!({"user":"clip","value":1});
     for value in [1.0, 1.5, -0.5, f32::NAN, f32::INFINITY] {
-        assets.properties.insert("clip".into(), vec![value]);
+        assets.properties.insert("clip".into(), vec![value].into());
         let package = authored_package(&scene, &serde_json::json!({}), AUTHORED_VERTEX);
         let model = crate::model::load_with(&package, &assets).unwrap();
         assert_eq!(model.skipped.is_empty(), value == 1.0, "{value}");
@@ -1291,7 +1295,7 @@ fn frozen_planar_palette() {
 
 #[test]
 fn authored_planar_loader() {
-    let assets = crate::effects::Assets::discover(Some("/nonexistent"));
+    let assets = gpu_assets();
     for rate in [0.0, 1.0] {
         let mut scene = authored_scene();
         scene["objects"][0]["animationlayers"][0]["rate"] = serde_json::json!(rate);
@@ -1354,6 +1358,8 @@ fn layered_spatial_palette() {
         duration: 2,
         mirror: false,
         tracks: vertical,
+        handles: Vec::new(),
+        weights: Vec::new(),
         spatial: true,
         disabled: None,
         events: Vec::new(),
@@ -1390,7 +1396,7 @@ fn authored_script_playback() {
     scene["objects"][0]["alpha"] = serde_json::json!({"value":1,"script":
         "export function init(){thisLayer.getAnimationLayer('move').setFrame(1);}"});
     let package = authored_package(&scene, &serde_json::json!({}), AUTHORED_VERTEX);
-    let assets = crate::effects::Assets::discover(Some("/nonexistent"));
+    let assets = gpu_assets();
     let model = crate::model::load_with(&package, &assets).unwrap();
     assert!(model.skipped.is_empty(), "{:?}", model.skipped);
     let host = model.scripts.as_ref().unwrap();
@@ -1538,7 +1544,7 @@ pub(crate) fn hierarchy_fixture() -> Mesh {
 
 #[test]
 fn spatial_image_admission() {
-    let assets = crate::effects::Assets::discover(Some("/nonexistent"));
+    let assets = gpu_assets();
     for angles in ["0.5 0 0", "0 0.5 0", "0.25 -0.5 0.125"] {
         let mut scene = authored_scene();
         scene["objects"][0]["angles"] = serde_json::json!(angles);
@@ -1588,8 +1594,8 @@ fn translation_constraint_parser() {
         (None, true),
         (Some("r"), false),
         (Some("re"), true),
-        (Some("ik"), false),
-        (Some("ikce"), false),
+        (Some("ik"), true),
+        (Some("ikce"), true),
         (Some("ge"), false),
         (Some("lt"), true),
         (Some("la"), true),
@@ -1607,7 +1613,7 @@ fn translation_constraint_parser() {
 
 #[test]
 fn authored_rest_material() {
-    let assets = crate::effects::Assets::discover(Some("/nonexistent"));
+    let assets = gpu_assets();
     for hidden in [false, true] {
         let mut scene = authored_scene();
         if hidden {
@@ -1814,7 +1820,7 @@ fn clip_versions_parse() {
         [("MDLA0002", 0), ("MDLA0003", 5), ("MDLA0004", 6), ("MDLA0005", 30), ("MDLA0006", 31)]
     {
         let bytes = animation_section(magic, tail);
-        let animations = parse_animations(&bytes, 0, 1, 1, false).unwrap();
+        let animations = parse_animations(&bytes, 0, ONE_BONE, 1, false).unwrap();
         assert_eq!(animations.len(), 1, "{magic}");
         assert_eq!(animations[0].events.len(), 1, "{magic}");
     }
@@ -1860,7 +1866,7 @@ fn plain_package(
 #[test]
 #[ignore = "requires Wallpaper Engine assets"]
 fn fallback_cull_carried() {
-    let assets = crate::effects::Assets::discover(Some("/nonexistent"));
+    let assets = crate::effects::Assets::new(None);
     for (scale, cull) in [("1 1 1", "normal"), ("-1 1 1", "normal"), ("1 1 1", "nocull")] {
         let pass = serde_json::json!({"shader":"genericimage4","textures":["a"],"cullmode":cull});
         for reject in [Reject::None, Reject::Layer, Reject::Scene] {
@@ -1882,7 +1888,7 @@ fn fallback_cull_carried() {
 #[test]
 #[ignore = "requires Wallpaper Engine assets"]
 fn puppet_shaders_plain() {
-    let assets = crate::effects::Assets::discover(Some("/nonexistent"));
+    let assets = crate::effects::Assets::new(None);
     for pass in [
         serde_json::json!({"shader":"genericimage3","textures":["a"],"combos":{"VERSION":2}}),
         serde_json::json!({"shader":"genericimage4","textures":["a"],"combos":{"LIGHTING":0}}),
@@ -1909,7 +1915,7 @@ fn json_combo(name: &str) -> serde_json::Value {
 
 #[test]
 fn lit_matrices_admitted() {
-    let assets = crate::effects::Assets::discover(Some("/nonexistent"));
+    let assets = gpu_assets();
     for declaration in [
         "uniform mat3 g_NormalModelMatrix;",
         "uniform mat3 g_AltNormalModelMatrix;",
@@ -1925,7 +1931,7 @@ fn lit_matrices_admitted() {
 
 #[test]
 fn lit_combos_admitted() {
-    let assets = crate::effects::Assets::discover(Some("/nonexistent"));
+    let assets = gpu_assets();
     for name in ["LIGHTING", "REFLECTION", "NORMALMAP", "PBRMASKS", "TEX1FORMAT"] {
         let package = authored_package(&authored_scene(), &json_combo(name), AUTHORED_VERTEX);
         let model = crate::model::load_with(&package, &assets).unwrap();
@@ -1934,8 +1940,19 @@ fn lit_combos_admitted() {
 }
 
 #[test]
+fn fogged_puppet_admitted() {
+    let mut scene = authored_scene();
+    scene["general"]["fogdistance"] = serde_json::json!(true);
+    scene["general"]["fogheight"] = serde_json::json!(true);
+    let package = authored_package(&scene, &json_combo("FOG"), AUTHORED_VERTEX);
+    let model = crate::model::load_with(&package, &gpu_assets()).unwrap();
+    assert!(model.skipped.is_empty(), "{:?}", model.skipped);
+    assert!(model.layers[0].material.as_ref().unwrap().skin.is_some());
+}
+
+#[test]
 fn lit_puppet_names_combo() {
-    let assets = crate::effects::Assets::discover(Some("/nonexistent"));
+    let assets = crate::effects::Assets::new(None);
     let package =
         authored_package(&authored_scene(), &json_combo("UNKNOWN_FEATURE"), AUTHORED_VERTEX);
     let model = crate::model::load_with(&package, &assets).unwrap();
@@ -1945,7 +1962,7 @@ fn lit_puppet_names_combo() {
 #[test]
 #[ignore = "requires Wallpaper Engine assets"]
 fn skinned_material_uncopyable() {
-    let assets = crate::effects::Assets::discover(Some("/nonexistent"));
+    let assets = crate::effects::Assets::new(None);
     let mut mdl = fixture();
     mdl[22..26].copy_from_slice(&alpha::ALPHA_FLAG.to_le_bytes());
     let pass = serde_json::json!({"shader":"genericimage4","textures":["a"]});
@@ -1959,7 +1976,7 @@ fn skinned_material_uncopyable() {
 #[test]
 #[ignore = "requires Wallpaper Engine assets"]
 fn alpha_puppet_fallback() {
-    let assets = crate::effects::Assets::discover(Some("/nonexistent"));
+    let assets = crate::effects::Assets::new(None);
     let mut mdl = fixture();
     mdl[22..26].copy_from_slice(&alpha::ALPHA_FLAG.to_le_bytes());
     let pass = serde_json::json!({"shader":"genericimage4","textures":["a"],"cullmode":"normal"});
@@ -1976,7 +1993,7 @@ fn alpha_puppet_fallback() {
 
 #[test]
 fn spring_owner_unsimulated() {
-    let assets = crate::effects::Assets::discover(Some("/nonexistent"));
+    let assets = crate::effects::Assets::new(None);
     let spring = serde_json::json!({"se":true,"t":true,"ts":8,"tf":2,"ti":50,"tm":0});
     let pass = serde_json::json!({"shader":"genericimage4","textures":["a"]});
     let tilted = serde_json::json!({"angles":"0.5 0 0"});
@@ -2002,7 +2019,7 @@ fn masked_mdl(texture: &str) -> Vec<u8> {
 }
 
 fn masked(texture: &str) -> crate::model::SceneModel {
-    let assets = crate::effects::Assets::discover(Some("/nonexistent"));
+    let assets = crate::effects::Assets::new(None);
     let pass = serde_json::json!({"shader":"genericimage4","textures":["a"]});
     let package = plain_package(&serde_json::json!({}), &pass, &masked_mdl(texture), Reject::None);
     crate::model::load_with(&package, &assets).unwrap()
@@ -2024,7 +2041,7 @@ fn mask_textures_load() {
 
 #[test]
 fn invalid_draw_reduction() {
-    let assets = crate::effects::Assets::discover(Some("/nonexistent"));
+    let assets = crate::effects::Assets::new(None);
     let pass = serde_json::json!({"shader":"genericimage4","textures":["a"]});
     let object = serde_json::json!({});
     let mut bytes = include_bytes!("fixtures/draw-order.mdl").to_vec();
@@ -2039,7 +2056,7 @@ fn invalid_draw_reduction() {
 
 #[test]
 fn skinned_order_keeps_indices() {
-    let assets = crate::effects::Assets::discover(Some("/nonexistent"));
+    let assets = gpu_assets();
     let mdl = include_bytes!("fixtures/draw-order.mdl");
     let package = packaged(mdl, &authored_scene(), &serde_json::json!({}), AUTHORED_VERTEX);
     let mut model = crate::model::load_with(&package, &assets).unwrap();
@@ -2158,31 +2175,75 @@ fn near_gimbal_keeps_decomposition() {
     }
 }
 
-#[test]
-fn stale_tracks_skipped() {
+fn tracked(attachments: u16, weights: u32, records: &[u8]) -> Vec<u8> {
     const AFTER_TRACKS: usize = 35;
-    let clean = parse(&fixture()).unwrap();
-    let samples = clean.animations[0].duration as usize + 1;
     let mut bytes = fixture();
-    let animation = find(&bytes, b"MDLA0006\0").unwrap() + b"MDLA0006\0".len();
-    let insert = bytes.len() - AFTER_TRACKS;
-    let mut record = Vec::new();
-    for _ in 0..2 {
-        record.extend_from_slice(&1_u32.to_le_bytes());
-        record.extend_from_slice(&((samples * 36) as u32).to_le_bytes());
-        record.resize(record.len() + samples * 36, 0);
+    let skeleton = find(&bytes, b"MDLS0004\0").unwrap() + b"MDLS0004\0".len();
+    let animation = find(&bytes, b"MDLA0006\0").unwrap();
+    let mut tail = attachments.to_le_bytes().to_vec();
+    for _ in 0..attachments {
+        tail.push(0);
+        tail.resize(tail.len() + 8 + 64, 0);
     }
-    bytes.splice(insert..insert, record.iter().copied());
+    tail.push(0);
+    tail.extend(weights.to_le_bytes());
+    for _ in 0..weights {
+        tail.extend([11_u32, 0, 10, 0].into_iter().flat_map(u32::to_le_bytes));
+    }
+    tail.extend([0_u16, 0].into_iter().flat_map(u16::to_le_bytes));
+    bytes.splice(animation..animation, tail.iter().copied());
+    let insert = bytes.len() - AFTER_TRACKS;
+    bytes.splice(insert..insert, records.iter().copied());
+    let section = (animation + tail.len()) as u32;
+    bytes[skeleton..skeleton + 4].copy_from_slice(&section.to_le_bytes());
     let end = bytes.len() as u32;
-    bytes[animation..animation + size_of::<u32>()].copy_from_slice(&end.to_le_bytes());
-    let parsed = parse(&bytes).unwrap();
-    assert_eq!(parsed.animations[0].tracks, clean.animations[0].tracks);
-    assert_eq!(parsed.animations[0].duration, clean.animations[0].duration);
+    let at = section as usize + b"MDLA0006\0".len();
+    bytes[at..at + 4].copy_from_slice(&end.to_le_bytes());
+    bytes
+}
+
+fn track(bytes: usize) -> Vec<u8> {
+    let mut record = 0_u32.to_le_bytes().to_vec();
+    record.extend((bytes as u32).to_le_bytes());
+    record.resize(record.len() + bytes, 0);
+    record
+}
+
+#[test]
+fn weight_tracks_parse() {
+    let samples = parse(&fixture()).unwrap().animations[0].duration as usize + 1;
+    let attachment = track(samples * 36);
+    let parsed = parse(&tracked(1, 1, &[attachment.clone(), track(samples * 4)].concat())).unwrap();
+    let clip = &parsed.animations[0];
+    assert_eq!(clip.tracks, parse(&fixture()).unwrap().animations[0].tracks);
+    assert_eq!((clip.handles.len(), &clip.weights), (1, &vec![vec![0.0; samples]]));
+    let short = parse(&tracked(1, 1, &[attachment, track((samples - 1) * 4)].concat()));
+    assert_eq!(short.unwrap_err().to_string(), "puppet scalar sample size invalid");
+}
+
+#[test]
+fn attachment_tracks_exact() {
+    let samples = parse(&fixture()).unwrap().animations[0].duration as usize + 1;
+    let both = [track(samples * 36), track(samples * 36)].concat();
+    let parsed = parse(&tracked(2, 0, &both)).unwrap();
+    assert_eq!(parsed.animations[0].tracks, parse(&fixture()).unwrap().animations[0].tracks);
+    assert_eq!(parsed.animations[0].handles.len(), 2);
+    assert!(parse(&tracked(2, 0, &track(samples * 36))).is_err());
+    assert!(parse(&tracked(0, 0, &track(samples * 36))).is_err());
+}
+
+#[test]
+fn still_clip_holds() {
+    let mut mesh = parse(&fixture()).unwrap();
+    mesh.animations[0].duration = 0;
+    assert_eq!(mesh.animations[0].sample_frame(1.25), (0, 0, 0.0));
+    let layers = [AnimationLayer { visible: true, id: 1, rate: 1.0, blend: 1.0, additive: false }];
+    assert_eq!(skin(&mesh, &layers, 1.25).positions[0], [1.0, 2.0, 0.0]);
 }
 
 #[test]
 fn skinned_masks_reduced() {
-    let assets = crate::effects::Assets::discover(Some("/nonexistent"));
+    let assets = gpu_assets();
     let scene = authored_scene();
     let package = packaged(&masked_mdl("a"), &scene, &serde_json::json!({}), AUTHORED_VERTEX);
     let model = crate::model::load_with(&package, &assets).unwrap();
@@ -2190,4 +2251,267 @@ fn skinned_masks_reduced() {
     let layer = &model.layers[0];
     assert!(layer.material.as_ref().unwrap().skin.is_some());
     assert!(layer.puppet.as_ref().unwrap().mask_textures.is_empty());
+}
+
+#[test]
+fn cpu_overblend_extrapolates() {
+    let mesh = parse(&fixture()).unwrap();
+    let pose = |blend| {
+        let layer = AnimationLayer { visible: true, id: 1, rate: 1.0, blend, additive: false };
+        skin_samples(&mesh, &[(layer, 1.0 / 30.0)]).positions[0]
+    };
+    let (rest, full, over) = (pose(0.0), pose(1.0), pose(2.0));
+    assert_ne!(over, full);
+    for axis in 0..3 {
+        assert!((over[axis] - 2.0 * full[axis] + rest[axis]).abs() < 1e-4, "axis {axis}");
+    }
+}
+
+#[test]
+fn authored_overblend_admitted() {
+    let mut scene = authored_scene();
+    scene["objects"][0]["animationlayers"][0]["blend"] = serde_json::json!(2);
+    let package = authored_package(&scene, &serde_json::json!({}), AUTHORED_VERTEX);
+    let assets = gpu_assets();
+    let model = crate::model::load_with(&package, &assets).unwrap();
+    assert!(model.skipped.is_empty(), "{:?}", model.skipped);
+    assert!(model.layers[0].material.as_ref().unwrap().skin.is_some());
+    assert_eq!(model.layers[0].puppet.as_ref().unwrap().layers[0].blend, 2.0);
+}
+
+#[test]
+fn hlsl_less_skin_skipped() {
+    let package = authored_package(&authored_scene(), &serde_json::json!({}), AUTHORED_VERTEX);
+    let assets = crate::effects::Assets::new(None).with_hlsl(|| false);
+    let model = crate::model::load_with(&package, &assets).unwrap();
+    assert!(model.layers.is_empty());
+    assert_eq!(model.skipped, ["object: puppet material needs the hlsl backend"]);
+}
+
+#[test]
+#[ignore = "requires Wallpaper Engine assets"]
+fn hlsl_less_cpu_route() {
+    let assets = crate::effects::Assets::new(None).with_hlsl(|| false);
+    let pass = serde_json::json!({"shader":"genericimage4","textures":["a"],"cullmode":"normal"});
+    let package = plain_package(&serde_json::json!({}), &pass, &fixture(), Reject::None);
+    let model = crate::model::load_with(&package, &assets).unwrap();
+    assert!(model.skipped.is_empty(), "{:?}", model.skipped);
+    let layer = &model.layers[0];
+    assert!(layer.material.is_none());
+    assert!(!layer.puppet.as_ref().unwrap().mesh.indices.is_empty());
+}
+
+pub(crate) fn ik_fixture(flags: u32, metadata: &str) -> Vec<u8> {
+    let modern = fixture();
+    let mut bytes = modern[..find(&modern, SKELETON_SIGNATURE_4).unwrap()].to_vec();
+    bytes.extend_from_slice(SKELETON_SIGNATURE_4);
+    let offset = bytes.len();
+    bytes.extend([0_u32, 4].into_iter().flat_map(u32::to_le_bytes));
+    let matrix = |x: f32, y: f32| {
+        crate::matrix::model_matrix([x, y, 0.0], [1.0; 3], [0.0; 3])
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect::<Vec<_>>()
+    };
+    for (parent, chained, x, meta) in
+        [(u32::MAX, 0, 0.0, ""), (0, 2, 0.0, ""), (1, 2, 10.0, ""), (2, 2, 10.0, metadata)]
+    {
+        bytes.push(0);
+        bytes.extend([chained, parent, 64].into_iter().flat_map(u32::to_le_bytes));
+        bytes.extend(matrix(x, 0.0));
+        bytes.extend(meta.bytes().chain([0]));
+    }
+    bytes.extend(2_u16.to_le_bytes());
+    for (kind, x, y) in [(0_u32, 20.0, 0.0), (1, 10.0, 5.0)] {
+        bytes.push(0);
+        bytes.extend([3, kind].into_iter().flat_map(u32::to_le_bytes));
+        bytes.extend(matrix(x, y));
+    }
+    bytes.push(0);
+    bytes.extend(0_u32.to_le_bytes());
+    bytes.extend(4_u16.to_le_bytes());
+    bytes.extend([0.0_f32, 0.0, 10.0, 10.0].into_iter().flat_map(f32::to_le_bytes));
+    for child in [None, Some(2_u32), Some(3), None] {
+        bytes.extend(u16::from(child.is_some()).to_le_bytes());
+        if let Some(child) = child {
+            bytes.extend(child.to_le_bytes());
+            bytes.extend([1.0_f32, 0.0, 0.0].into_iter().flat_map(f32::to_le_bytes));
+        }
+    }
+    bytes.extend(1_u16.to_le_bytes());
+    bytes.extend([1_u32, 1, 0].into_iter().flat_map(u32::to_le_bytes));
+    bytes.extend(1_u16.to_le_bytes());
+    bytes.extend(1_u32.to_le_bytes());
+    bytes.extend(1_u16.to_le_bytes());
+    bytes.extend([3, flags, 20.0_f32.to_bits(), 0].into_iter().flat_map(u32::to_le_bytes));
+    bytes.extend(3_u16.to_le_bytes());
+    bytes.extend([1_u32, 2, 3].into_iter().flat_map(u32::to_le_bytes));
+    let animation = bytes.len();
+    bytes[offset..offset + 4].copy_from_slice(&(animation as u32).to_le_bytes());
+    bytes.extend_from_slice(b"MDLA0006\0");
+    let end = bytes.len();
+    bytes.extend([0_u32, 1, 1, 0].into_iter().flat_map(u32::to_le_bytes));
+    bytes.extend_from_slice(b"reach\0loop\0");
+    bytes.extend(30.0_f32.to_le_bytes());
+    bytes.extend([2_u32, 0, 4].into_iter().flat_map(u32::to_le_bytes));
+    let samples = [[0.0, 0.0]; 3];
+    let targets = [[20.0, 0.0], [14.0, 1.0], [14.0, 1.0]];
+    let poles = [[10.0, 5.0]; 3];
+    for track in [samples, samples, [[10.0, 0.0]; 3], [[10.0, 0.0]; 3], targets, poles] {
+        bytes.extend([0_u32, 108].into_iter().flat_map(u32::to_le_bytes));
+        for [x, y] in track {
+            bytes.extend(
+                [x, y, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0].into_iter().flat_map(f32::to_le_bytes),
+            );
+        }
+    }
+    bytes.resize(bytes.len() + 35, 0);
+    let total = bytes.len() as u32;
+    bytes[end..end + 4].copy_from_slice(&total.to_le_bytes());
+    bytes
+}
+
+#[test]
+fn ik_bones_supported() {
+    let metadata = r#"{"ik":true,"ikd":2,"ikr":true,"ikrd":25,"r":true,"se":false}"#;
+    let mesh = parse(&ik_fixture(1, metadata)).unwrap();
+    assert_eq!(mesh.bones.len(), 4);
+    assert_eq!(mesh.skipped_constraints, 0);
+}
+
+fn old_still(version: [u8; 8]) -> Vec<u8> {
+    let mut bytes = version.to_vec();
+    bytes.push(0);
+    bytes.extend(STILL_HEADER.into_iter().flat_map(u32::to_le_bytes));
+    bytes.extend_from_slice(b"materials/a.json\0");
+    bytes.extend(0_u32.to_le_bytes());
+    if version == *MAGIC_16 {
+        bytes.extend(STILL_HEADER[0].to_le_bytes());
+    }
+    bytes.extend(60_u32.to_le_bytes());
+    for (x, y) in [(0.0_f32, 0.0_f32), (4.0, 0.0), (0.0, 4.0)] {
+        bytes.extend([x, y, 0.0, x / 4.0, y / 4.0].into_iter().flat_map(f32::to_le_bytes));
+    }
+    bytes.extend(6_u32.to_le_bytes());
+    bytes.extend([0_u16, 1, 2].into_iter().flat_map(u16::to_le_bytes));
+    bytes.push(0);
+    bytes
+}
+
+#[test]
+fn old_still_meshes() {
+    for version in [*MAGIC_14, *MAGIC_16] {
+        let mesh = parse(&old_still(version)).unwrap();
+        assert_eq!((mesh.bones.len(), mesh.animations.len()), (1, 0));
+        assert_eq!(mesh.indices, [0, 1, 2]);
+        assert_eq!(mesh.vertices[1].position, [4.0, 0.0, 0.0]);
+        assert_eq!(mesh.vertices[2].uv, [0.0, 1.0]);
+        let raw = mesh.raw_vertices.unwrap();
+        assert_eq!(raw.len(), 3 * VERTEX_STRIDE);
+        assert_eq!((word(&raw, 1, VERTEX_WEIGHTS), word(&raw, 1, VERTEX_UV)), (1.0, 1.0));
+        let mut tail = old_still(version);
+        *tail.last_mut().unwrap() = 1;
+        assert!(parse(&tail).is_err());
+    }
+}
+
+#[test]
+fn old_event_frame() {
+    let mut bytes = 2_u32.to_le_bytes().to_vec();
+    bytes.extend(0_u32.to_le_bytes());
+    bytes.extend(b"{\"frame\":0,\"name\":\"flashStart\"}\0");
+    bytes.extend(37.0_f32.to_le_bytes());
+    bytes.extend(b"{\"frame\":37,\"name\":\"flashStop\"}\0");
+    let events = parse_events(&bytes, &mut 0, bytes.len(), true).unwrap();
+    assert_eq!(events[1].payload.frame, 37);
+    assert_eq!(events[1].payload.name, "flashStop");
+    let at = bytes.len() - 40;
+    bytes[at..at + 4].copy_from_slice(&36.0_f32.to_le_bytes());
+    assert!(parse_events(&bytes, &mut 0, bytes.len(), true).is_err());
+}
+
+#[test]
+fn locked_axis_spring() {
+    let metadata = serde_json::json!({"se":true,"t":true,"ts":300,"tf":5,"ti":30,"tm":200,
+        "tax":false,"tay":true,"taz":true,"ikr":true,"ikrd":25,"ikse":true});
+    let mesh = parse(&constrained_fixture(&metadata)).unwrap();
+    assert_eq!((mesh.springs.len(), mesh.skipped_constraints), (1, 0));
+}
+
+#[test]
+fn missing_puppet_image() {
+    let scene = serde_json::json!({"general":{"orthogonalprojection":{"width":64,"height":64}},
+        "objects":[{"id":1,"image":"models/image.json","size":"32 32","origin":"32 32 0"}]});
+    let texture = crate::tests::build_tex("TEXB0001", 0, 0, &[255; 64], false, None);
+    for (mdl, reason) in [
+        (None, "missing puppet models/a.mdl"),
+        (Some(&b"MDLV0023\0broken"[..]), "parse puppet models/a.mdl: puppet skeleton is missing"),
+    ] {
+        let mut files = vec![
+            ("scene.json", scene.to_string().into_bytes()),
+            (
+                "models/image.json",
+                br#"{"material":"materials/a.json","puppet":"models/a.mdl"}"#.to_vec(),
+            ),
+            (
+                "materials/a.json",
+                br#"{"passes":[{"shader":"genericimage4","textures":["a"]}]}"#.to_vec(),
+            ),
+            ("materials/a.tex", texture.clone()),
+        ];
+        files.extend(mdl.map(|mdl| (AUTHORED_MODEL, mdl.to_vec())));
+        let files: Vec<_> = files.iter().map(|(name, data)| (*name, data.as_slice())).collect();
+        let package = crate::pkg::Package::parse(crate::tests::build_pkg(&files)).unwrap();
+        let model = crate::model::load_with(&package, &gpu_assets()).unwrap();
+        assert!(model.skipped.is_empty(), "{reason}: {:?}", model.skipped);
+        assert_eq!(model.layers.len(), 1);
+        assert!(model.layers[0].puppet.is_none());
+    }
+}
+
+#[test]
+fn unparsed_model_skipped() {
+    let scene = serde_json::json!({"objects":[{"id":1,"image":"sounds/a.ogg","size":"32 32"}]});
+    let files =
+        [("scene.json", scene.to_string().into_bytes()), ("sounds/a.ogg", b"OggS".to_vec())];
+    let files: Vec<_> = files.iter().map(|(name, data)| (*name, data.as_slice())).collect();
+    let package = crate::pkg::Package::parse(crate::tests::build_pkg(&files)).unwrap();
+    let model = crate::model::load_with(&package, &gpu_assets()).unwrap();
+    assert_eq!(model.skipped.len(), 1, "{:?}", model.skipped);
+    assert!(model.skipped[0].starts_with("object: parse json entry sounds/a.ogg"));
+}
+
+#[test]
+fn rope_scene_forces() {
+    let metadata = r#"{"ik":true,"ge":true,"m":500,"tf":10,"ikse":true}"#;
+    for (wind, skipped) in [(false, 0), (true, 1)] {
+        let mut scene = authored_scene();
+        scene["general"]["windenabled"] = serde_json::json!(wind);
+        scene["general"]["gravitydirection"] = serde_json::json!("1 0 0");
+        scene["general"]["gravitystrength"] = serde_json::json!(2);
+        let model = crate::model::load_with(
+            &packaged(&ik_fixture(5, metadata), &scene, &serde_json::json!({}), AUTHORED_VERTEX),
+            &gpu_assets(),
+        )
+        .unwrap();
+        assert_eq!(model.skipped.len(), skipped, "{:?}", model.skipped);
+        assert!(
+            model.skipped.iter().all(|reason| reason.ends_with("puppet rope wind unsupported"))
+        );
+        assert_eq!(model.layers.len(), 1);
+    }
+}
+
+const TINT_VERTEX: &str = "uniform mat4 g_ModelViewProjectionMatrix;\nuniform float g_Time;\nattribute vec3 a_Position;\nattribute vec2 a_TexCoord;\nvarying vec2 v_TexCoord;\nvoid main(){gl_Position=mul(vec4(a_Position,1.0),g_ModelViewProjectionMatrix);v_TexCoord=a_TexCoord+vec2(g_Time,0.0);}";
+
+#[test]
+fn still_tint_material() {
+    let mut scene = authored_scene();
+    scene["objects"][0].as_object_mut().unwrap().remove("animationlayers");
+    let package = packaged(&still_fixture(), &scene, &serde_json::json!({}), TINT_VERTEX);
+    let model = crate::model::load_with(&package, &gpu_assets()).unwrap();
+    assert!(model.skipped.is_empty(), "{:?}", model.skipped);
+    let material = model.layers[0].material.as_ref().unwrap();
+    assert!(material.pass.frame_dependent());
+    assert!(material.skin.as_ref().unwrap().palette.uniform.is_none());
 }

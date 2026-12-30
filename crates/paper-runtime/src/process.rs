@@ -39,3 +39,16 @@ pub fn die_with_parent(command: &mut Command) {
         });
     }
 }
+
+pub fn thread_id() -> u64 {
+    (unsafe { libc::gettid() }) as u64
+}
+
+pub fn limit_realtime(budget_us: u64) -> io::Result<()> {
+    let limit = libc::rlimit { rlim_cur: budget_us, rlim_max: budget_us };
+    if unsafe { libc::setrlimit(libc::RLIMIT_RTTIME, &raw const limit) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}

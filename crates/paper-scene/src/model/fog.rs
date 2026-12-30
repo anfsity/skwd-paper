@@ -2,7 +2,8 @@ use super::{GENERAL_FIELD, Properties, number, truthy, vec3};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-pub(crate) const MATERIAL: &str = "FOG";
+const MATERIAL: &str = "FOG";
+const COMPUTED: &str = "FOG_COMPUTED";
 const CHANNELS: usize = 3;
 const PARAMETERS: usize = 4;
 
@@ -104,8 +105,17 @@ impl Config {
         Self { bands: std::array::from_fn(|index| Band::load(&FIELDS[index], general, props)) }
     }
 
+    pub(crate) fn shades(&self, combos: &BTreeMap<String, i64>) -> bool {
+        combos.get(MATERIAL) != Some(&0) && self.bands.iter().any(|band| band.enabled)
+    }
+
+    pub(crate) fn switch(name: &str) -> bool {
+        name == MATERIAL || name == COMPUTED || FIELDS.iter().any(|fields| fields.combo == name)
+    }
+
     pub(crate) fn combos(&self, combos: &mut BTreeMap<String, i64>) {
         let material = combos.get(MATERIAL).copied().unwrap_or(0) != 0;
+        combos.insert(COMPUTED.into(), i64::from(material));
         for (band, fields) in self.bands.iter().zip(&FIELDS) {
             combos.insert(fields.combo.into(), i64::from(material && band.enabled));
         }

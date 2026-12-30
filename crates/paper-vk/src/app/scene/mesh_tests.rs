@@ -330,6 +330,7 @@ fn framebuffer_pass(fragment: &str) -> EffectPass {
         values: BTreeMap::new(),
         target: None,
         binds: Vec::new(),
+        writes_alpha: false,
     }
 }
 
@@ -351,6 +352,7 @@ fn framebuffer_model() -> SceneModel {
         ),
         blend: PassBlend::Copy,
         texture_copy: false,
+        fog: false,
     });
     let mut blue = super::super::tests::test_layer(true, 0);
     blue.id = "blue".into();
@@ -372,7 +374,7 @@ fn framebuffer_model() -> SceneModel {
     let mut authored = framebuffer_pass(
         "varying vec2 v_TexCoord;\nuniform sampler2D g_Texture0;\nuniform vec3 g_Tone;\nvoid main(){vec4 pixel=texSample2D(g_Texture0,v_TexCoord);gl_FragColor=vec4(pixel.rgb*g_Tone,pixel.a);}",
     );
-    authored.property_source = Some((0, 0));
+    authored.property_source = Some(paper_scene::effects::PropertySource::Effect(0, 0));
     authored.binds.push((0, EffectBind::Previous));
     authored.values.insert("g_Tone".into(), vec![0.5; 3]);
     capture.effects = [base, authored]
@@ -419,7 +421,10 @@ fn framebuffer_viewport_bounds() {
 fn framebuffer_cover_pixels() {
     let device = crate::shared::test_device();
     let mut model = framebuffer_model();
-    assert_eq!(model.layers[2].effects[1].passes[0].property_source, Some((0, 0)));
+    assert_eq!(
+        model.layers[2].effects[1].passes[0].property_source,
+        Some(paper_scene::effects::PropertySource::Effect(0, 0))
+    );
     let mut group = super::super::build_group(
         &device,
         &mut model,
@@ -484,6 +489,7 @@ fn mesh_pass(vertex: &str, fragment: &str) -> EffectPass {
         values: BTreeMap::new(),
         target: None,
         binds: Vec::new(),
+        writes_alpha: false,
     }
 }
 
@@ -740,11 +746,9 @@ fn spring_owner_reaches_rig() {
             ("shaders/skin.vert", b"uniform mat4x3 g_Bones[BONECOUNT];\nuniform mat4 g_ModelViewProjectionMatrix;\nattribute vec3 a_Position;\nattribute uvec4 a_BlendIndices;\nattribute vec4 a_BlendWeights;\nvoid main(){gl_Position=mul(vec4(mul(vec4(a_Position,1.0),g_Bones[a_BlendIndices.x])*a_BlendWeights.x,1.0),g_ModelViewProjectionMatrix);}"),
             ("shaders/skin.frag", b"void main(){gl_FragColor=vec4(1.0);}"),
         ]);
-        let mut model = paper_scene::model::load_with(
-            &package,
-            &paper_scene::effects::Assets::discover(Some("/nonexistent")),
-        )
-        .unwrap();
+        let mut model =
+            paper_scene::model::load_with(&package, &paper_scene::effects::Assets::new(None))
+                .unwrap();
         assert!(model.skipped.is_empty(), "{:?}", model.skipped);
         let shared = crate::shared::test_device();
         let mut group = crate::app::scene::build_group(
@@ -804,4 +808,104 @@ fn keyframed_mesh_moves() {
     let second = group.meshes[0].transform.model[12];
     group.destroy();
     assert_eq!([first, second], [0.0, 5.0]);
+}
+
+#[test]
+#[ignore = "requires Vulkan"]
+fn mesh_script_tints() {
+    let scene = json!({"general":{"orthogonalprojection":{"width":64,"height":64}},
+        "objects":[{"id":1,"model":"models/mesh.mdl","origin":"32 32 0","scale":"32 32 32"}]})
+    .to_string();
+    let material = json!({"passes":[{"shader":"mesh","cullmode":"nocull","blending":"normal",
+        "constantshadervalues":{"tint":{"value":"1 0 0","script":"export function update(){return new Vec3(0,1,0);}"}}}]})
+    .to_string();
+    let mesh = super::super::tests::triangle_mdl();
+    let mut model = super::super::effect_lifetime_tests::model_files(&[
+        ("scene.json", scene.as_bytes()),
+        ("models/mesh.mdl", &mesh),
+        ("materials/mesh.json", material.as_bytes()),
+        ("shaders/mesh.vert", b"uniform mat4 g_ModelViewProjectionMatrix;\nattribute vec3 a_Position;\nvoid main(){gl_Position=mul(vec4(a_Position,1.0),g_ModelViewProjectionMatrix);}"),
+        ("shaders/mesh.frag", b"uniform vec3 g_Tint; // {\"material\":\"tint\"}\nvoid main(){gl_FragColor=vec4(g_Tint,1.0);}"),
+    ]);
+    assert!(model.skipped.is_empty(), "{:?}", model.skipped);
+    let device = crate::shared::test_device();
+    let mut group = super::super::build_group(
+        &device,
+        &mut model,
+        true,
+        &[(64, 64)],
+        paper_geom::FillMode::Fill,
+    )
+    .unwrap();
+    group.compose(0.0, 0.016).unwrap();
+    let (_, _, rgba) = group.read_canvas().unwrap();
+    group.destroy();
+    let colours: std::collections::BTreeSet<_> =
+        rgba.chunks_exact(RGBA_CHANNELS).map(|pixel| [pixel[0], pixel[1], pixel[2]]).collect();
+    assert!(colours.contains(&[0, 255, 0]), "{colours:?}");
+    assert!(!colours.contains(&[255, 0, 0]), "{colours:?}");
+}
+
+#[test]
+#[ignore = "requires Vulkan"]
+fn scripted_rig_frame() {
+    let bones = |frame: u32| {
+        let script = format!(
+            "export function init() {{ const idle = thisLayer.getAnimationLayer('Idle'); idle.pause(); idle.setFrame({frame}); }}"
+        );
+        let scene = json!({"camera":{"eye":"0 0 -4","center":"0 0 0","up":"0 1 0"},
+            "general":{"fov":60,"nearz":0.1,"farz":100,"clearcolor":"0 0 0"},
+            "objects":[{"id":1,"name":"rig","model":"models/mesh.mdl",
+                "animationlayers":[{"animation":1,"name":"Idle","rate":1,"visible":true}],
+                "visible":{"value":true,"script":script}}]})
+        .to_string();
+        let package = super::super::effect_lifetime_tests::package_files(&[
+            ("scene.json", scene.as_bytes()),
+            ("models/mesh.mdl", include_bytes!("../../../../paper-scene/src/fixtures/spring.mdl")),
+            ("materials/a.json", br#"{"passes":[{"shader":"skin","cullmode":"nocull"}]}"#),
+            ("shaders/skin.vert", b"uniform mat4x3 g_Bones[BONECOUNT];\nuniform mat4 g_ModelViewProjectionMatrix;\nattribute vec3 a_Position;\nattribute uvec4 a_BlendIndices;\nattribute vec4 a_BlendWeights;\nvoid main(){gl_Position=mul(vec4(mul(vec4(a_Position,1.0),g_Bones[a_BlendIndices.x])*a_BlendWeights.x,1.0),g_ModelViewProjectionMatrix);}"),
+            ("shaders/skin.frag", b"void main(){gl_FragColor=vec4(1.0);}"),
+        ]);
+        let mut model =
+            paper_scene::model::load_with(&package, &paper_scene::effects::Assets::new(None))
+                .unwrap();
+        assert!(model.skipped.is_empty(), "{:?}", model.skipped);
+        let shared = crate::shared::test_device();
+        let mut group = crate::app::scene::build_group(
+            &shared,
+            &mut model,
+            true,
+            &[(64, 64)],
+            paper_geom::FillMode::Fill,
+        )
+        .unwrap();
+        group.compose(0.1, 0.1).unwrap();
+        let skin = group.meshes[0].skin.as_ref().unwrap();
+        let values = group.meshes[0].values[&skin.uniform].clone();
+        group.destroy();
+        values
+    };
+    assert_ne!(bones(0), bones(1));
+}
+
+#[test]
+fn blended_mesh_depth() {
+    use paper_scene::effects::material::{CullMode, DepthMode, MeshMaterial};
+    for (blend, write) in [
+        (PassBlend::Copy, true),
+        (PassBlend::AlphaCoverage, true),
+        (PassBlend::Alpha, false),
+        (PassBlend::Add, false),
+        (PassBlend::Screen, false),
+    ] {
+        let material = MeshMaterial {
+            alpha_sampler: None,
+            pass: mesh_pass("void main() {}", "void main() {}"),
+            blend,
+            test: DepthMode::Enabled,
+            write: DepthMode::Enabled,
+            cull: CullMode::Normal,
+        };
+        assert_eq!(mesh_depth(&material).write, write, "{blend:?}");
+    }
 }

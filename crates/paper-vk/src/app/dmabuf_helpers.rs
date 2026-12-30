@@ -1,10 +1,22 @@
-use super::shared_support::{FadeState, FrameSlot, SendFrame, decode_thread, env_speed, src_of};
+use super::shared_support::{
+    FadeState, Feed, FrameSlot, SendFrame, decode_frames, env_speed, src_of,
+};
 use crate::decode::open_decoder;
+use crate::dmabuf::Colours;
 use crate::fill::mode_uv;
-use crate::timing::{frame_target, loop_frame_target, pace_stalled};
+use crate::timing::{FALLBACK_REFRESH_NS, PresentClock};
 use crate::{ctl, decode, vk, wayland};
 use anyhow::{Context, Result};
+pub(super) use paper_control::monotonic_ns;
+use std::collections::BTreeSet;
+use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
+
+const NO_TRANSITION: &str = "none";
+const SWAP_DECODE: &str = "swap decode thread";
+const PLAIN_SWAPS: [&str; 2] = [paper_control::transitions::DEFAULT_EFFECT, NO_TRANSITION];
+
+static WARNED_EFFECTS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
 pub(super) fn open_shared_decoder(
     pattern: &Option<String>,
@@ -12,6 +24,7 @@ pub(super) fn open_shared_decoder(
     shared: &crate::shared::SharedDevice,
     force_software: bool,
     dims: &[(u32, u32)],
+    prefetched: Option<decode::still::StillDecoder>,
 ) -> Result<Option<decode::AnyDecoder>> {
     if pattern.is_some() {
         return Ok(None);
@@ -23,6 +36,7 @@ pub(super) fn open_shared_decoder(
         shared.render_node.as_deref(),
         force_software,
         dims,
+        prefetched,
     )?))
 }
 
@@ -33,9 +47,14 @@ fn open_present_decoder(
     render_node: Option<&std::path::Path>,
     force_software: bool,
     dims: &[(u32, u32)],
+    prefetched: Option<decode::still::StillDecoder>,
 ) -> Result<decode::AnyDecoder> {
+    let mode = crate::fill::fill_mode();
+    if let Some(decoder) = prefetched.filter(|decoder| decoder.matches(path, dims, mode)) {
+        return Ok(decode::AnyDecoder::Still(decoder));
+    }
     if !paper_control::is_video_path(path)
-        && let Ok(decoder) = decode::still::StillDecoder::open(path, dims, crate::fill::fill_mode())
+        && let Ok(decoder) = decode::still::StillDecoder::open(path, dims, mode)
     {
         return Ok(decode::AnyDecoder::Still(decoder));
     }
@@ -57,22 +76,22 @@ pub(super) fn init_free_buffers(target: &mut wayland::Target, n_exports: usize) 
     }
 }
 
-pub(super) fn spawn_decode(
-    dec: Option<decode::AnyDecoder>,
-    tx: std::sync::mpsc::SyncSender<SendFrame>,
-) {
+pub(super) fn spawn_decode(dec: Option<decode::AnyDecoder>) -> Feed {
     match dec {
-        Some(dec) => decode_thread(dec, tx, "decode thread"),
-        None => drop(tx),
+        Some(dec) => Feed::start(dec, "decode thread"),
+        None => Feed { rx: std::sync::mpsc::sync_channel(1).1, skip: decode::SkipAhead::default() },
     }
 }
 
 pub(super) struct PendingSwap {
     req: ctl::SwapReq,
     rx: std::sync::mpsc::Receiver<SendFrame>,
+    skip: decode::SkipAhead,
     abort: std::sync::Arc<std::sync::atomic::AtomicBool>,
     worker: Option<std::thread::JoinHandle<()>>,
     still: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    timeline: std::sync::Arc<std::sync::OnceLock<decode::Timeline>>,
+    span: std::sync::Arc<std::sync::OnceLock<(f64, f64)>>,
     started: Instant,
     timeout: std::time::Duration,
 }
@@ -115,6 +134,22 @@ pub(super) fn upload_rgba_still(
     RgbaStillSource::upload(renderer, pixels, dims).map(Some)
 }
 
+pub(super) fn place_recorded(
+    still: &mut RgbaStillSource,
+    frame: &decode::RenderFrame,
+    take: Option<&paper_control::AnalysisTake>,
+    photo: &str,
+    dims: &[(u32, u32)],
+) {
+    let recorded = take.and_then(|take| take.analysis.media(std::path::Path::new(photo)));
+    let (Some(pixels), Some(recorded)) = (frame.still_pixels(), recorded) else { return };
+    let native = crate::preview::media::Native::Recorded(recorded);
+    still.uvs = dims
+        .iter()
+        .map(|&output| crate::preview::media::placed_uv(Some(&native), pixels.source, output))
+        .collect();
+}
+
 impl RgbaStillSource {
     pub(super) fn upload(
         renderer: &mut vk::Renderer,
@@ -141,68 +176,79 @@ impl PendingSwap {
     }
 }
 
+struct SwapDevice {
+    hwdev: *mut ffmpeg_the_third::ffi::AVBufferRef,
+    _enabled: std::sync::Arc<crate::shared::Enabled>,
+}
+
+unsafe impl Send for SwapDevice {}
+
 pub(super) fn begin_swap(
     req: &ctl::SwapReq,
-    hwdev: *mut ffmpeg_the_third::ffi::AVBufferRef,
-    vulkan_decode: bool,
-    render_node: Option<std::path::PathBuf>,
+    shared: &crate::shared::SharedDevice,
     force_software: bool,
     dims: &[(u32, u32)],
+    prefetched: Option<decode::still::StillDecoder>,
 ) -> PendingSwap {
     let abort = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let still = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (tx, rx) = std::sync::mpsc::sync_channel::<SendFrame>(1);
-    struct HwPtr(*mut ffmpeg_the_third::ffi::AVBufferRef);
-    unsafe impl Send for HwPtr {}
-    let hw = HwPtr(hwdev);
+    let skip = decode::SkipAhead::default();
+    let seeks = skip.clone();
+    let device = SwapDevice { hwdev: shared.hwdev, _enabled: shared.enabled.clone() };
+    let vulkan_decode = shared.video_decode;
+    let render_node = shared.render_node.clone();
     let path = req.to.clone();
     let dims = dims.to_vec();
     let abort_thread = abort.clone();
     let still_thread = still.clone();
+    let timeline = std::sync::Arc::new(std::sync::OnceLock::new());
+    let timeline_thread = timeline.clone();
+    let span = std::sync::Arc::new(std::sync::OnceLock::new());
+    let span_thread = span.clone();
     let worker = std::thread::spawn(move || {
-        let hw = hw;
+        let device = device;
         let mut dec = match open_present_decoder(
             &path,
-            hw.0,
+            device.hwdev,
             vulkan_decode,
             render_node.as_deref(),
             force_software,
             &dims,
+            prefetched,
         ) {
             Ok(decoder) => decoder,
             Err(error) => {
-                tracing::info!("skwd-wall-vk: swap open {path} failed: {error:?}");
+                super::readiness::signal_swap_failure(&path, &format!("{error:#}"));
                 return;
             }
         };
         still_thread.store(dec.still(), std::sync::atomic::Ordering::Relaxed);
-        dec.install_abort(abort_thread);
-        loop {
-            match dec.next_render() {
-                Ok((frame, pts)) => {
-                    if tx.send(SendFrame(frame, pts)).is_err() {
-                        return;
-                    }
-                }
-                Err(error) => {
-                    tracing::info!("skwd-wall-vk: swap decode thread: {error:?}");
-                    return;
-                }
-            }
+        if let Some(anchored) = dec.timeline() {
+            let _ = timeline_thread.set(anchored);
         }
+        let _ = span_thread.set((dec.origin(), dec.loop_length()));
+        dec.install_abort(abort_thread);
+        decode_frames(dec, &tx, SWAP_DECODE, &seeks);
     });
     PendingSwap {
         req: ctl::SwapReq {
             drawing: req.drawing.clone(),
+            analysis: req.analysis.clone(),
             to: req.to.clone(),
             duration_ms: req.duration_ms,
             shader: req.shader.clone(),
+            colours: req.colours.clone(),
             properties: req.properties.clone(),
+            not_before_ms: req.not_before_ms,
         },
         rx,
+        skip,
         abort,
         worker: Some(worker),
         still,
+        timeline,
+        span,
         started: Instant::now(),
         timeout: load_timeout(),
     }
@@ -237,10 +283,7 @@ pub(super) fn wait_free_buffers(
 pub(super) fn retarget_anchor(
     target: &wayland::Target,
     anchor: &mut usize,
-    base: &mut Option<(u64, f64)>,
-    wall_anchor: &mut Option<(u64, f64)>,
-    scheduled_q: &mut std::collections::VecDeque<u64>,
-    flip_hist: &mut Vec<u64>,
+    clock: &mut PresentClock,
 ) {
     let live_anchor = target
         .app
@@ -248,16 +291,14 @@ pub(super) fn retarget_anchor(
         .iter()
         .enumerate()
         .filter(|(_, surface)| !surface.closed)
+        .rev()
         .max_by_key(|(_, surface)| surface.fps_limit)
         .map_or(0, |(index, _)| index);
     if live_anchor == *anchor {
         return;
     }
     *anchor = live_anchor;
-    *base = None;
-    *wall_anchor = None;
-    scheduled_q.clear();
-    flip_hist.clear();
+    clock.restart();
 }
 
 pub(super) fn render_surfaces(
@@ -306,13 +347,6 @@ pub(super) fn render_surfaces(
     Ok(())
 }
 
-pub(super) fn step_ns(pts: f64, prev_pts: f64, speed: f64, prev_step_ns: u64) -> u64 {
-    if pts > prev_pts && prev_pts.is_finite() {
-        return ((pts - prev_pts) / speed * 1e9) as u64;
-    }
-    prev_step_ns
-}
-
 pub(super) fn wait_render_all(
     renderers: &mut [vk::Renderer],
     pattern: &Option<String>,
@@ -331,58 +365,61 @@ pub(super) fn present_all(
     buffers: &[Vec<wayland_client::protocol::wl_buffer::WlBuffer>],
     chosen: &[Option<usize>],
     ridx: &[usize],
-    n_surf: usize,
+    commits: &[u64],
 ) -> Result<bool> {
     let now_ns = monotonic_ns();
-    let mut committed = false;
+    let mut ready = Vec::new();
     for (ri, selected) in chosen.iter().enumerate() {
         let Some(bi) = *selected else {
             continue;
         };
-        let surfaces: Vec<usize> =
-            (0..n_surf).filter(|&si| !target.app.surfaces[si].closed && ridx[si] == ri).collect();
-        let due = surfaces.iter().copied().any(|si| target.commit_due_at(si, now_ns));
-        if due {
-            // `bi` was acquired as one shared group slot. Attach it to the
-            // entire group so every compositor release converges on the same
-            // free slot; splitting a shared slot by per-output cadence can
-            // permanently fragment a two-deep ring.
-            for si in surfaces {
-                target.attach_at(si, &buffers[si][bi]);
-                target.request_presentation_feedback_at(si);
-                target.commit_at(si);
-                committed = true;
-            }
+        let surfaces: Vec<usize> = (0..commits.len())
+            .filter(|&si| !target.app.surfaces[si].closed && ridx[si] == ri)
+            .collect();
+        if surfaces.iter().copied().any(|si| target.commit_due_at(si, now_ns)) {
+            ready.extend(surfaces.into_iter().map(|si| (si, &buffers[si][bi])));
         } else {
             for si in surfaces {
                 target.return_uncommitted_buffer_at(si, bi);
             }
         }
     }
-    target.flush()?;
-    Ok(committed)
+    commit_in_order(target, ready, Colours::Rgb, commits)
 }
 
-pub(super) fn monotonic_ns() -> u64 {
-    let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut time) };
-    time.tv_sec as u64 * 1_000_000_000 + time.tv_nsec as u64
+pub(super) fn commit_in_order(
+    target: &mut wayland::Target,
+    mut ready: Vec<(usize, &wayland_client::protocol::wl_buffer::WlBuffer)>,
+    colours: Colours,
+    commits: &[u64],
+) -> Result<bool> {
+    ready.sort_by_key(|&(si, _)| commits[si]);
+    for &(si, buffer) in &ready {
+        let wait = commits[si].saturating_sub(monotonic_ns());
+        if wait > 0 {
+            target.dispatch_until(Instant::now() + std::time::Duration::from_nanos(wait))?;
+        }
+        if target.app.surfaces[si].closed {
+            continue;
+        }
+        target.attach_at(si, buffer, colours);
+        target.request_presentation_feedback_at(si);
+        target.commit_at(si);
+        target.flush()?;
+    }
+    target.flush()?;
+    Ok(!ready.is_empty())
 }
 
 pub(super) fn complete_swap(
     fade_mix: Option<f32>,
     fade: &mut Option<FadeState>,
     renderers: &mut [vk::Renderer],
-    rx: &mut std::sync::mpsc::Receiver<SendFrame>,
+    feed: &mut Feed,
     pending: &mut Option<(decode::RenderFrame, f64)>,
     uvs: &mut Vec<[f32; 4]>,
-    base: &mut Option<(u64, f64)>,
-    wall_anchor: &mut Option<(u64, f64)>,
-    scheduled_q: &mut std::collections::VecDeque<u64>,
-    flip_hist: &mut Vec<u64>,
+    clock: &mut PresentClock,
     prev_pts: &mut f64,
-    prev_commit_ns: &mut u64,
-    prev_step_ns: &mut u64,
     sw_a: &mut Option<FrameSlot>,
     sw_b: &mut Option<FrameSlot>,
     still: &mut bool,
@@ -407,16 +444,11 @@ pub(super) fn complete_swap(
         sl.destroy(&renderers[0]);
     }
     *sw_a = sw_b.take();
-    *rx = done.rx;
+    *feed = Feed { rx: done.rx, skip: done.skip };
     *pending = Some(done.cur);
     *uvs = done.uvs;
-    *base = None;
-    *wall_anchor = None;
-    scheduled_q.clear();
-    flip_hist.clear();
+    clock.restart();
     *prev_pts = f64::NEG_INFINITY;
-    *prev_commit_ns = 0;
-    *prev_step_ns = 0;
     tracing::info!("skwd-wall-vk: swap complete");
 }
 
@@ -547,15 +579,9 @@ pub(super) fn start_swap(
     force_software: bool,
     dims: &[(u32, u32)],
     target_dims: &[(u32, u32)],
+    prefetched: Option<decode::still::StillDecoder>,
 ) -> Option<FadeState> {
-    let pending = begin_swap(
-        req,
-        shared.hwdev,
-        shared.video_decode,
-        shared.render_node.clone(),
-        force_software,
-        target_dims,
-    );
+    let pending = begin_swap(req, shared, force_software, target_dims, prefetched);
     let received = pending.rx.recv_timeout(pending.timeout);
     let Ok(frame) = received else {
         tracing::info!(
@@ -572,6 +598,9 @@ pub(super) fn poll_pending_swap(
     pending: &mut Option<PendingSwap>,
     dims: &[(u32, u32)],
 ) -> Option<FadeState> {
+    if paper_control::transitions::lead(pending.as_ref()?.req.not_before_ms).is_some() {
+        return None;
+    }
     let received = match pending.as_ref()?.rx.try_recv() {
         Ok(frame) => Some(Ok(frame)),
         Err(std::sync::mpsc::TryRecvError::Empty)
@@ -592,14 +621,34 @@ pub(super) fn poll_pending_swap(
     }
 }
 
+fn swap_look(shader: Option<&str>, seen: &Mutex<BTreeSet<String>>) -> (Option<i32>, Option<usize>) {
+    let style = shader.and_then(paper_shaders::sand_style_index);
+    let effect = if style.is_none() { shader.and_then(paper_shaders::effect_index) } else { None };
+    if let Some(name) =
+        shader.filter(|name| style.is_none() && effect.is_none() && !PLAIN_SWAPS.contains(name))
+    {
+        warn_unknown_effect(seen, name);
+    }
+    (style, effect)
+}
+
+fn warn_unknown_effect(seen: &Mutex<BTreeSet<String>>, name: &str) -> bool {
+    let first = seen.lock().unwrap_or_else(PoisonError::into_inner).insert(name.to_string());
+    if first {
+        tracing::warn!("skwd-wall-vk: transition effect {name} unknown, playing a plain swap");
+    }
+    first
+}
+
 fn finish_swap(
     mut pending: PendingSwap,
     SendFrame(frame, pts): SendFrame,
     dims: &[(u32, u32)],
 ) -> FadeState {
-    let (bw, bh) = (frame.width(), frame.height());
+    let (bw, bh) = decode::picture::shown_size(&frame);
     let uvs_b: Vec<[f32; 4]> = dims.iter().map(|&(w, h)| mode_uv(bw, bh, w, h)).collect();
     let still_b = pending.still.load(std::sync::atomic::Ordering::Relaxed);
+    crate::transition_colours::adopt(pending.req.colours.take());
     let shader = pending
         .req
         .drawing
@@ -607,19 +656,21 @@ fn finish_swap(
         .map(|_| paper_shaders::DRAWING_SHADER)
         .or(pending.req.shader.as_deref())
         .map(paper_shaders::resolve_shader);
-    let style = shader.and_then(paper_shaders::sand_style_index);
-    let effect = if style.is_none() { shader.and_then(paper_shaders::effect_index) } else { None };
+    let (style, effect) = swap_look(shader, &WARNED_EFFECTS);
     tracing::info!(
         "skwd-wall-vk: swap to {} ({}ms, style {:?}, effect {:?})",
         pending.req.to,
         pending.req.duration_ms,
         style,
-        effect.map(|fx| paper_shaders::EFFECTS[fx].0)
+        effect.and_then(paper_shaders::effect_name)
     );
     FadeState {
         drawing: pending.req.drawing,
         drawing_texture: None,
+        analysis: pending.req.analysis,
+        analysis_maps: None,
         rx: pending.rx,
+        skip: pending.skip,
         abort: pending.abort,
         worker: pending.worker.take(),
         cur: (frame, pts),
@@ -628,11 +679,16 @@ fn finish_swap(
         speed: env_speed(),
         t0: Instant::now(),
         dur_ms: pending.req.duration_ms,
+        timing: paper_control::transitions::TakeTiming::worker(pending.req.shader.as_deref()),
         uvs: uvs_b,
         style,
         effect,
+        seed: paper_shaders::transition_seed(),
         still_b,
         first_frame: true,
+        not_before_ms: pending.req.not_before_ms,
+        timeline: pending.timeline.get().copied(),
+        span: pending.span.get().copied(),
         path: pending.req.to,
     }
 }
@@ -652,6 +708,16 @@ pub(super) fn next_pending(
     Ok((frame, pts))
 }
 
+pub(super) fn presented_frame(
+    pattern: Option<&str>,
+    frame: &ffmpeg_the_third::frame::Video,
+) -> Result<Option<ffmpeg_the_third::frame::Video>> {
+    if pattern.is_some() {
+        return Ok(None);
+    }
+    decode::retain_frame(frame).map(Some)
+}
+
 pub(super) fn promote_transition_target(
     fade: &mut Option<FadeState>,
     pending: &mut Option<(decode::RenderFrame, f64)>,
@@ -665,15 +731,36 @@ pub(super) fn promote_transition_target(
     true
 }
 
+fn incoming<'a>(
+    fade: &'a FadeState,
+    si: usize,
+    sw_b: Option<&'a FrameSlot>,
+    rgba_b: Option<&'a RgbaStillSource>,
+) -> (vk::Src<'a>, [f32; 4]) {
+    let src = rgba_b.map_or_else(
+        || src_of(&fade.cur.0, sw_b),
+        |still| {
+            fade.drawing_texture.as_ref().map_or(vk::Src::Rgba(still.texture.view), |drawing| {
+                drawing.source(still.texture.view)
+            })
+        },
+    );
+    (src, rgba_b.map_or(fade.uvs[si], |still| still.uvs[si]))
+}
+
 pub(super) fn prepare_transition_pipelines(
     renderers: &mut [vk::Renderer],
     fade: &FadeState,
+    photo: Option<&RgbaStillSource>,
     rgba: bool,
 ) -> Result<()> {
-    for renderer in renderers {
+    for (si, renderer) in renderers.iter_mut().enumerate() {
+        renderer.seed_transition(fade.seed);
         if let Some(effect) = fade.effect {
             renderer.effect_pipeline(effect)?;
-            renderer.prepare_transition(effect)?;
+            renderer.prepare_transition(effect, fade.analysis_maps.as_ref())?;
+            let (_, uv) = incoming(fade, si, None, photo);
+            renderer.place_grains(uv)?;
         } else {
             renderer.clear_transition()?;
             renderer.ensure_transition_pipelines()?;
@@ -683,6 +770,15 @@ pub(super) fn prepare_transition_pipelines(
         }
     }
     Ok(())
+}
+
+pub(super) fn repeats_content(
+    repaint: bool,
+    pattern: Option<&str>,
+    content: Option<u64>,
+    previous: Option<u64>,
+) -> bool {
+    !repaint && pattern.is_none() && content.is_some() && content == previous
 }
 
 pub(super) fn content_hash(frame: &ffmpeg_the_third::frame::Video) -> Option<u64> {
@@ -753,15 +849,7 @@ pub(super) fn render_video(
     let (Some(fade), Some(t)) = (fade, fade_mix) else {
         return renderer.render_to(rt, export, &src_a, uv_a);
     };
-    let src_b = rgba_b.map_or_else(
-        || src_of(&fade.cur.0, sw_b),
-        |still| {
-            fade.drawing_texture.as_ref().map_or(vk::Src::Rgba(still.texture.view), |drawing| {
-                drawing.source(still.texture.view)
-            })
-        },
-    );
-    let uv_b = rgba_b.map_or(fade.uvs[si], |still| still.uvs[si]);
+    let (src_b, uv_b) = incoming(fade, si, sw_b, rgba_b);
     if t <= 0.0 {
         return renderer.render_to(rt, export, &src_a, uv_a);
     }
@@ -811,74 +899,8 @@ pub(super) fn render_pattern(
     Ok(())
 }
 
-pub(super) fn commit_at(
-    s0: &mut wayland::SurfaceUi,
-    now: u64,
-    pts: f64,
-    prev_pts: f64,
-    speed: f64,
-    base: &mut Option<(u64, f64)>,
-    wall_anchor: &mut Option<(u64, f64)>,
-    scheduled_q: &mut std::collections::VecDeque<u64>,
-    flip_hist: &mut Vec<u64>,
-    prev_commit_ns: u64,
-    prev_step_ns: u64,
-) -> u64 {
-    let refresh = if s0.refresh_ns > 0 { s0.refresh_ns as u64 } else { 6_944_444 };
-    absorb_feedback(s0, scheduled_q, flip_hist, base);
-    if base.is_none() && s0.last_flip_ns != 0 {
-        *base = Some((s0.last_flip_ns, pts));
-    }
-    let Some((bf, bp)) = base.as_mut() else {
-        scheduled_q.push_back(0);
-        if pts < prev_pts {
-            *wall_anchor = Some(((prev_commit_ns + prev_step_ns).max(now), pts));
-        }
-        let (t0, pts0) = wall_anchor.get_or_insert((now, pts));
-        let target = (*t0 as f64 + (pts - *pts0) / speed * 1e9) as i64;
-        if pace_stalled(target, now, refresh) {
-            *t0 = now;
-            *pts0 = pts;
-            return now;
-        }
-        return target.max(now as i64) as u64;
-    };
-    if pts < prev_pts {
-        *bf = loop_frame_target(prev_commit_ns, prev_step_ns, now, refresh);
-        *bp = pts;
-    }
-    let mut tf = frame_target(*bf, *bp, pts, speed, refresh);
-    if pace_stalled(tf as i64, now, refresh) {
-        *bf = now;
-        *bp = pts;
-        tf = now;
-    }
-    scheduled_q.push_back(tf);
-    (tf.saturating_sub(refresh) + 1_500_000).max(now)
-}
-
-pub(super) fn absorb_feedback(
-    s0: &mut wayland::SurfaceUi,
-    scheduled_q: &mut std::collections::VecDeque<u64>,
-    flip_hist: &mut Vec<u64>,
-    base: &mut Option<(u64, f64)>,
-) {
-    for flip in s0.feedbacks.drain(..) {
-        let sched = scheduled_q.pop_front();
-        if flip == 0 {
-            continue;
-        }
-        flip_hist.push(flip);
-        if let Some(sched) = sched
-            && sched != 0
-        {
-            let err = flip as i64 - sched as i64;
-            let step = ((err as f64) * 0.08).clamp(-600_000.0, 600_000.0) as i64;
-            if let Some((bf, _)) = base.as_mut() {
-                *bf = (*bf as i64 + step).max(0) as u64;
-            }
-        }
-    }
+pub(super) fn refresh_ns(surface: &wayland::SurfaceUi) -> u64 {
+    if surface.refresh_ns > 0 { u64::from(surface.refresh_ns) } else { FALLBACK_REFRESH_NS }
 }
 
 pub(super) fn report_flips(
@@ -887,7 +909,7 @@ pub(super) fn report_flips(
     frames: u64,
     report: &mut Instant,
 ) {
-    let refresh = if s0.refresh_ns > 0 { s0.refresh_ns as u64 } else { 6_944_444 };
+    let refresh = refresh_ns(s0);
     let mut hist = std::collections::BTreeMap::new();
     for win in flip_hist.windows(2) {
         let slots = ((win[1] - win[0]) as f64 / refresh as f64).round() as i64;
@@ -902,6 +924,18 @@ pub(super) fn report_flips(
     );
     flip_hist.clear();
     *report = Instant::now();
+}
+
+pub(super) fn capture_rgba(
+    renderer: &mut vk::Renderer,
+    size: (u32, u32),
+    draw: impl FnOnce(&mut vk::Renderer, &vk::RenderTarget, &mut vk::ExportImage) -> Result<()>,
+) -> Result<image::RgbaImage> {
+    let (width, height) = size;
+    let mut export = renderer.create_export_image_opts(width, height, false)?;
+    let target = renderer.create_export_target(&export, width, height)?;
+    draw(renderer, &target, &mut export)?;
+    read_rgba_export(renderer, &export, size)
 }
 
 pub(super) fn read_rgba_export(

@@ -5,7 +5,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let (dir, needle) = (&args[1], &args[2]);
     let pkg = Package::open(&std::path::Path::new(dir).join("scene.pkg")).expect("pkg");
-    let model = paper_scene::model::load_with(&pkg, &Assets::discover(None)).expect("model");
+    let model = paper_scene::model::load_with(&pkg, &Assets::new(None)).expect("model");
     println!("---- skipped\n{:?}", model.skipped);
     for layer in &model.layers {
         let effects: Vec<(String, usize, usize, usize)> = layer

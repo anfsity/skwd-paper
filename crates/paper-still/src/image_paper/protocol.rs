@@ -150,7 +150,7 @@ impl wayland_client::Dispatch<WlCallback, StartupSync> for App {
         _: &QueueHandle<Self>,
     ) {
         if state.startup_readiness.complete_sync() {
-            crate::ipc::signal_ready();
+            crate::ipc::signal_ready(state.swap_token.take());
         }
     }
 }

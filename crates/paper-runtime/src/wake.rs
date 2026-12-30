@@ -30,6 +30,11 @@ impl Pipe {
         }
     }
 
+    pub fn ready(&self) -> bool {
+        let mut poll = libc::pollfd { fd: self.read_fd(), events: libc::POLLIN, revents: 0 };
+        unsafe { libc::poll(&raw mut poll, 1, 0) > 0 }
+    }
+
     pub fn drain(&self) {
         let mut buf = [0u8; 64];
         unsafe {

@@ -82,6 +82,7 @@ struct Track {
     parent: Option<usize>,
     base: [f32; COMPONENTS],
     previous: Option<[f32; COMPONENTS]>,
+    id: usize,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -103,6 +104,7 @@ pub(crate) struct Timeline<'a> {
     pub(crate) fps: f32,
     pub(crate) length: f32,
     pub(crate) clock: usize,
+    pub(crate) id: usize,
 }
 
 #[derive(Debug)]
@@ -154,6 +156,12 @@ pub(crate) struct Clocks {
 pub struct Bindings {
     tracks: Vec<Track>,
     pub(crate) clocks: Rc<RefCell<Clocks>>,
+    next_id: usize,
+}
+
+pub(crate) fn resolve(object: &mut Value) -> Result<()> {
+    Bindings::parse(object)?.apply(object, 0.0);
+    Ok(())
 }
 
 fn number(value: &Value) -> Option<f32> {
@@ -343,6 +351,7 @@ impl Track {
             channels,
             base,
             previous: None,
+            id: 0,
         };
         let clock = Clock {
             fps: timing.fps,
@@ -465,6 +474,10 @@ impl Clocks {
         }
     }
 
+    pub(crate) fn command(&mut self, index: usize, op: usize, value: f32) -> Option<f32> {
+        Control::ALL.get(op).and_then(|op| self.control(index, *op, value))
+    }
+
     pub(crate) fn control(&mut self, index: usize, op: Control, value: f32) -> Option<f32> {
         let clock = self.entries.get_mut(index)?;
         match op {
@@ -505,25 +518,84 @@ impl Bindings {
     pub fn parse(scene: &mut Value) -> Result<Self> {
         let mut bindings = Self::default();
         bindings.collect(scene, &mut Vec::new(), &mut 0)?;
-        for index in 0..bindings.tracks.len() {
-            bindings.tracks[index].parent = bindings.tracks[index]
-                .parent_path
-                .as_ref()
-                .and_then(|path| bindings.tracks.iter().position(|t| &t.path == path));
+        bindings.link(0)?;
+        Ok(bindings)
+    }
+
+    pub(crate) fn adopt(&mut self, slot: usize, object: &mut Value) -> Result<()> {
+        let start = self.tracks.len();
+        let mut budget = self.tracks.iter().flat_map(|track| &track.channels).map(Vec::len).sum();
+        let mut path = vec![Part::Key(keys::OBJECTS.to_owned()), Part::Index(slot)];
+        let collected =
+            self.collect(object, &mut path, &mut budget).and_then(|()| self.link(start));
+        if collected.is_err() {
+            self.tracks.truncate(start);
         }
-        for index in 0..bindings.tracks.len() {
+        let mut clocks = self.clocks.borrow_mut();
+        let time = clocks.time;
+        clocks.entries.truncate(self.tracks.len());
+        for clock in &mut clocks.entries[start..] {
+            clock.since = time;
+        }
+        collected
+    }
+
+    pub(crate) fn release(&mut self, slot: usize) -> bool {
+        let owned: Vec<bool> = self
+            .tracks
+            .iter()
+            .map(|track| {
+                matches!(track.path.as_slice(),
+                [Part::Key(root), Part::Index(index), ..] if root == keys::OBJECTS && *index == slot)
+            })
+            .collect();
+        if !owned.contains(&true) {
+            return false;
+        }
+        let remap: Vec<usize> = owned
+            .iter()
+            .scan(0, |kept, owned| {
+                let index = *kept;
+                *kept += usize::from(!owned);
+                Some(index)
+            })
+            .collect();
+        let mut flags = owned.iter();
+        self.tracks.retain(|_| flags.next() == Some(&false));
+        for track in &mut self.tracks {
+            track.parent = track.parent.map(|parent| remap[parent]);
+        }
+        let mut flags = owned.iter();
+        self.clocks.borrow_mut().entries.retain(|_| flags.next() == Some(&false));
+        true
+    }
+
+    pub(crate) fn time(&self) -> f32 {
+        self.clocks.borrow().time
+    }
+
+    fn link(&mut self, start: usize) -> Result<()> {
+        for index in start..self.tracks.len() {
+            self.tracks[index].parent = self.tracks[index].parent_path.as_ref().and_then(|path| {
+                self.tracks[start..]
+                    .iter()
+                    .position(|track| &track.path == path)
+                    .map(|offset| start + offset)
+            });
+        }
+        for index in start..self.tracks.len() {
             let mut root = index;
-            let mut remaining = bindings.tracks.len();
-            while let Some(parent) = bindings.tracks[root].parent {
+            let mut remaining = self.tracks.len() - start;
+            while let Some(parent) = self.tracks[root].parent {
                 if remaining == 0 {
                     return Err(anyhow!("property keyframe clocks contain a parent cycle"));
                 }
                 remaining -= 1;
                 root = parent;
             }
-            bindings.tracks[index].parent = (root != index).then_some(root);
+            self.tracks[index].parent = (root != index).then_some(root);
         }
-        Ok(bindings)
+        Ok(())
     }
 
     fn collect(&mut self, value: &mut Value, path: &mut Vec<Part>, keys: &mut usize) -> Result<()> {
@@ -532,7 +604,8 @@ impl Bindings {
             if self.tracks.len() >= TRACK_LIMIT || *keys > KEY_LIMIT {
                 return Err(anyhow!("property keyframes exceed the scene budget"));
             }
-            self.tracks.push(track);
+            self.tracks.push(Track { id: self.next_id, ..track });
+            self.next_id += 1;
             self.clocks.borrow_mut().entries.push(clock);
             value.as_object_mut().unwrap().remove(keys::ANIMATION);
             if value.get(keys::SCRIPT).is_none() && value.get(keys::USER).is_none() {
@@ -586,6 +659,7 @@ impl Bindings {
                 fps: clocks.entries[index].fps,
                 length: clocks.entries[index].length,
                 clock: self.clock(index),
+                id: track.id,
             })
             .collect()
     }

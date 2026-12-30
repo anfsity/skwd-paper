@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
+publish = false
 description = "Font shaping and glyph rasterisation shared by Paper renderers"
 
 [dependencies]

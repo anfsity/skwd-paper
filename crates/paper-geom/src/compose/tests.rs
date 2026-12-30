@@ -144,7 +144,7 @@ fn view(img: &image::RgbaImage) -> super::SrcImage<'_> {
 #[test]
 fn resample_downscale() {
     let img = gradient(64, 48);
-    let ours = resample_view(&view(&img), 0, 0, 64, 48, 23, 17);
+    let ours = resample_view(&view(&img), [0, 0, 64, 48], [23, 17], [0, 0, 23, 17]);
     let theirs = imageops::resize(&img, 23, 17, FilterType::Triangle);
     assert!(max_channel_diff(&ours, &theirs) <= 2);
 }
@@ -152,7 +152,7 @@ fn resample_downscale() {
 #[test]
 fn resample_upscale() {
     let img = gradient(9, 7);
-    let ours = resample_view(&view(&img), 0, 0, 9, 7, 31, 22);
+    let ours = resample_view(&view(&img), [0, 0, 9, 7], [31, 22], [0, 0, 31, 22]);
     let theirs = imageops::resize(&img, 31, 22, FilterType::Triangle);
     assert!(max_channel_diff(&ours, &theirs) <= 2);
 }
@@ -160,7 +160,7 @@ fn resample_upscale() {
 #[test]
 fn resample_crop_view() {
     let img = gradient(40, 30);
-    let ours = resample_view(&view(&img), 8, 5, 24, 20, 12, 10);
+    let ours = resample_view(&view(&img), [8, 5, 24, 20], [12, 10], [0, 0, 12, 10]);
     let cropped = imageops::crop_imm(&img, 8, 5, 24, 20).to_image();
     let theirs = imageops::resize(&cropped, 12, 10, FilterType::Triangle);
     assert!(max_channel_diff(&ours, &theirs) <= 2);
@@ -249,4 +249,40 @@ fn blurred_backdrop_keeps_center_sharp_and_ignores_saved_color() {
     let border = px(&out, 8, 3, 0);
     assert!(border[0] > 0 && border[2] > 0);
     assert_eq!(border[1], 0);
+}
+
+#[test]
+fn area_matches_full() {
+    let pixels: Vec<u8> = (0..37 * 23 * 4).map(|index| (index * 7 % 251) as u8).collect();
+    let source = Raster { width: 37, height: 23, pixels: &pixels };
+    let backgrounds = [
+        Background::default(),
+        Background { color: [20, 80, 160], blur: false },
+        Background { color: [0; 3], blur: true },
+    ];
+    for mode in FillMode::ALL {
+        for surface in [[64, 36], [50, 80], [16, 9], [37, 23], [120, 40], [384, 216], [97, 300]] {
+            for background in backgrounds {
+                let (width, _, full) = compose(source, surface, mode, background);
+                let [surf_w, surf_h] = surface;
+                for area in [
+                    [0, 0, surf_w, surf_h],
+                    [3, 2, 9, 7],
+                    [surf_w / 2, surf_h / 3, surf_w / 2, surf_h / 2],
+                    [surf_w - 5, surf_h - 4, 9, 9],
+                ] {
+                    let (shown_area, shown) = compose_area(source, surface, mode, background, area);
+                    let [left, top, columns, rows] = shown_area;
+                    assert_eq!(shown_area, clamp(area, surface));
+                    let expected: Vec<u8> = (top..top + rows)
+                        .flat_map(|y| {
+                            let start = ((y * width + left) * 4) as usize;
+                            full[start..start + (columns * 4) as usize].to_vec()
+                        })
+                        .collect();
+                    assert_eq!(shown, expected, "{mode:?} {surface:?} {area:?} {background:?}");
+                }
+            }
+        }
+    }
 }

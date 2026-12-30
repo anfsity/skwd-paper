@@ -17,3 +17,12 @@ fn blocked_deny_set() {
 fn reexec_unarmed() {
     assert_eq!(super::reexec(Vec::new()), "reexec thread not armed");
 }
+
+pub(crate) fn sandboxed<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+    std::thread::spawn(move || {
+        crate::sandbox::restrict_renderer().expect("sandbox");
+        work()
+    })
+    .join()
+    .expect("sandboxed thread")
+}

@@ -1,9 +1,8 @@
-use crate::read::Reader;
 use anyhow::{Context, Result, anyhow};
 use std::collections::HashMap;
 
 pub const MAX_PACKAGE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
-pub const MAX_PACKAGE_ENTRIES: usize = 32_768;
+pub const MAX_PACKAGE_ENTRIES: usize = paper_control::we_package::MAX_ENTRIES;
 pub const MAX_PACKAGE_ENTRY_BYTES: usize = MAX_PACKAGE_BYTES as usize;
 
 #[derive(Clone)]
@@ -18,11 +17,7 @@ pub struct Package {
     path: Option<std::path::PathBuf>,
 }
 
-pub struct Entry {
-    pub path: String,
-    pub offset: usize,
-    pub len: usize,
-}
+pub use paper_control::we_package::PkgEntry as Entry;
 
 enum Mapping {
     Owned(Vec<u8>),
@@ -103,23 +98,8 @@ impl Package {
     fn build(map: Mapping) -> Result<Self> {
         let (version, entries, data_start) = {
             let data = map.bytes();
-            let mut reader = Reader::new(data);
-            let version = reader.len_string(32)?;
-            if !version.starts_with("PKGV") {
-                return Err(anyhow!("bad pkg magic {version:?}"));
-            }
-            let count = reader.u32()? as usize;
-            if count > MAX_PACKAGE_ENTRIES {
-                return Err(anyhow!("implausible entry count {count}"));
-            }
-            let mut entries = Vec::with_capacity(count.min(4096));
-            for _ in 0..count {
-                let path = reader.len_string(4096)?;
-                let offset = reader.u32()? as usize;
-                let len = reader.u32()? as usize;
-                entries.push(Entry { path, offset, len });
-            }
-            let data_start = reader.pos();
+            let paper_control::we_package::PkgIndex { version, entries, data_start } =
+                paper_control::we_package::read_index(&mut &data[..])?;
             for entry in &entries {
                 let end = entry
                     .offset

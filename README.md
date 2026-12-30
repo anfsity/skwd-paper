@@ -48,6 +48,8 @@ Repository for the wayland wallpaper daemon Skwd-paper, which can be used comple
 | Moving crop relay | `--effect crop-relay` |
 | Theme-coloured arcade | `--effect sunlit-arcade` |
 | Framed paper heart | `--effect paper-heart` |
+| Cloudburst | `--effect cloudburst` |
+| Rain window | `--effect rain-window` |
 | Pixelate | `--effect pixelate` |
 | Iris | `--effect iris` |
 | Glitch | `--effect glitch` |
@@ -96,10 +98,25 @@ Repository for the wayland wallpaper daemon Skwd-paper, which can be used comple
 | Choose a transition | `--effect sand-mobius` |
 | Choose the starting image or video | `--transition-from previous.jpg` |
 | Override duration: 50-10000 ms | `--duration-ms 800` |
+| Recolour a transition; repeat for more effects | `--colours paper-heart=#1b1824,#e94b42` |
 
-Photo cutout and slats last 3.4 seconds, crop relay 3 seconds, arcade 3.1 seconds, and paper heart 3.9 seconds. Other effects default to 600 ms. `skwd-paper transitions` lists the selected presets and their durations as JSON.
+Photo cutout and slats last 3.4 seconds, crop relay 3 seconds, arcade 3.1 seconds, paper heart 3.9 seconds, cloudburst 3.6 seconds and rain window 3 seconds. Other effects default to 600 ms. `skwd-paper transitions` lists the selected presets and their durations as JSON.
 
-The arcade reads the current Skwd palette when the transition starts. Standalone use falls back to a saved palette; `SKWD_PAPER_PALETTE` can point to another `colors.json` file with `surface`, `surfaceVariant`, `primaryContainer` and `secondaryContainer` colours.
+These transitions paint areas in their own colours. `--colours` takes one `#rrggbb` colour per area, in this order; without it the arcade follows the Skwd palette and the others keep their designed colours.
+
+| Effect | Colours in order |
+| --- | --- |
+| `photo-cutout` | backdrop, panel, second panel |
+| `slat-turn` | backdrop |
+| `sunlit-arcade` | backdrop, floor, columns |
+| `paper-heart` | backdrop wash, heart |
+| `circle-crop` | backdrop |
+| `fadecolor` | fade colour |
+| `ink-splash` | ink |
+| `directional-scaled` | backdrop |
+| `puzzle-right` | backdrop |
+
+The arcade reads the current Skwd palette when the transition starts. With Deck, the colours come from Deck's transition settings. On its own, Paper reads the `colors.json` that `SKWD_PAPER_PALETTE` points at, then `colors.json` in `$SKWD_WALL_V2_CACHE`, `~/.cache/skwd-wall-v2` and `~/.cache/skwd` (`$XDG_CACHE_HOME` replaces `~/.cache`), and keeps the designed colours when none is readable. The arcade uses `surface`, `surfaceVariant` and `primaryContainer` (or `primary`, mixed toward `surface`); an area whose colour is missing keeps its designed colour. Any `--colours` replaces the palette, so list the arcade too when you want both.
 
 ## Fill modes
 

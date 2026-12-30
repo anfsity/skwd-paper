@@ -25,6 +25,7 @@ fn chained_presets_inherit_declarations_and_override_in_order() {
     let properties = resolved.declarations();
     assert_eq!(properties["rain"], json!({"type":"bool","value":false,"text":"Rain"}));
     assert_eq!(properties["clock"]["value"], true);
+    assert_eq!(Value::Object(resolved.preset), json!({"rain":false,"clock":true}));
     assert_eq!(read(&base).unwrap()["general"]["properties"]["rain"]["value"], true);
 }
 
@@ -88,4 +89,18 @@ fn video_file_resolves_through_presets_and_stays_inside_the_item() {
     }
     let untyped = item(root.path(), "4", &json!({}));
     assert_eq!(Project::resolve(&untyped).unwrap().kind(), None);
+}
+
+#[test]
+fn declaration_order_kept() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("1");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(
+        dir.join("project.json"),
+        b"\xef\xbb\xbf{\"title\":\"x\",\"general\":{\"supportsvideo\":[1,2],\"properties\":{\"zeta\":{\"order\":1},\"alpha\":{\"order\":1,\"text\":{\"nested\":true}},\"mid\":{}}}}",
+    )
+    .unwrap();
+    let project = Project::resolve(&dir).unwrap();
+    assert_eq!(project.declaration_order(), ["zeta", "alpha", "mid"]);
 }

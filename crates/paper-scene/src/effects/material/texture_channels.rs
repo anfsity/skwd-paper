@@ -5,6 +5,7 @@ const ALPHA_WRITING: &str = "alphawriting";
 const ALPHA_DEFAULT: &str = "default";
 const ALPHA_DISABLED: &str = "disabled";
 const DOUBLE_BUFFERED: &str = "DOUBLEBUFFERED";
+const SHADER_UNAVAILABLE: &str = "puppet channel material shader unavailable";
 
 pub struct Channels {
     pub geometry: channels::Geometry,
@@ -66,7 +67,7 @@ pub(super) fn load(
     combos.insert(channels::COMBO.into(), geometry.rows as i64);
     pass[super::super::COMBOS_FIELD] = serde_json::to_value(combos).expect("channel combos");
     let mut passes = build_material(pkg, assets, &material, None, None, None, None)
-        .ok_or("puppet channel material shader unavailable")?;
+        .ok_or_else(|| assets.skip_reason(SHADER_UNAVAILABLE.into()))?;
     let mut pass = passes.remove(0);
     if pass.textures.is_empty() {
         pass.textures.push(Some(source));

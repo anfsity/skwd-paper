@@ -94,7 +94,7 @@ fn prelit_image_extent() {
         field.copy_from_slice(&[8_u32, 4][slot].to_le_bytes());
     }
     let row = prelit_row(&texture, PRELIT_SCENE);
-    assert_eq!((row[16][0], row[47][0]), (113, 142));
+    assert_eq!((row[16][0], row[47][0]), (114, 141));
 }
 
 #[test]

@@ -47,7 +47,7 @@ fn writes_header_once() {
 }
 
 fn scene(output: Option<&str>) -> WidgetScene {
-    use paper_control::{ClockStyle, Face, Labels, Palette, Pin, Widget};
+    use paper_control::{ClockStyle, Depth, Face, Labels, Palette, Pin, Widget};
     WidgetScene {
         widgets: vec![Widget {
             face: Face::Clock(ClockStyle::Aperture),

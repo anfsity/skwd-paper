@@ -124,10 +124,18 @@ fn policy_golden_line() {
     configured.transition = Some(TransitionPolicy {
         drawing_source: None,
         drawing: None,
+        analysis: None,
         fps: None,
         from: Some("/wall/a.png".into()),
         effect: Some("sand-bloom".into()),
         duration_ms: Some(700),
+        start_ms: None,
+        colours: None,
+        titles: crate::TransitionTitles::default(),
+        references: crate::TransitionReferences::default(),
+        not_before_ms: Some(812_460),
+        notice_ms: Some(80),
+        shown: BTreeMap::new(),
     });
     let policy = RendererPolicy {
         transition_fps: None,
@@ -154,6 +162,7 @@ fn policy_golden_line() {
             clamp: Some(SceneClamp::Border),
         }),
         output_fps: [("DP-1".into(), 60), ("DP-2".into(), 120)].into(),
+        software_decode: Some(true),
     };
     let request = Request::new(
         15,
@@ -166,12 +175,12 @@ fn policy_golden_line() {
     let golden = concat!(
         r#"{"id":15,"method":"paper.apply","params":{"assignments":["#,
         r#"{"outputs":["DP-1"],"source":{"kind":"video","path":"/wall/b.mp4"},"#,
-        r#""transition":{"from":"/wall/a.png","effect":"sand-bloom","duration_ms":700}}],"#,
+        r#""transition":{"from":"/wall/a.png","effect":"sand-bloom","duration_ms":700,"not_before_ms":812460,"notice_ms":80}}],"#,
         r#""replace_all":true,"policy":{"idle_seconds":45,"transitions_enabled":true,"#,
         r#""sand":{"quality":"low","scope":"primary","primary":"DP-1","sharp":true,"fps":30},"#,
         r#""scene":{"fps":60,"disable_particles":true,"assets_dir":"/we/assets","#,
         r#""max_dimension":2048,"max_effect_chains":4,"max_effect_passes":8,"strict":true,"clamp":"border"},"#,
-        r#""output_fps":{"DP-1":60,"DP-2":120}}}}"#,
+        r#""output_fps":{"DP-1":60,"DP-2":120},"software_decode":true}}}"#,
         "\n"
     );
     assert_eq!(encode_ndjson(&request).unwrap(), golden);
@@ -266,38 +275,10 @@ fn rejects_unsafe_controls() {
     );
 
     for transition in [
-        TransitionPolicy {
-            drawing_source: None,
-            drawing: None,
-            fps: None,
-            from: Some(String::new()),
-            effect: None,
-            duration_ms: None,
-        },
-        TransitionPolicy {
-            drawing_source: None,
-            drawing: None,
-            fps: None,
-            from: Some("--old".into()),
-            effect: None,
-            duration_ms: None,
-        },
-        TransitionPolicy {
-            drawing_source: None,
-            drawing: None,
-            fps: None,
-            from: None,
-            effect: Some("../fade".into()),
-            duration_ms: None,
-        },
-        TransitionPolicy {
-            drawing_source: None,
-            drawing: None,
-            fps: None,
-            from: None,
-            effect: None,
-            duration_ms: Some(49),
-        },
+        TransitionPolicy { from: Some(String::new()), ..Default::default() },
+        TransitionPolicy { from: Some("--old".into()), ..Default::default() },
+        TransitionPolicy { effect: Some("../fade".into()), ..Default::default() },
+        TransitionPolicy { duration_ms: Some(49), ..Default::default() },
     ] {
         assert!(transition.validate().is_err());
     }
@@ -374,7 +355,10 @@ fn request_method_goldens() {
         encode_ndjson(&reset).unwrap(),
         "{\"id\":13,\"method\":\"paper.capabilities\",\"params\":{\"reset_decode_cache\":true}}\n"
     );
-    let ready = Request::new(0, RequestParams::Ready(RendererReady { pid: 321, generation: 44 }));
+    let ready = Request::new(
+        0,
+        RequestParams::Ready(RendererReady { pid: 321, generation: 44, mirror: true }),
+    );
     assert_eq!(
         encode_ndjson(&ready).unwrap(),
         "{\"id\":0,\"method\":\"paper.ready\",\"params\":{\"pid\":321,\"generation\":44}}\n"
@@ -382,6 +366,17 @@ fn request_method_goldens() {
     let ready_without_id =
         "{\"method\":\"paper.ready\",\"params\":{\"pid\":321,\"generation\":44}}\n";
     assert_eq!(decode_ndjson::<Request>(ready_without_id).unwrap(), ready);
+    let mapped = Request::new(
+        0,
+        RequestParams::Mapped(RendererReady { pid: 321, generation: 44, mirror: true }),
+    );
+    assert_eq!(
+        encode_ndjson(&mapped).unwrap(),
+        "{\"id\":0,\"method\":\"paper.mapped\",\"params\":{\"pid\":321,\"generation\":44}}\n"
+    );
+    let mapped_without_id =
+        "{\"method\":\"paper.mapped\",\"params\":{\"pid\":321,\"generation\":44}}\n";
+    assert_eq!(decode_ndjson::<Request>(mapped_without_id).unwrap(), mapped);
     let failed = Request::new(
         0,
         RequestParams::Failed(RendererFailed {
@@ -432,6 +427,25 @@ fn request_method_goldens() {
 }
 
 #[test]
+fn shortcut_golden_line() {
+    let shortcut = Request::new(
+        0,
+        RequestParams::Shortcut(RendererShortcut {
+            pid: 321,
+            directory: "/we/1234".into(),
+            name: "launcher1".into(),
+        }),
+    );
+    let line = concat!(
+        r#"{"id":0,"method":"paper.shortcut","params":{"pid":321,"#,
+        r#""directory":"/we/1234","name":"launcher1"}}"#,
+        "\n"
+    );
+    assert_eq!(encode_ndjson(&shortcut).unwrap(), line);
+    assert_eq!(decode_ndjson::<Request>(line).unwrap(), shortcut);
+}
+
+#[test]
 fn response_goldens() {
     let assignment = assignment(&["DP-1"], Source::video("/wall/a.mp4"));
     let status = AssignmentStatus::from_assignment(&assignment, 44, Some(321), true);
@@ -465,15 +479,15 @@ fn response_goldens() {
     assert_eq!(
         encode_ndjson(&capabilities).unwrap(),
         concat!(
-            r#"{"id":10,"result":{"protocol":"skwd-paper","version":1,"#,
+            r#"{"id":10,"result":{"protocol":"skwd-paper","version":2,"#,
             r#""source_kinds":["static","video","we"],"#,
             r#""fill_modes":["fill","fit","stretch","center","tile","span"],"#,
             r#""layers":["background","bottom","top","overlay"],"#,
             r#""controls":{"surface_kinds":["static","video","we"],"playback":["scoped_pause","duck"],"mirror":true,"pause":true,"audio":true,"surface_effects":true},"#,
-            r#""transitions":{"drawing":true,"drawing_max_duration_ms":20000,"startup_source_kinds":["video","we"],"#,
+            r#""transitions":{"drawing":true,"drawing_max_duration_ms":20000,"analysis_media":true,"startup_source_kinds":["video","we"],"#,
             r#""static_overlay":true,"default_effect":"fade","default_duration_ms":600,"#,
             r#""min_duration_ms":50,"max_duration_ms":10000},"#,
-            r#""renderer_policy":{"shared_outputs":true,"surface":true,"idle":true,"sand":true,"scene":true,"output_fps":true},"#,
+            r#""renderer_policy":{"shared_outputs":true,"surface":true,"idle":true,"sand":true,"scene":true,"output_fps":true,"software_decode":true},"#,
             r#""wallpaper_engine":{"project_types":["scene","video"],"#,
             r#""rejected_project_types":["web","application"],"scene":{"#,
             r#""renderer":"native-vulkan","supported":["image-layers","effect-chains","cross-layer-render-targets","particles","puppet-skeletons","scene-audio-mixing","user-properties"],"#,
@@ -590,9 +604,20 @@ fn scene_properties_bounded() {
     let mut unnamed = serde_json::Map::new();
     unnamed.insert("  ".into(), serde_json::json!(1));
     assert_eq!(
-        Source::wallpaper_engine("/wall/item").with_properties(unnamed).validate(),
+        Source::wallpaper_engine("/wall/item").with_properties(unnamed.clone()).validate(),
         Err(ValidationError::InvalidScenePropertyName("  ".into()))
     );
+    let leaving = TransitionPolicy {
+        references: crate::TransitionReferences {
+            from_look: Some(crate::transitions::SceneLook {
+                scene: "/wall/item".into(),
+                properties: unnamed,
+            }),
+            ..crate::TransitionReferences::default()
+        },
+        ..TransitionPolicy::default()
+    };
+    assert_eq!(leaving.validate(), Err(ValidationError::InvalidScenePropertyName("  ".into())));
 }
 
 #[test]
@@ -731,6 +756,7 @@ fn mirror_request_contract() {
         RequestParams::Mirror(crate::MirrorTarget {
             output: "DP-1".into(),
             socket: "/run/lock.sock".into(),
+            shm: false,
         }),
     );
     let wire = encode_ndjson(&request).unwrap();
@@ -743,14 +769,32 @@ fn mirror_request_contract() {
     for (output, socket) in [("", "/run/lock.sock"), ("*", "/run/lock.sock"), ("DP-1", "relative")]
     {
         assert!(
-            crate::MirrorTarget { output: output.into(), socket: socket.into() }
+            crate::MirrorTarget { output: output.into(), socket: socket.into(), shm: false }
                 .validate()
                 .is_err()
         );
     }
     assert!(
-        crate::MirrorTarget { output: "DP-1".into(), socket: String::new() }.validate().is_ok()
+        crate::MirrorTarget { output: "DP-1".into(), socket: String::new(), shm: false }
+            .validate()
+            .is_ok()
     );
+}
+
+#[test]
+fn mirror_shm_contract() {
+    let target =
+        crate::MirrorTarget { output: "DP-1".into(), socket: "/run/pick.sock".into(), shm: true };
+    let request = Request::new(9, RequestParams::Mirror(target));
+    let wire = encode_ndjson(&request).unwrap();
+    assert_eq!(
+        wire,
+        "{\"id\":9,\"method\":\"paper.mirror\",\"params\":{\"output\":\"DP-1\",\"socket\":\"/run/pick.sock\",\"shm\":true}}\n"
+    );
+    assert_eq!(decode_ndjson::<Request>(&wire).unwrap(), request);
+    let lock: crate::MirrorTarget =
+        serde_json::from_str(r#"{"output":"DP-1","socket":"/run/lock.sock"}"#).unwrap();
+    assert!(!lock.shm);
 }
 
 #[test]
@@ -786,6 +830,142 @@ fn drawing_media_reference_contract() {
     transition.drawing_source = Some("/cache/reference.png".into());
     transition.drawing = None;
     assert!(transition.validate().is_err());
+}
+
+#[test]
+fn drawing_start_contract() {
+    let line =
+        r#"{"effect":"drawing","drawing":{"artifact":"/cache/drawing.json"},"start_ms":2040}"#;
+    let mut transition: TransitionPolicy = serde_json::from_str(line).unwrap();
+    assert_eq!(transition.start_ms, Some(2040));
+    assert_eq!(transition.validate(), Ok(()));
+    assert_eq!(serde_json::to_value(&transition).unwrap()["start_ms"], 2040);
+    transition.drawing = None;
+    transition.effect = None;
+    assert_eq!(transition.validate(), Ok(()));
+    let mut still = Assignment::new(vec!["DP-1".into()], Source::static_file("/wall/a.png"));
+    still.transition = Some(transition.clone());
+    let request = ApplyRequest { assignments: vec![still], replace_all: false, policy: None };
+    assert!(request.validate().is_err());
+    transition.start_ms = None;
+    assert!(!serde_json::to_string(&transition).unwrap().contains("start_ms"));
+}
+
+#[test]
+fn moment_holds_media() {
+    let transition = TransitionPolicy {
+        from: Some("/cache/frame.ppm".into()),
+        start_ms: Some(2040),
+        ..TransitionPolicy::default()
+    };
+    let mut scene = Assignment::new(vec!["DP-1".into()], Source::wallpaper_engine("/we/1"));
+    scene.transition = Some(transition.clone());
+    assert!(scene.held_take());
+    let request =
+        ApplyRequest { assignments: vec![scene.clone()], replace_all: false, policy: None };
+    assert_eq!(request.validate(), Ok(()));
+    scene.transition = Some(TransitionPolicy { start_ms: None, ..transition });
+    assert!(!scene.held_take());
+}
+
+#[test]
+fn view_sharing() {
+    let scene = Assignment::new(vec!["DP-1".into()], Source::wallpaper_engine("/we/1"));
+    let mut other = Assignment { outputs: vec!["DP-3".into()], ..scene.clone() };
+    assert!(scene.shares_view(&other));
+    other.volume = 40;
+    assert!(!scene.shares_view(&other));
+    other = Assignment { outputs: vec!["DP-3".into()], ..scene.clone() };
+    other.source = Source::wallpaper_engine("/we/2");
+    assert!(!scene.shares_view(&other));
+}
+
+fn media_take() -> serde_json::Value {
+    serde_json::json!({
+        "effect": "topo-lines",
+        "from": "/cache/frozen.ppm",
+        "start_ms": 2467,
+        "analysis": {
+            "from": "/cache/a/analysis.json",
+            "to": "/cache/b/analysis.json",
+            "from_source": "/cache/a.webp",
+            "to_source": "/cache/b.webp",
+        },
+    })
+}
+
+fn media_apply(transition: &serde_json::Value, source: Source) -> ApplyRequest {
+    let mut item = assignment(&["DP-1"], source);
+    item.transition = Some(serde_json::from_value(transition.clone()).unwrap());
+    ApplyRequest { assignments: vec![item], replace_all: false, policy: None }
+}
+
+#[test]
+fn analysis_media_contract() {
+    let wire = media_take();
+    for source in [Source::video("/wall/video.mp4"), Source::wallpaper_engine("/wall/scene")] {
+        let request = media_apply(&wire, source.clone());
+        assert_eq!(request.validate(), Ok(()));
+        assert_eq!(serde_json::to_value(&request.assignments[0].transition).unwrap(), wire);
+        let mut unnamed = wire.clone();
+        unnamed["analysis"].as_object_mut().unwrap().remove("to_source");
+        assert!(media_apply(&unnamed, source.clone()).validate().is_err(), "unnamed source");
+        for side in ["from_source", "to_source"] {
+            let mut relative = wire.clone();
+            relative["analysis"][side] = "reference.webp".into();
+            assert!(media_apply(&relative, source.clone()).validate().is_err(), "{side}");
+        }
+    }
+}
+
+#[test]
+fn take_titles_contract() {
+    for titles in [
+        serde_json::json!({"to": "Tokyo midnight rain"}),
+        serde_json::json!({"from": "Why did you leave me", "to": "Tokyo midnight rain"}),
+    ] {
+        let mut wire = media_take();
+        wire["titles"] = titles;
+        let request = media_apply(&wire, Source::video("/wall/video.mp4"));
+        assert_eq!(request.validate(), Ok(()));
+        assert_eq!(serde_json::to_value(&request.assignments[0].transition).unwrap(), wire);
+    }
+}
+
+#[test]
+fn analysis_media_advertised() {
+    let current = serde_json::to_value(CapabilitiesResult::current()).unwrap();
+    assert_eq!(current["transitions"]["analysis_media"], true);
+    let older: TransitionCapabilities = serde_json::from_value(serde_json::json!({
+        "startup_source_kinds":[],"static_overlay":true,"default_effect":"fade",
+        "default_duration_ms":1,"min_duration_ms":1,"max_duration_ms":1
+    }))
+    .unwrap();
+    assert_eq!(serde_json::to_value(older).unwrap()["analysis_media"], false);
+}
+
+#[test]
+fn analysis_older_shape() {
+    let wire = serde_json::json!({
+        "effect": "topo-lines",
+        "from": "/wall/a.png",
+        "analysis": {"from": "/cache/a/analysis.json", "to": "/cache/b/analysis.json"},
+    });
+    let request = media_apply(&wire, Source::static_file("/wall/b.png"));
+    assert_eq!(request.validate(), Ok(()));
+    assert_eq!(serde_json::to_value(&request.assignments[0].transition).unwrap(), wire);
+}
+
+#[test]
+fn assignment_start_contract() {
+    let mut video = assignment(&["DP-1"], Source::video("/wall/a.mp4"));
+    assert!(!serde_json::to_string(&video).unwrap().contains("start_ms"));
+    video.start_ms = Some(4250);
+    assert_eq!(serde_json::to_value(&video).unwrap()["start_ms"], 4250);
+    let request = ApplyRequest { assignments: vec![video], replace_all: false, policy: None };
+    assert_eq!(request.validate(), Ok(()));
+    let wire = serde_json::to_string(&request).unwrap();
+    assert_eq!(serde_json::from_str::<ApplyRequest>(&wire).unwrap(), request);
 }
 
 #[test]
@@ -878,4 +1058,200 @@ fn widgets_request_round_trips() {
     let line = encode_ndjson(&request).unwrap();
     assert!(line.contains("paper.widgets"));
     assert_eq!(decode_ndjson::<Request>(&line).unwrap(), request);
+}
+
+#[test]
+fn plasma_scene_shape() {
+    let raw = concat!(
+        r#"{"outputs":["DP-1"],"source":{"kind":"we","path":"/wall/item"},"#,
+        r#""scene":{"assets_dir":"/flatpak/assets"}}"#
+    );
+    let plasma: PlasmaAssignment = serde_json::from_str(raw).unwrap();
+    assert_eq!(plasma.scene.as_ref().unwrap().assets_dir.as_deref(), Some("/flatpak/assets"));
+    assert_eq!(plasma.assignment.source.path, "/wall/item");
+    assert_eq!(serde_json::to_string(&plasma).unwrap(), raw);
+    let older: Assignment = serde_json::from_str(raw).unwrap();
+    assert_eq!(older, plasma.assignment);
+}
+
+#[test]
+fn plasma_without_scene() {
+    let raw = r#"{"outputs":["DP-1"],"source":{"kind":"video","path":"/wall/clip.mp4"}}"#;
+    let plasma: PlasmaAssignment = serde_json::from_str(raw).unwrap();
+    assert_eq!(plasma.scene, None);
+    assert_eq!(serde_json::to_string(&plasma).unwrap(), raw);
+}
+
+#[test]
+fn plasma_pinned_shape() {
+    let raw = concat!(
+        r#"{"outputs":["DP-1"],"source":{"kind":"video","path":"/wall/clip.mp4"},"#,
+        r#""pinned_gpu":"uuid:11111111111111111111111111111111"}"#
+    );
+    let plasma: PlasmaAssignment = serde_json::from_str(raw).unwrap();
+    assert_eq!(plasma.pinned_gpu.as_deref(), Some("uuid:11111111111111111111111111111111"));
+    assert_eq!(serde_json::to_string(&plasma).unwrap(), raw);
+}
+
+#[test]
+fn plasma_drawing_round_trip() {
+    let mut target = assignment(&["DP-1"], Source::wallpaper_engine("/wall/item"));
+    target.transition = Some(TransitionPolicy {
+        from: Some("/wall/previous.png".into()),
+        effect: Some(crate::DRAWING_EFFECT.into()),
+        drawing: Some(crate::DrawingTransition {
+            artifact: "/cache/drawing/manifest.json".into(),
+            colours: crate::DrawingColours::default(),
+            ink: crate::DrawingInk::Plain,
+        }),
+        drawing_source: Some("/cache/drawing/reference.png".into()),
+        ..Default::default()
+    });
+    let plasma = PlasmaAssignment::new(
+        target,
+        Some(ScenePolicy { fps: Some(30), ..ScenePolicy::default() }),
+    );
+    let wire = serde_json::to_string(&plasma).unwrap();
+    assert!(!wire.contains("transitions"));
+    assert_eq!(serde_json::from_str::<PlasmaAssignment>(&wire).unwrap(), plasma);
+}
+
+#[test]
+fn plasma_output_transitions() {
+    let mut target = assignment(&["DP-1", "DP-2"], Source::wallpaper_engine("/wall/item"));
+    target.transition = Some(TransitionPolicy { start_ms: Some(2040), ..Default::default() });
+    let mut plasma = PlasmaAssignment::new(target, None);
+    let catch_up =
+        TransitionPolicy { duration_ms: Some(450), start_ms: Some(2040), ..Default::default() };
+    plasma.transitions.insert("DP-2".into(), catch_up.clone());
+    let wire = serde_json::to_string(&plasma).unwrap();
+    assert_eq!(serde_json::from_str::<PlasmaAssignment>(&wire).unwrap(), plasma);
+    assert_eq!(plasma.on_output(Some("DP-2")).transition, Some(catch_up));
+    assert_eq!(plasma.on_output(Some("DP-1")).transition, plasma.assignment.transition);
+    assert_eq!(plasma.on_output(None).transition, plasma.assignment.transition);
+}
+
+#[test]
+fn assignment_anchor_shape() {
+    let mut anchored = assignment(&["DP-1"], Source::video("/wall/b.mp4"));
+    anchored.start_ms = Some(6_120);
+    anchored.anchor_ms = Some(81_000);
+    let value = serde_json::to_value(&anchored).unwrap();
+    assert_eq!(
+        (value["start_ms"].clone(), value["anchor_ms"].clone()),
+        (6_120.into(), 81_000.into())
+    );
+    assert_eq!(serde_json::from_value::<Assignment>(value).unwrap(), anchored);
+    let plain = serde_json::to_value(assignment(&["DP-1"], Source::video("/wall/b.mp4"))).unwrap();
+    assert!(plain.get("anchor_ms").is_none());
+}
+
+#[test]
+fn mirrorless_ready_shape() {
+    let ready = Request::new(
+        0,
+        RequestParams::Ready(RendererReady { pid: 321, generation: 44, mirror: false }),
+    );
+    let line = encode_ndjson(&ready).unwrap();
+    assert_eq!(
+        line,
+        "{\"id\":0,\"method\":\"paper.ready\",\"params\":{\"pid\":321,\"generation\":44,\"mirror\":false}}\n"
+    );
+    assert_eq!(decode_ndjson::<Request>(&line).unwrap(), ready);
+}
+
+#[test]
+fn started_shape() {
+    let started = Request::new(0, RequestParams::Started(RendererStarted { pid: 321 }));
+    let line = encode_ndjson(&started).unwrap();
+    assert_eq!(line, "{\"id\":0,\"method\":\"paper.started\",\"params\":{\"pid\":321}}\n");
+    assert_eq!(decode_ndjson::<Request>(&line).unwrap(), started);
+}
+
+#[test]
+fn primed_shape() {
+    let primed = RendererPrimed { output: "DP-1".into(), not_before_ms: 812_460 };
+    let primed = Request::new(0, RequestParams::Primed(primed));
+    let line = encode_ndjson(&primed).unwrap();
+    assert_eq!(
+        line,
+        "{\"id\":0,\"method\":\"paper.primed\",\"params\":{\"output\":\"DP-1\",\"not_before_ms\":812460}}\n"
+    );
+    assert_eq!(decode_ndjson::<Request>(&line).unwrap(), primed);
+}
+
+#[test]
+fn analysis_policy_contract() {
+    let line =
+        r#"{"analysis":{"from":"/a/analysis.json","to":"/b/analysis.json"},"effect":"crossfade"}"#;
+    let mut transition: TransitionPolicy = serde_json::from_str(line).unwrap();
+    assert_eq!(serde_json::to_string(&transition).unwrap(), line);
+    assert_eq!(transition.validate(), Ok(()));
+    transition.analysis.as_mut().unwrap().to = "relative.json".into();
+    assert!(transition.validate().is_err());
+    transition.analysis = None;
+    assert!(!serde_json::to_string(&transition).unwrap().contains("analysis"));
+}
+
+#[test]
+fn outgoing_take_inputs() {
+    for (effect, valid) in [
+        (crate::transitions::WAVE, true),
+        (crate::transitions::SCULPT, true),
+        (crate::transitions::PAPERCUT, true),
+        (crate::transitions::ORBIT, true),
+        (crate::transitions::TOPO_LINES, false),
+    ] {
+        let wire = serde_json::json!({
+            "effect": effect,
+            "from": "/cache/frozen.ppm",
+            "analysis": {"to": "/cache/b/analysis.json"},
+        });
+        let request = media_apply(&wire, Source::static_file("/wall/b.png"));
+        assert_eq!(request.validate().is_ok(), valid, "{effect}");
+        assert_eq!(serde_json::to_value(&request.assignments[0].transition).unwrap(), wire);
+    }
+}
+
+#[test]
+fn incomplete_take_named() {
+    let take = TransitionPolicy {
+        effect: Some(crate::transitions::TOPO_LINES.into()),
+        ..Default::default()
+    };
+    let message = take.validate().unwrap_err().to_string();
+    assert_eq!(message, "transition topo-lines has missing or invalid take inputs");
+}
+
+#[test]
+fn references_wire_shape() {
+    let text = r#"{"references":{"to":"/cache/b/analysis.json"},"from":"/wall/a.png"}"#;
+    let policy: TransitionPolicy = serde_json::from_str(text).unwrap();
+    assert_eq!(
+        policy.references.to.as_deref(),
+        Some(std::path::Path::new("/cache/b/analysis.json"))
+    );
+    assert_eq!(serde_json::to_string(&policy).unwrap(), text);
+    let relative: TransitionPolicy =
+        serde_json::from_str(r#"{"references":{"from":"b/analysis.json"}}"#).unwrap();
+    assert!(relative.validate().is_err());
+}
+
+#[test]
+fn shown_wire_shape() {
+    let text = r#"{"from":"/wall/a.mp4","shown":{"DP-1":"/run/shown-1.ppm"}}"#;
+    let policy: TransitionPolicy = serde_json::from_str(text).unwrap();
+    assert_eq!(policy.shown["DP-1"], Path::new("/run/shown-1.ppm"));
+    assert_eq!(serde_json::to_string(&policy).unwrap(), text);
+    assert_eq!(policy.validate(), Ok(()));
+    let relative: TransitionPolicy =
+        serde_json::from_str(r#"{"shown":{"DP-1":"shown-1.ppm"}}"#).unwrap();
+    assert_eq!(relative.validate(), Err(ValidationError::RelativeShownFrame));
+}
+
+#[test]
+fn older_capabilities_decode() {
+    let older = r#"{"idle":true,"sand":true,"scene":true,"output_fps":true}"#;
+    let capabilities: RendererPolicyCapabilities = serde_json::from_str(older).unwrap();
+    assert!(!capabilities.software_decode);
 }

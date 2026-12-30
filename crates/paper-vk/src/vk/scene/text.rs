@@ -28,12 +28,14 @@ fn support(pixels: &[u8], width: usize) -> Result<Vec<Rect>> {
         current.clear();
         let mut x = 0;
         while x < width {
-            if row[x * RGBA_CHANNELS] == 0 {
+            let inked =
+                |x: usize| row[x * RGBA_CHANNELS..(x + 1) * RGBA_CHANNELS] != [0; RGBA_CHANNELS];
+            if !inked(x) {
                 x += 1;
                 continue;
             }
             let left = x;
-            while x < width && row[x * RGBA_CHANNELS] != 0 {
+            while x < width && inked(x) {
                 x += 1;
             }
             let range = (left, x);
@@ -101,6 +103,10 @@ impl Renderer {
         texture.use_scene_mesh(&mesh);
         texture.allocation_bytes += mesh.allocation_bytes;
         texture.text_mesh = Some(mesh);
+        texture.text_coloured = level.data.chunks_exact(RGBA_CHANNELS).any(|texel| {
+            texel[RGBA_CHANNELS - 1] > 0
+                && texel[..RGBA_CHANNELS - 1].iter().any(|channel| *channel != u8::MAX)
+        });
         Ok(texture)
     }
 }

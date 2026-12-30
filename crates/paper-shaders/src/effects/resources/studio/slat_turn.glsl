@@ -15,9 +15,8 @@ const vec2 SLAT_TILT = vec2(0.14, 0.085);
 const vec2 SLAT_ASSEMBLY_TILT = vec2(-0.17, 0.12);
 const vec3 SLAT_ASSEMBLY_LIFT = vec3(0.075, 0.13, 0.18);
 const float SLAT_CAMERA_PULL = 0.37;
-const vec3 SLAT_BACKGROUND = vec3(233.0, 229.0, 221.0) / 255.0;
-const vec3 SLAT_EDGE = vec3(233.0, 228.0, 216.0) / 255.0;
 const vec3 SLAT_FINISH = vec3(0.28, 0.05, 0.32);
+const vec3 SLAT_EDGE_SHIFT = vec3(0.0, -1.0, -5.0) / 255.0;
 
 void main() {
     float t = u_progress;
@@ -43,7 +42,7 @@ void main() {
     vec3 direction = transpose(assembly) * ray;
     float nearest = WORLD_FAR;
     vec3 normal = vec3(0.0);
-    vec3 color = SLAT_BACKGROUND;
+    vec3 color = SLOT_BACKDROP;
     bool edge = false;
     for (int idx = 0; idx < SLAT_COUNT; ++idx) {
         float slat = float(idx);
@@ -70,6 +69,6 @@ void main() {
             edge = false;
         }
     }
-    if (edge) color = world_material(normal, -ray, SLAT_EDGE, SLAT_FINISH);
+    if (edge) color = world_material(normal, -ray, clamp(SLOT_BACKDROP + SLAT_EDGE_SHIFT, 0.0, 1.0), SLAT_FINISH);
     frag = vec4(color, 1.0);
 }

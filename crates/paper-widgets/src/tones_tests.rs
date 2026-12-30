@@ -50,3 +50,38 @@ fn ground_averages_area() {
     assert_eq!(ground(&rgba, 8, [0, 4, 8, 4]), 0.0);
     assert_eq!(ground(&rgba, 8, [0, 9, 8, 4]), 0.0);
 }
+
+#[test]
+fn ink_follows_picture() {
+    const SIZE: [u32; 2] = [64, 36];
+    let pin = paper_control::Pin { anchor: [0.75, 0.8], offset: [0.0; 2] };
+    let place = crate::place(
+        SIZE,
+        SIZE,
+        crate::frame(paper_control::Face::Clock(paper_control::ClockStyle::Aperture)),
+        pin,
+        Some(0.3),
+    )
+    .unwrap();
+    for (colour, text) in [([0, 200, 0, 255], PALETTE.shade), ([40, 0, 120, 255], PALETTE.text)] {
+        let pixels = colour.repeat(16 * 9);
+        let picture = paper_geom::Raster { width: 16, height: 9, pixels: &pixels };
+        let (_, _, base) = paper_geom::compose(
+            picture,
+            SIZE,
+            paper_geom::FillMode::Fill,
+            paper_geom::Background::default(),
+        );
+        let tones = Tones::under(&PALETTE, &base, [0, 0, SIZE[0], SIZE[1]], &place);
+        assert_eq!(tones.text.rgb, text, "{colour:?}");
+        let wanted = [place.origin[0], place.origin[1], place.size[0] as u32, place.size[1] as u32];
+        let (frame, area) = paper_geom::compose_area(
+            picture,
+            SIZE,
+            paper_geom::FillMode::Fill,
+            paper_geom::Background::default(),
+            wanted,
+        );
+        assert_eq!(Tones::under(&PALETTE, &area, frame, &place), tones, "{colour:?}");
+    }
+}

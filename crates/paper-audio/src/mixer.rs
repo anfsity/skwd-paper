@@ -10,7 +10,9 @@ use ringbuf::HeapRb;
 use ringbuf::traits::{Consumer, Observer, Split};
 
 use crate::decoder::{Repeat, decode_loop, signal_stop, wake_parked};
+use crate::stream_faults::{self, Phase};
 
+const STREAM: &str = "cpal scene mixer stream";
 const TARGET_SAMPLE_RATE: u32 = 48_000;
 const OUTPUT_CHANNELS: u16 = 2;
 const RING_FRAMES: usize = TARGET_SAMPLE_RATE as usize / 5;
@@ -102,6 +104,7 @@ struct VoiceState {
 
 struct VoiceOutput {
     consumer: ringbuf::HeapCons<f32>,
+    stop: Arc<AtomicBool>,
     gain: Arc<AtomicU32>,
     hold: Arc<AtomicBool>,
     flush: Arc<AtomicBool>,
@@ -275,9 +278,6 @@ impl VoiceControl {
 
 impl Drop for VoiceControl {
     fn drop(&mut self) {
-        // SceneMixer construction can fail after one or more decoder workers
-        // have started (for example when no output device exists). Keep each
-        // worker self-owning so every partial-construction path stops and joins.
         self.signal();
         self.join();
     }
@@ -294,12 +294,101 @@ fn set_transport(flag: &AtomicBool, value: bool, voices: &[VoiceControl]) -> boo
 }
 
 pub struct SceneMixer {
-    mute: Arc<AtomicBool>,
-    paused: Arc<AtomicBool>,
+    transport: Transport,
     volume_x100: Arc<AtomicU32>,
     voices: Vec<VoiceControl>,
-    events: Arc<SceneEvents>,
+    added: std::sync::mpsc::Sender<VoiceOutput>,
+    spawned: usize,
     stream: cpal::Stream,
+    phase: Arc<Phase>,
+}
+
+struct Transport {
+    mute: Arc<AtomicBool>,
+    paused: Arc<AtomicBool>,
+    events: Arc<SceneEvents>,
+}
+
+fn playable_voice(voice: &Voice) -> Option<Voice> {
+    let clips: Vec<String> = voice.clips.iter().filter(|clip| playable(clip)).cloned().collect();
+    (!clips.is_empty()).then(|| Voice { clips, ..voice.clone() })
+}
+
+fn spawn_voice(
+    voice: Voice,
+    index: usize,
+    transport: &Transport,
+) -> Result<(VoiceOutput, VoiceControl)> {
+    let ring = HeapRb::<f32>::new(RING_FRAMES * 2);
+    let (producer, consumer) = ring.split();
+    let gain = Arc::new(AtomicU32::new(gain_bits(voice.gain)));
+    let stop = Arc::new(AtomicBool::new(false));
+    let hold = Arc::new(AtomicBool::new(!voice.autostart));
+    let restart = Arc::new(AtomicBool::new(false));
+    let flush = Arc::new(AtomicBool::new(false));
+    let eof_pending = Arc::new(AtomicBool::new(false));
+    let state = Arc::new(Mutex::new(VoiceState::default()));
+    let wake = Arc::new((Mutex::new(()), Condvar::new()));
+    let thread_stop = stop.clone();
+    let thread_wake = wake.clone();
+    let thread_mute = transport.mute.clone();
+    let thread_paused = transport.paused.clone();
+    let thread_hold = hold.clone();
+    let thread_restart = restart.clone();
+    let thread_flush = flush.clone();
+    let thread_eof_pending = eof_pending.clone();
+    let thread_state = state.clone();
+    let thread_events = transport.events.clone();
+    let id = voice.id.clone();
+    let thread = std::thread::Builder::new()
+        .name("skwd-scene-voice".into())
+        .spawn(move || {
+            let mut producer = producer;
+            run_voice(
+                &voice,
+                index,
+                &mut producer,
+                &VoiceFlags {
+                    stop: &thread_stop,
+                    mute: &thread_mute,
+                    paused: &thread_paused,
+                    hold: &thread_hold,
+                    restart: &thread_restart,
+                    flush: &thread_flush,
+                    eof_pending: &thread_eof_pending,
+                    state: &thread_state,
+                    events: &thread_events,
+                    #[cfg(test)]
+                    decode_hook: None,
+                },
+                &thread_wake,
+            );
+        })
+        .map_err(|error| anyhow!("spawn scene voice thread: {error:?}"))?;
+    let output = VoiceOutput {
+        consumer,
+        stop: stop.clone(),
+        gain: gain.clone(),
+        hold: hold.clone(),
+        flush: flush.clone(),
+        eof_pending: eof_pending.clone(),
+        state: state.clone(),
+        decoder_thread: thread.thread().clone(),
+        events: transport.events.clone(),
+    };
+    let control = VoiceControl {
+        id,
+        gain,
+        stop,
+        hold,
+        restart,
+        flush,
+        eof_pending,
+        state,
+        wake,
+        thread: Some(thread),
+    };
+    Ok((output, control))
 }
 
 pub fn playable(path: &str) -> bool {
@@ -346,95 +435,27 @@ impl SceneMixer {
     pub fn new(voices: &[Voice], config: SceneConfig) -> Result<Option<Self>> {
         let SceneConfig { mute, volume, wake, tap } = config;
         let events = Arc::new(SceneEvents { pending: AtomicBool::new(false), wake });
-        let playable_voices: Vec<Voice> = voices
-            .iter()
-            .take(MAX_VOICES)
-            .filter_map(|voice| {
-                let clips: Vec<String> =
-                    voice.clips.iter().filter(|clip| playable(clip)).cloned().collect();
-                (!clips.is_empty()).then(|| Voice { clips, ..voice.clone() })
-            })
-            .collect();
+        let playable_voices: Vec<Voice> =
+            voices.iter().take(MAX_VOICES).filter_map(playable_voice).collect();
         if playable_voices.is_empty() {
             return Ok(None);
         }
 
-        let mute_flag = Arc::new(AtomicBool::new(mute));
-        let paused_flag = Arc::new(AtomicBool::new(false));
+        let transport = Transport {
+            mute: Arc::new(AtomicBool::new(mute)),
+            paused: Arc::new(AtomicBool::new(false)),
+            events: events.clone(),
+        };
         let volume_flag = Arc::new(AtomicU32::new(volume.min(MAX_VOLUME)));
-
-        let mut outputs = Vec::with_capacity(playable_voices.len());
-        let mut controls = Vec::with_capacity(playable_voices.len());
+        let spawned = playable_voices.len();
+        let mut outputs = Vec::with_capacity(MAX_VOICES);
+        let mut controls = Vec::with_capacity(spawned);
         for (index, voice) in playable_voices.into_iter().enumerate() {
-            let ring = HeapRb::<f32>::new(RING_FRAMES * 2);
-            let (producer, consumer) = ring.split();
-            let gain = Arc::new(AtomicU32::new(gain_bits(voice.gain)));
-            let stop = Arc::new(AtomicBool::new(false));
-            let hold = Arc::new(AtomicBool::new(!voice.autostart));
-            let restart = Arc::new(AtomicBool::new(false));
-            let flush = Arc::new(AtomicBool::new(false));
-            let eof_pending = Arc::new(AtomicBool::new(false));
-            let state = Arc::new(Mutex::new(VoiceState::default()));
-            let wake = Arc::new((Mutex::new(()), Condvar::new()));
-            let thread_stop = stop.clone();
-            let thread_wake = wake.clone();
-            let thread_mute = mute_flag.clone();
-            let thread_paused = paused_flag.clone();
-            let thread_hold = hold.clone();
-            let thread_restart = restart.clone();
-            let thread_flush = flush.clone();
-            let thread_eof_pending = eof_pending.clone();
-            let thread_state = state.clone();
-            let thread_events = events.clone();
-            let id = voice.id.clone();
-            let thread = std::thread::Builder::new()
-                .name("skwd-scene-voice".into())
-                .spawn(move || {
-                    let mut producer = producer;
-                    run_voice(
-                        &voice,
-                        index,
-                        &mut producer,
-                        &VoiceFlags {
-                            stop: &thread_stop,
-                            mute: &thread_mute,
-                            paused: &thread_paused,
-                            hold: &thread_hold,
-                            restart: &thread_restart,
-                            flush: &thread_flush,
-                            eof_pending: &thread_eof_pending,
-                            state: &thread_state,
-                            events: &thread_events,
-                            #[cfg(test)]
-                            decode_hook: None,
-                        },
-                        &thread_wake,
-                    );
-                })
-                .map_err(|error| anyhow!("spawn scene voice thread: {error:?}"))?;
-            outputs.push(VoiceOutput {
-                consumer,
-                gain: gain.clone(),
-                hold: hold.clone(),
-                flush: flush.clone(),
-                eof_pending: eof_pending.clone(),
-                state: state.clone(),
-                decoder_thread: thread.thread().clone(),
-                events: events.clone(),
-            });
-            controls.push(VoiceControl {
-                id,
-                gain,
-                stop,
-                hold,
-                restart,
-                flush,
-                eof_pending,
-                state,
-                wake,
-                thread: Some(thread),
-            });
+            let (output, control) = spawn_voice(voice, index, &transport)?;
+            outputs.push(output);
+            controls.push(control);
         }
+        let (added, arrivals) = std::sync::mpsc::channel::<VoiceOutput>();
 
         let host = cpal::default_host();
         let device = host
@@ -445,13 +466,18 @@ impl SceneMixer {
             sample_rate: TARGET_SAMPLE_RATE,
             buffer_size: cpal::BufferSize::Default,
         };
-        let callback_mute = mute_flag.clone();
+        let callback_mute = transport.mute.clone();
         let callback_volume = volume_flag.clone();
         let mut scratch: Vec<f32> = Vec::new();
+        let phase = Arc::new(Phase::default());
+        let running = Arc::clone(&phase);
         let stream = device
             .build_output_stream(
                 config,
                 move |data: &mut [f32], info: &cpal::OutputCallbackInfo| {
+                    running.started();
+                    outputs.extend(arrivals.try_iter());
+                    outputs.retain(|output| !output.stop.load(Ordering::Relaxed));
                     let playback = Playback::new(info, data.len());
                     mix_outputs(
                         &mut outputs,
@@ -465,7 +491,7 @@ impl SceneMixer {
                         tap.write(data);
                     }
                 },
-                |error| tracing::warn!("cpal scene mixer stream: {error:?}"),
+                stream_faults::reporter(STREAM, Arc::clone(&phase)),
                 None,
             )
             .map_err(|error| anyhow!("cpal build_output_stream: {error:?}"))?;
@@ -474,18 +500,22 @@ impl SceneMixer {
         }
 
         Ok(Some(Self {
-            mute: mute_flag,
-            paused: paused_flag,
+            transport,
             volume_x100: volume_flag,
             voices: controls,
-            events,
+            added,
+            spawned,
             stream,
+            phase,
         }))
     }
 
     fn refresh_stream(&self) {
         let all_held = !self.voices.iter().any(VoiceControl::needs_output);
-        if self.mute.load(Ordering::Relaxed) || self.paused.load(Ordering::Relaxed) || all_held {
+        if self.transport.mute.load(Ordering::Relaxed)
+            || self.transport.paused.load(Ordering::Relaxed)
+            || all_held
+        {
             let _ = self.stream.pause();
         } else {
             let _ = self.stream.play();
@@ -496,7 +526,7 @@ impl SceneMixer {
     }
 
     pub fn poll(&self) {
-        if self.events.take() {
+        if self.transport.events.take() {
             self.refresh_stream();
         }
     }
@@ -514,14 +544,32 @@ impl SceneMixer {
         self.voices.iter().find(|voice| voice.id == id).is_some_and(VoiceControl::is_playing)
     }
 
+    pub fn add(&mut self, voice: &Voice) -> Result<bool> {
+        let Some(voice) = playable_voice(voice) else { return Ok(false) };
+        if self.voices.len() >= MAX_VOICES {
+            return Ok(false);
+        }
+        let (output, control) = spawn_voice(voice, self.spawned, &self.transport)?;
+        self.spawned += 1;
+        self.added.send(output).map_err(|_| anyhow!("scene mixer stream is gone"))?;
+        self.voices.push(control);
+        self.refresh_stream();
+        Ok(true)
+    }
+
+    pub fn remove(&mut self, id: &str) {
+        self.voices.retain(|voice| voice.id != id);
+        self.refresh_stream();
+    }
+
     pub fn set_mute(&self, mute: bool) {
-        if set_transport(&self.mute, mute, &self.voices) {
+        if set_transport(&self.transport.mute, mute, &self.voices) {
             self.refresh_stream();
         }
     }
 
     pub fn set_pause(&self, paused: bool) {
-        if set_transport(&self.paused, paused, &self.voices) {
+        if set_transport(&self.transport.paused, paused, &self.voices) {
             self.refresh_stream();
         }
     }
@@ -537,6 +585,7 @@ impl SceneMixer {
 
 impl Drop for SceneMixer {
     fn drop(&mut self) {
+        self.phase.stopping();
         let _ = self.stream.pause();
         for voice in &self.voices {
             voice.signal();
@@ -633,7 +682,7 @@ fn run_voice(
             flags.hold,
             flags.restart,
             wake,
-            repeat,
+            repeat.into(),
         );
         #[cfg(test)]
         if let Some(hook) = flags.decode_hook {

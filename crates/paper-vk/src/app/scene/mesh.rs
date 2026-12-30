@@ -32,6 +32,7 @@ struct Rig {
     sampler: paper_scene::puppet::sampler::Sampler,
     samples: Vec<(paper_scene::puppet::AnimationLayer, f32)>,
     bones: usize,
+    scripted: bool,
 }
 
 impl Rig {
@@ -43,15 +44,31 @@ impl Rig {
             bones: mesh.bones.len(),
             sampler,
             samples: layer.animations.iter().map(|layer| (*layer, 0.0)).collect(),
+            scripted: false,
         })
     }
 
     fn sample(&mut self, time: f32) -> Result<paper_scene::puppet::sampler::Sample<'_>> {
-        for (layer, seconds) in &mut self.samples {
-            *seconds = time * layer.rate;
+        if !self.scripted {
+            for (layer, seconds) in &mut self.samples {
+                *seconds = time * layer.rate;
+            }
         }
         self.sampler.sample(&self.samples, time)
     }
+
+    fn follow(&mut self, states: Vec<paper_scene::puppet::playback::State>) {
+        self.samples.clear();
+        self.samples
+            .extend(states.into_iter().filter_map(paper_scene::puppet::playback::State::frame));
+        self.scripted = true;
+    }
+}
+
+#[derive(Clone)]
+struct Attached {
+    mesh: Rc<paper_scene::puppet::Mesh>,
+    rig: Rc<RefCell<Rig>>,
 }
 
 #[derive(Clone)]
@@ -149,6 +166,16 @@ impl Skin {
     }
 }
 
+fn mesh_depth(material: &paper_scene::effects::material::MeshMaterial) -> vk::EffectDepth {
+    use paper_scene::effects::material::{CullMode, DepthMode};
+    vk::EffectDepth {
+        test: material.test == DepthMode::Enabled,
+        write: material.write == DepthMode::Enabled && material.blend.writes_depth(),
+        cull: material.cull == CullMode::Normal,
+        order: vk::DepthOrder::Greater,
+    }
+}
+
 pub(super) type CompositeTargets =
     HashMap<(String, CompositeBuffer), (raw::ImageView, raw::Sampler, raw::Extent2D)>;
 
@@ -185,6 +212,7 @@ pub(super) struct MeshActor {
     clock: Option<FrameClock>,
     skin: Option<Skin>,
     mount: Option<Mount>,
+    attached: Option<Attached>,
     composites: Vec<CompositeInput>,
 }
 
@@ -193,6 +221,40 @@ impl MeshActor {
         self.skin.is_some()
             || self.clock.is_some()
             || self.mount.as_ref().is_some_and(|mount| mount.rig.is_some())
+    }
+
+    pub fn moves_attachments(&self) -> bool {
+        self.attached.is_some() && self.animated()
+    }
+
+    pub fn attachment_poses(
+        &self,
+        time: f32,
+    ) -> Result<Vec<(&str, paper_scene::puppet::AttachmentPose)>> {
+        let Some(Attached { mesh, rig }) = &self.attached else { return Ok(Vec::new()) };
+        let mut rig = rig.borrow_mut();
+        let sampled = rig.sample(time)?;
+        Ok(mesh
+            .attachments
+            .iter()
+            .filter_map(|attachment| {
+                let world = paper_scene::puppet::attachment_world(attachment, sampled.world)?;
+                Some((
+                    attachment.name.as_str(),
+                    paper_scene::puppet::AttachmentPose::spatial(world),
+                ))
+            })
+            .collect())
+    }
+
+    pub fn follow_script(&self, host: &paper_scene::script::SceneScripts) {
+        let Some(skin) = &self.skin else { return };
+        let states = host.puppet_states(&self.id);
+        let mut rig = skin.rig.borrow_mut();
+        if !states.is_empty() {
+            rig.follow(states);
+        }
+        rig.sampler.edit(host.puppet_bone_world(&self.id));
     }
 
     pub fn animate(
@@ -371,6 +433,14 @@ impl MeshActor {
             quad.tint[ALPHA_COMPONENT] = f32::from(visible);
         }
         self.visible = visible;
+    }
+
+    pub fn apply_object(
+        &mut self,
+        object: &serde_json::Value,
+        properties: &paper_scene::model::Properties,
+    ) {
+        self.values.extend(self.meta.object_values(object, properties));
     }
 
     pub fn lighting(&mut self, values: &BTreeMap<String, Vec<f32>>) {
@@ -692,7 +762,7 @@ pub(super) struct Build<'a, 'device> {
     pub renderer: &'a mut vk::Renderer,
     pub interner: &'a mut TextureInterner<'device>,
     pub scene: Settings,
-    pub textures: &'a mut Vec<vk::SceneTexture>,
+    pub textures: &'a mut super::SceneTextures,
     pub quads: &'a mut Vec<vk::SceneQuad>,
     pub order: &'a mut Vec<usize>,
     pub canvas: (f32, f32),
@@ -834,7 +904,9 @@ impl Build<'_, '_> {
             .collect();
         let rigs = layers
             .iter()
-            .filter(|layer| layer.animated() || owners.contains(&layer.id.as_str()))
+            .filter(|layer| {
+                layer.animated() || layer.has_attachments() || owners.contains(&layer.id.as_str())
+            })
             .map(|layer| Ok((layer.id.clone(), Rc::new(RefCell::new(Rig::new(layer)?)))))
             .collect::<Result<HashMap<_, _>>>()?;
         let mounts = layers
@@ -843,6 +915,13 @@ impl Build<'_, '_> {
             .collect::<Result<Vec<_>>>()?;
         for (layer, mount) in layers.into_iter().zip(mounts) {
             let rig = if layer.animated() { rigs.get(&layer.id).cloned() } else { None };
+            let attached = layer
+                .mesh
+                .rig
+                .as_ref()
+                .filter(|_| layer.has_attachments())
+                .zip(rigs.get(&layer.id))
+                .map(|(mesh, rig)| Attached { mesh: Rc::clone(mesh), rig: Rc::clone(rig) });
             let (model, normal) = mount
                 .as_ref()
                 .map_or_else(|| mesh_matrices(layer.pose, &layer.parents, None), Mount::matrices);
@@ -873,7 +952,7 @@ impl Build<'_, '_> {
                         for actor in actors {
                             drop(actor);
                         }
-                        for texture in self.textures.drain(texture_start..) {
+                        for texture in self.textures.drain_from(texture_start) {
                             self.renderer.destroy_scene_texture(texture);
                         }
                         self.quads.truncate(quad_start);
@@ -883,6 +962,7 @@ impl Build<'_, '_> {
                 };
                 actor.0.cast_shadow = layer.cast_shadow;
                 actor.0.mount.clone_from(&mount);
+                actor.0.attached.clone_from(&attached);
                 actor.0.perspective = layer.perspective;
                 self.order.push(layer.scene_order);
                 if let Some(twin) = actor.0.reflection_index.and_then(|key| {
@@ -910,9 +990,11 @@ impl Build<'_, '_> {
         id: &str,
         rig: Option<Rc<RefCell<Rig>>>,
     ) -> Result<(MeshActor, vk::SceneTexture, vk::SceneQuad)> {
-        use paper_scene::effects::material::{CullMode, DepthMode};
-
+        let depth = mesh_depth(&material);
         let mut pass = material.pass;
+        if let Some(history) = self.history {
+            super::material::bind_history(&pass.binds, &mut pass.values, history.binding());
+        }
         let meta = PassMeta::of(&pass);
         let format = self.renderer.scene_format();
         let samples = self.renderer.scene_sample_count();
@@ -928,12 +1010,7 @@ impl Build<'_, '_> {
                 vk::EffectGeometry::Mesh(part.format)
             },
             coordinates: vk::EffectCoordinates::Viewport,
-            depth: vk::EffectDepth {
-                test: material.test == DepthMode::Enabled,
-                write: material.write == DepthMode::Enabled,
-                cull: material.cull == CullMode::Normal,
-                order: vk::DepthOrder::Greater,
-            },
+            depth,
         };
         let shadow_program = self
             .shadows
@@ -986,6 +1063,7 @@ impl Build<'_, '_> {
             clock: pass.clocked().then(FrameClock::default),
             skin,
             mount: None,
+            attached: None,
             composites: Vec::new(),
             uv_offset: ((part.skin.as_ref().map_or(part.format.floats(), |bytes| {
                 bytes.len() / part.vertices.len() / size_of::<f32>()
@@ -1145,7 +1223,6 @@ impl Build<'_, '_> {
                     self.history.context("mesh scene history missing")?.sample();
                 inputs.push((view, sampler));
                 sizes.push(Some(super::size4(extent)));
-                super::material::history_mips(&mut pass.values, index);
                 continue;
             }
             if let Some((layer, buffer)) = pass.binds.iter().find_map(|(slot, bind)| match bind {

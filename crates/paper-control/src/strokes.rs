@@ -1,5 +1,4 @@
-use std::io::{self, Read};
-use std::path::Path;
+use std::io;
 
 const MAGIC: [u8; 4] = *b"SKDS";
 const VERSION: u32 = 1;
@@ -11,7 +10,6 @@ const HATCH: u32 = 1;
 const MIN_POINTS: usize = 2;
 const MAX_WIDTH: f32 = 256.0;
 const MAX_SEGMENTS: usize = 1 << 20;
-const STROKES_LIMIT: u64 = 64 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct DrawingStroke {
@@ -91,15 +89,6 @@ impl DrawingStroke {
             return Err(invalid());
         }
         Ok(strokes)
-    }
-
-    pub fn read(path: &Path) -> io::Result<Vec<Self>> {
-        let mut bytes = Vec::new();
-        std::fs::File::open(path)?.take(STROKES_LIMIT + 1).read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > STROKES_LIMIT {
-            return Err(io::ErrorKind::FileTooLarge.into());
-        }
-        Self::decode(&bytes)
     }
 }
 

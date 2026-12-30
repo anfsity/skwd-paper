@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
+publish = false
 description = "Wallpaper Engine scene format parsing and library audit"
 
 [dependencies]
@@ -18,8 +19,9 @@ half = "2.7"
 bcdec_rs = "0.2"
 libc = "0.2"
 libm = "0.2.16"
-rquickjs = "0.14"
+rquickjs = "0.15"
 sha2 = "0.10"
+twox-hash = { version = "2.1.2", default-features = false, features = ["std", "xxhash3_128"] }
 tracing = { workspace = true }
 shaderc = { version = "0.9", default-features = false }
 serde = { workspace = true }
@@ -28,8 +30,12 @@ lz4_flex = { version = "0.11", default-features = false, features = ["safe-decod
 texpresso = { workspace = true }
 hassle-rs = "0.12"
 swash = "0.2.10"
+yeslogic-fontconfig-sys = { version = "6.0.1", features = ["dlopen"] }
 
 tempfile = { workspace = true }
+
+[features]
+test-support = []
 
 [package.metadata.cargo-machete]
 ignored = ["bitflags"]

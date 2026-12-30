@@ -3,6 +3,9 @@ mod imp {
     use std::sync::Once;
     use std::time::Duration;
 
+    const NVIDIA_COMPILER_LIBRARIES: [&str; 3] =
+        ["libnvidia-gpucomp.so", "libnvidia-rtcore.so", "libnvidia-glvkspirv.so"];
+
     static SCHEDULED: Once = Once::new();
 
     pub(crate) fn schedule_cold_start_reclaim() {
@@ -24,7 +27,6 @@ mod imp {
         let mut reclaimed = 0usize;
         let mut mappings = 0usize;
         for (start, len) in clean_nvidia_compiler_mappings(&smaps) {
-            // Clean file-backed pages fault back on demand; dirty or anonymous ones would not.
             if unsafe { libc::madvise(start.cast(), len, libc::MADV_DONTNEED) } == 0 {
                 reclaimed = reclaimed.saturating_add(len);
                 mappings += 1;
@@ -56,7 +58,7 @@ mod imp {
         if !permissions.starts_with('r') || permissions.as_bytes().get(1) == Some(&b'w') {
             return None;
         }
-        if !line.contains("libnvidia-gpucomp.so") {
+        if !NVIDIA_COMPILER_LIBRARIES.iter().any(|library| line.contains(library)) {
             return None;
         }
         let (start, end) = range.split_once('-')?;

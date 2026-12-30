@@ -1,11 +1,17 @@
 use super::source;
 use crate::effects::property_dependencies as dependencies;
-use crate::model::Properties;
+use crate::model::{Properties, Property};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
 
 const SCHEME_COLOR_PROPERTY: &str = "schemecolor";
 const SCHEME_COLOR_PATH: &str = "/general/properties/schemecolor";
+const USER_FIELD: &str = "user";
+const VALUE_FIELD: &str = "value";
+const NUMBER_SEPARATOR: &str = " ";
+const TYPE_FIELD: &str = "type";
+const OPTIONS_FIELD: &str = "options";
+const COMBO_TYPE: &str = "combo";
 
 pub(super) struct PropertyBindings {
     defaults: Properties,
@@ -122,25 +128,29 @@ impl PropertyBindings {
 
     pub fn desired(&self, overrides: &Properties) -> Properties {
         let mut desired = self.defaults.clone();
-        desired.extend(overrides.clone());
+        desired.extend(crate::effects::typed_overrides(Some(&self.declarations), overrides));
         desired
     }
 
     pub fn user_properties(&self, props: &Properties) -> Value {
         let mut values = self.declarations.clone();
-        for (key, numbers) in props {
+        for (key, property) in props {
             let name = values
                 .keys()
                 .find(|name| name.eq_ignore_ascii_case(key))
                 .cloned()
                 .unwrap_or_else(|| key.clone());
             let entry = values.entry(name).or_insert_with(|| json!({}));
-            entry["value"] = if entry["type"] == "bool" {
-                Value::Bool(numbers.first().is_some_and(|number| *number != 0.0))
-            } else if numbers.len() == 1 {
-                Value::from(numbers[0])
-            } else {
-                json!(numbers)
+            entry[VALUE_FIELD] = match property {
+                Property::Text(text) => Value::from(text.as_str()),
+                Property::Numbers(numbers) if entry[TYPE_FIELD] == COMBO_TYPE => {
+                    combo_choice(entry, numbers)
+                }
+                Property::Numbers(numbers) if entry[TYPE_FIELD] == "bool" => {
+                    Value::Bool(numbers.first().is_some_and(|number| *number != 0.0))
+                }
+                Property::Numbers(numbers) if numbers.len() == 1 => Value::from(numbers[0]),
+                Property::Numbers(numbers) => json!(numbers),
             };
         }
         Value::Object(values)
@@ -166,11 +176,7 @@ impl PropertyBindings {
             .scripts
             .iter()
             .filter(|(_, _, names)| !names.is_disjoint(&changed))
-            .map(|(index, value, _)| {
-                let mut resolved = value.clone();
-                source::resolve_wrappers(&mut resolved, desired);
-                (index, resolved)
-            })
+            .map(|(index, value, _)| (index, self.current_script(value, desired)))
             .collect();
         let properties = self.user_properties(desired);
         let changed_values: Map<_, _> = properties
@@ -182,6 +188,57 @@ impl PropertyBindings {
         Some(
             json!({"values": values, "scripts": scripts, "properties": properties, "changed": changed_values}),
         )
+    }
+
+    fn user_text(&self, entry: &Value, props: &Properties) -> Option<Value> {
+        let name = entry.get(USER_FIELD)?.as_str()?;
+        let (declared, authored) = crate::text::text_input(&self.declarations, name)?;
+        let text = match props.get(&declared.to_ascii_lowercase()) {
+            Some(Property::Text(text)) => text.clone(),
+            Some(Property::Numbers(numbers)) => {
+                numbers.iter().map(f32::to_string).collect::<Vec<_>>().join(NUMBER_SEPARATOR)
+            }
+            None => authored.to_owned(),
+        };
+        Some(Value::String(text))
+    }
+
+    fn user_texts(&self, properties: &Value, props: &Properties) -> Map<String, Value> {
+        properties
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter_map(|(key, entry)| Some((key.clone(), self.user_text(entry, props)?)))
+            .collect()
+    }
+
+    pub fn current_script(&self, properties: &Value, props: &Properties) -> Value {
+        let mut resolved = properties.clone();
+        source::resolve_wrappers(&mut resolved, props);
+        if let Value::Object(map) = &mut resolved {
+            map.extend(self.user_texts(properties, props));
+        }
+        resolved
+    }
+
+    pub fn initial_script(&self, properties: &Value, props: &Properties) -> Value {
+        let mut resolved = self.current_script(properties, props);
+        if let Value::Object(map) = &mut resolved {
+            for key in self.user_texts(properties, props).keys() {
+                map.insert(key.clone(), properties[key][VALUE_FIELD].clone());
+            }
+        }
+        resolved
+    }
+
+    pub fn script_texts(&self, props: &Properties) -> Vec<Value> {
+        self.scripts
+            .iter()
+            .filter_map(|(index, properties, _)| {
+                let texts = self.user_texts(properties, props);
+                (!texts.is_empty()).then(|| json!([index, texts]))
+            })
+            .collect()
     }
 }
 
@@ -246,6 +303,21 @@ fn has_nonvisual_descendant(scene: &Value, parent: &Value) -> bool {
             }
             true
         })
+}
+
+fn combo_choice(entry: &Value, numbers: &[f32]) -> Value {
+    let selected = numbers.first().copied();
+    entry[OPTIONS_FIELD]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|option| &option[VALUE_FIELD])
+        .find(|authored| {
+            crate::effects::json_numbers(authored).and_then(|values| values.first().copied())
+                == selected
+        })
+        .cloned()
+        .unwrap_or_else(|| selected.map_or(Value::Null, Value::from))
 }
 
 #[cfg(test)]

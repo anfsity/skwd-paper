@@ -12,7 +12,7 @@ pub(super) const COLOR_RANGE: vk::ImageSubresourceRange = vk::ImageSubresourceRa
 
 #[cfg(feature = "shared-device")]
 pub(super) struct AvvkFrame<'a> {
-    pub(super) frame: crate::ffmpeg_vulkan::LockedFrame<'a>,
+    pub(super) frame: paper_ffvk::LockedFrame<'a>,
     pub(super) image: vk::Image,
     pub(super) layout: vk::ImageLayout,
     pub(super) signal: u64,
@@ -20,9 +20,7 @@ pub(super) struct AvvkFrame<'a> {
 
 #[cfg(feature = "shared-device")]
 pub(super) fn avvk_frame(frame: &ffmpeg_the_third::frame::Video) -> Result<AvvkFrame<'_>> {
-    let frame = crate::ffmpeg_vulkan::Frame::from_video(frame)
-        .ok_or_else(|| anyhow!("no AVVkFrame"))?
-        .lock();
+    let frame = paper_ffvk::Frame::from_video(frame).ok_or_else(|| anyhow!("no AVVkFrame"))?.lock();
     let signal = frame
         .semaphore_value(0)
         .checked_add(1)
@@ -60,7 +58,7 @@ impl AvvkFrame<'_> {
         self.frame.commit(
             0,
             vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-            vk::AccessFlags::SHADER_READ,
+            vk::AccessFlags2::SHADER_READ,
             signal,
         );
     }

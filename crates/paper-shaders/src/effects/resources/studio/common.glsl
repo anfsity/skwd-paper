@@ -14,6 +14,12 @@ const float STUDIO_SETTLE_PEAK = 1.025;
 const vec3 STUDIO_IVORY = vec3(0.94509804, 0.92156863, 0.86274510);
 const vec3 STUDIO_INK = vec3(0.12549020, 0.12549020, 0.11764706);
 const vec3 STUDIO_GRAY_WEIGHTS = vec3(0.2126, 0.7152, 0.0722);
+const float STUDIO_SRGB_CUTOFF = 0.04045;
+const float STUDIO_LINEAR_CUTOFF = 0.0031308;
+const float STUDIO_SRGB_SLOPE = 12.92;
+const float STUDIO_SRGB_SCALE = 1.055;
+const float STUDIO_SRGB_OFFSET = 0.055;
+const float STUDIO_SRGB_POWER = 2.4;
 
 float studio_span(float t, vec2 interval) {
     return clamp((t - interval.x) / (interval.y - interval.x), 0.0, 1.0);
@@ -55,6 +61,14 @@ vec4 studio_old(vec2 uv, float scale, vec2 offset) {
 
 vec4 studio_new(vec2 uv, float scale, vec2 offset) {
     return texture(u_tex_new, studio_camera(uv, scale, offset));
+}
+
+vec3 studio_linear(vec3 color) {
+    return mix(pow((color + STUDIO_SRGB_OFFSET) / STUDIO_SRGB_SCALE, vec3(STUDIO_SRGB_POWER)), color / STUDIO_SRGB_SLOPE, lessThanEqual(color, vec3(STUDIO_SRGB_CUTOFF)));
+}
+
+vec3 studio_srgb(vec3 color) {
+    return mix(STUDIO_SRGB_SCALE * pow(color, vec3(1.0 / STUDIO_SRGB_POWER)) - STUDIO_SRGB_OFFSET, color * STUDIO_SRGB_SLOPE, lessThanEqual(color, vec3(STUDIO_LINEAR_CUTOFF)));
 }
 
 vec3 studio_mono(vec3 color, float contrast) {

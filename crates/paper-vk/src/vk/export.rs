@@ -4,6 +4,8 @@ use anyhow::{Result, anyhow};
 use ash::vk;
 
 use super::Renderer;
+#[cfg(feature = "shared-device")]
+use crate::dmabuf::{Colours, Nv12Route};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ExportOwner {
@@ -42,7 +44,6 @@ impl ExportOwner {
     }
 }
 
-/// The creating Vulkan device must outlive this value.
 pub struct ReadbackBuf {
     pub buffer: vk::Buffer,
     mem: vk::DeviceMemory,
@@ -95,7 +96,6 @@ impl Drop for ReadbackBuf {
 }
 
 #[cfg(feature = "shared-device")]
-/// The creating Vulkan device must outlive this value.
 pub struct Nv12Export {
     pub image: vk::Image,
     pub memory: vk::DeviceMemory,
@@ -107,6 +107,8 @@ pub struct Nv12Export {
     pub modifier: u64,
     pub ready: bool,
     pub(crate) owner: ExportOwner,
+    pub(crate) storage: Option<[vk::ImageView; 2]>,
+    pub(crate) full_range: bool,
     device: ash::Device,
     released: std::cell::Cell<bool>,
 }
@@ -125,8 +127,18 @@ impl Nv12Export {
             modifier: 0,
             ready: false,
             owner: ExportOwner::Foreign,
+            storage: None,
+            full_range: false,
             device: device.clone(),
             released: std::cell::Cell::new(false),
+        }
+    }
+
+    pub(crate) fn colours(&self) -> Colours {
+        if self.storage.is_some() {
+            Colours::Recoded
+        } else {
+            Colours::Picture { full_range: self.full_range }
         }
     }
 
@@ -135,6 +147,9 @@ impl Nv12Export {
             return;
         }
         unsafe {
+            for view in self.storage.into_iter().flatten() {
+                self.device.destroy_image_view(view, None);
+            }
             if self.image != vk::Image::null() {
                 self.device.destroy_image(self.image, None);
             }
@@ -155,7 +170,180 @@ impl Drop for Nv12Export {
     }
 }
 
-/// Any [`RenderTarget`] built from this image drops first; the device outlives both.
+#[cfg(feature = "shared-device")]
+pub(crate) struct Nv12Device<'a> {
+    instance: &'a ash::Instance,
+    device: &'a ash::Device,
+    phys: vk::PhysicalDevice,
+    ext_mem_fd: &'a ash::khr::external_memory_fd::Device,
+    modifier_ext: bool,
+}
+
+#[cfg(feature = "shared-device")]
+impl<'a> Nv12Device<'a> {
+    pub(crate) fn new(
+        instance: &'a ash::Instance,
+        device: &'a ash::Device,
+        phys: vk::PhysicalDevice,
+        ext_mem_fd: &'a ash::khr::external_memory_fd::Device,
+        modifier_ext: bool,
+    ) -> Self {
+        Self { instance, device, phys, ext_mem_fd, modifier_ext }
+    }
+
+    pub(crate) fn create_export(
+        &self,
+        extent: vk::Extent2D,
+        modifiers: &[u64],
+        allow_linear: bool,
+        route: Nv12Route,
+    ) -> Result<Nv12Export> {
+        let tiling = vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT;
+        let storage = route == Nv12Route::Recode;
+        if !modifiers.is_empty() {
+            match self.create_image(extent, tiling, modifiers, storage) {
+                Ok(export) => return Ok(export),
+                Err(err) => {
+                    tracing::info!(
+                        "skwd-wall-vk: tiled NV12 presentation unavailable ({err:#}), using linear"
+                    );
+                }
+            }
+        }
+        if !allow_linear {
+            return Err(anyhow!("no importable NV12 presentation modifier"));
+        }
+        let (flags, usage) = nv12_usage(storage);
+        let views: &[vk::Format] = if storage { &super::recode::VIEW_FORMATS } else { &[] };
+        let image =
+            LinearImage { format: vk::Format::G8_B8R8_2PLANE_420_UNORM, flags, usage, views };
+        let modifier =
+            self.modifier_ext && linear_dmabuf_supported(self.instance, self.phys, true, &image);
+        let (tiling, modifiers) = linear_tiling(modifier);
+        self.create_image(extent, tiling, modifiers, storage)
+    }
+
+    fn create_image(
+        &self,
+        extent: vk::Extent2D,
+        tiling: vk::ImageTiling,
+        modifiers: &[u64],
+        storage: bool,
+    ) -> Result<Nv12Export> {
+        let (flags, usage) = nv12_usage(storage);
+        unsafe {
+            let mut export = Nv12Export::empty(self.device);
+            let mut external = vk::ExternalMemoryImageCreateInfo::default()
+                .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+            let mut modifier = vk::ImageDrmFormatModifierListCreateInfoEXT::default()
+                .drm_format_modifiers(modifiers);
+            let mut views =
+                vk::ImageFormatListCreateInfo::default().view_formats(&super::recode::VIEW_FORMATS);
+            let mut image = vk::ImageCreateInfo::default().push_next(&mut external);
+            if tiling == vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT {
+                image = image.push_next(&mut modifier);
+            }
+            if storage {
+                image = image.push_next(&mut views);
+            }
+            export.image = self
+                .device
+                .create_image(
+                    &image
+                        .flags(flags)
+                        .image_type(vk::ImageType::TYPE_2D)
+                        .format(vk::Format::G8_B8R8_2PLANE_420_UNORM)
+                        .extent(vk::Extent3D {
+                            width: extent.width,
+                            height: extent.height,
+                            depth: 1,
+                        })
+                        .mip_levels(1)
+                        .array_layers(1)
+                        .samples(vk::SampleCountFlags::TYPE_1)
+                        .tiling(tiling)
+                        .usage(usage)
+                        .sharing_mode(vk::SharingMode::EXCLUSIVE)
+                        .initial_layout(vk::ImageLayout::UNDEFINED),
+                    None,
+                )
+                .context("create nv12 export image")?;
+            if tiling == vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT {
+                let modifier_fns =
+                    ash::ext::image_drm_format_modifier::Device::new(self.instance, self.device);
+                let mut properties = vk::ImageDrmFormatModifierPropertiesEXT::default();
+                modifier_fns
+                    .get_image_drm_format_modifier_properties(export.image, &mut properties)
+                    .context("query nv12 export modifier")?;
+                export.modifier = properties.drm_format_modifier;
+            }
+            let reqs = self.device.get_image_memory_requirements(export.image);
+            let mem_props = self.instance.get_physical_device_memory_properties(self.phys);
+            let type_index = (0..mem_props.memory_type_count)
+                .find(|&i| {
+                    reqs.memory_type_bits & (1 << i) != 0
+                        && mem_props.memory_types[i as usize]
+                            .property_flags
+                            .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+                })
+                .or_else(|| {
+                    (0..mem_props.memory_type_count)
+                        .find(|&i| reqs.memory_type_bits & (1 << i) != 0)
+                })
+                .ok_or_else(|| anyhow!("no memory type for nv12 export"))?;
+            let mut export_info = vk::ExportMemoryAllocateInfo::default()
+                .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+            let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(export.image);
+            export.memory = self
+                .device
+                .allocate_memory(
+                    &vk::MemoryAllocateInfo::default()
+                        .push_next(&mut export_info)
+                        .push_next(&mut dedicated)
+                        .allocation_size(reqs.size)
+                        .memory_type_index(type_index),
+                    None,
+                )
+                .context("allocate nv12 export memory")?;
+            self.device.bind_image_memory(export.image, export.memory, 0)?;
+            let layout = |aspect| {
+                self.device.get_image_subresource_layout(
+                    export.image,
+                    vk::ImageSubresource {
+                        aspect_mask: layout_aspect(tiling, aspect),
+                        mip_level: 0,
+                        array_layer: 0,
+                    },
+                )
+            };
+            let plane0 = layout(vk::ImageAspectFlags::PLANE_0);
+            let plane1 = layout(vk::ImageAspectFlags::PLANE_1);
+            export.fd = self
+                .ext_mem_fd
+                .get_memory_fd(
+                    &vk::MemoryGetFdInfoKHR::default()
+                        .memory(export.memory)
+                        .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT),
+                )
+                .context("export nv12 memory fd")?;
+            export.plane0_offset = plane0.offset as u32;
+            export.plane0_stride = plane0.row_pitch as u32;
+            export.plane1_offset = plane1.offset as u32;
+            export.plane1_stride = plane1.row_pitch as u32;
+            if storage {
+                let (luma, chroma) = super::draw::plane_views(
+                    self.device,
+                    export.image,
+                    vk::Format::G8_B8R8_2PLANE_420_UNORM,
+                    vk::ImageUsageFlags::STORAGE,
+                )?;
+                export.storage = Some([luma, chroma]);
+            }
+            Ok(export)
+        }
+    }
+}
+
 pub struct ExportImage {
     pub image: vk::Image,
     pub memory: vk::DeviceMemory,
@@ -262,7 +450,6 @@ impl Drop for ExportImage {
 }
 
 #[cfg(feature = "shared-device")]
-/// A target from `create_export_rt` borrows its image, so it drops before that [`ExportImage`].
 pub struct RenderTarget {
     pub image: vk::Image,
     pub memory: vk::DeviceMemory,
@@ -324,6 +511,7 @@ pub struct FrameViews {
     pub luma_view: vk::ImageView,
     pub chroma_view: vk::ImageView,
     pub pre_barrier: bool,
+    pub(crate) picture: crate::decode::picture::Picture,
 }
 
 pub struct FrameImages {
@@ -506,6 +694,20 @@ impl Renderer {
     }
 
     #[cfg(feature = "shared-device")]
+    pub fn create_export_target(
+        &self,
+        export: &ExportImage,
+        width: u32,
+        height: u32,
+    ) -> Result<RenderTarget> {
+        if export.direct_render {
+            self.create_export_rt(export)
+        } else {
+            self.create_render_target(width, height)
+        }
+    }
+
+    #[cfg(feature = "shared-device")]
     pub fn create_export_rt(&self, export: &ExportImage) -> Result<RenderTarget> {
         unsafe {
             let mut target = RenderTarget::empty(&self.device, false);
@@ -590,131 +792,16 @@ impl Renderer {
         height: u32,
         modifiers: &[u64],
         allow_linear: bool,
+        route: Nv12Route,
     ) -> Result<Nv12Export> {
-        if !modifiers.is_empty() {
-            match self.create_nv12_export_tiling(
-                width,
-                height,
-                vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT,
-                modifiers,
-            ) {
-                Ok(export) => return Ok(export),
-                Err(err) => {
-                    tracing::info!(
-                        "skwd-wall-vk: tiled NV12 presentation unavailable ({err:#}), using linear"
-                    );
-                }
-            }
-        }
-        if !allow_linear {
-            return Err(anyhow!("no importable NV12 presentation modifier"));
-        }
-        self.create_nv12_export_tiling(width, height, vk::ImageTiling::LINEAR, &[])
-    }
-
-    #[cfg(feature = "shared-device")]
-    fn create_nv12_export_tiling(
-        &self,
-        width: u32,
-        height: u32,
-        tiling: vk::ImageTiling,
-        modifiers: &[u64],
-    ) -> Result<Nv12Export> {
-        unsafe {
-            let mut export = Nv12Export::empty(&self.device);
-            let mut ext_info = vk::ExternalMemoryImageCreateInfo::default()
-                .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
-            let mut modifier_info = vk::ImageDrmFormatModifierListCreateInfoEXT::default()
-                .drm_format_modifiers(modifiers);
-            let mut image_info = vk::ImageCreateInfo::default().push_next(&mut ext_info);
-            if tiling == vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT {
-                image_info = image_info.push_next(&mut modifier_info);
-            }
-            export.image = self
-                .device
-                .create_image(
-                    &image_info
-                        .image_type(vk::ImageType::TYPE_2D)
-                        .format(vk::Format::G8_B8R8_2PLANE_420_UNORM)
-                        .extent(vk::Extent3D { width, height, depth: 1 })
-                        .mip_levels(1)
-                        .array_layers(1)
-                        .samples(vk::SampleCountFlags::TYPE_1)
-                        .tiling(tiling)
-                        .usage(vk::ImageUsageFlags::TRANSFER_DST)
-                        .sharing_mode(vk::SharingMode::EXCLUSIVE)
-                        .initial_layout(vk::ImageLayout::UNDEFINED),
-                    None,
-                )
-                .context("create nv12 export image")?;
-            if tiling == vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT {
-                let modifier_fns =
-                    ash::ext::image_drm_format_modifier::Device::new(&self.instance, &self.device);
-                let mut properties = vk::ImageDrmFormatModifierPropertiesEXT::default();
-                modifier_fns
-                    .get_image_drm_format_modifier_properties(export.image, &mut properties)
-                    .context("query nv12 export modifier")?;
-                export.modifier = properties.drm_format_modifier;
-            }
-            let reqs = self.device.get_image_memory_requirements(export.image);
-            let mem_props = self.instance.get_physical_device_memory_properties(self.phys);
-            let type_index = (0..mem_props.memory_type_count)
-                .find(|&i| {
-                    reqs.memory_type_bits & (1 << i) != 0
-                        && mem_props.memory_types[i as usize]
-                            .property_flags
-                            .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
-                })
-                .or_else(|| {
-                    (0..mem_props.memory_type_count)
-                        .find(|&i| reqs.memory_type_bits & (1 << i) != 0)
-                })
-                .ok_or_else(|| anyhow!("no memory type for nv12 export"))?;
-            let mut export_info = vk::ExportMemoryAllocateInfo::default()
-                .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
-            let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(export.image);
-            export.memory = self
-                .device
-                .allocate_memory(
-                    &vk::MemoryAllocateInfo::default()
-                        .push_next(&mut export_info)
-                        .push_next(&mut dedicated)
-                        .allocation_size(reqs.size)
-                        .memory_type_index(type_index),
-                    None,
-                )
-                .context("allocate nv12 export memory")?;
-            self.device.bind_image_memory(export.image, export.memory, 0)?;
-            let plane0 = self.device.get_image_subresource_layout(
-                export.image,
-                vk::ImageSubresource {
-                    aspect_mask: vk::ImageAspectFlags::PLANE_0,
-                    mip_level: 0,
-                    array_layer: 0,
-                },
-            );
-            let plane1 = self.device.get_image_subresource_layout(
-                export.image,
-                vk::ImageSubresource {
-                    aspect_mask: vk::ImageAspectFlags::PLANE_1,
-                    mip_level: 0,
-                    array_layer: 0,
-                },
-            );
-            export.fd = self
-                .ext_mem_fd
-                .get_memory_fd(
-                    &vk::MemoryGetFdInfoKHR::default()
-                        .memory(export.memory)
-                        .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT),
-                )
-                .context("export nv12 memory fd")?;
-            export.plane0_offset = plane0.offset as u32;
-            export.plane0_stride = plane0.row_pitch as u32;
-            export.plane1_offset = plane1.offset as u32;
-            export.plane1_stride = plane1.row_pitch as u32;
-            Ok(export)
-        }
+        Nv12Device::new(
+            &self.instance,
+            &self.device,
+            self.phys,
+            &self.ext_mem_fd,
+            self.drm_modifier_ext,
+        )
+        .create_export(vk::Extent2D { width, height }, modifiers, allow_linear, route)
     }
 
     #[cfg(feature = "shared-device")]
@@ -729,13 +816,15 @@ impl Renderer {
         height: u32,
         export: bool,
     ) -> Result<ExportImage> {
+        let direct_render = if export { self.linear_export.render } else { self.direct_render() };
+        let (tiling, modifiers) = linear_tiling(export && self.linear_export.modifier);
         self.create_xr24_export_tiling(
             width,
             height,
-            vk::ImageTiling::LINEAR,
-            &[],
+            tiling,
+            modifiers,
             export,
-            self.direct_render(),
+            direct_render,
             vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT,
         )
     }
@@ -848,20 +937,7 @@ impl Renderer {
                         .array_layers(1)
                         .samples(vk::SampleCountFlags::TYPE_1)
                         .tiling(tiling)
-                        .usage(
-                            gl_usage
-                                | vk::ImageUsageFlags::TRANSFER_DST
-                                | if direct_render {
-                                    vk::ImageUsageFlags::COLOR_ATTACHMENT
-                                } else {
-                                    vk::ImageUsageFlags::empty()
-                                }
-                                | if export {
-                                    vk::ImageUsageFlags::empty()
-                                } else {
-                                    vk::ImageUsageFlags::TRANSFER_SRC
-                                },
-                        )
+                        .usage(export_image_usage(gl_usage, direct_render))
                         .sharing_mode(vk::SharingMode::EXCLUSIVE)
                         .initial_layout(vk::ImageLayout::UNDEFINED),
                     None,
@@ -878,8 +954,7 @@ impl Renderer {
             }
             let reqs = self.device.get_image_memory_requirements(output.image);
             let mem_props = self.instance.get_physical_device_memory_properties(self.phys);
-            let want_host = tiling == vk::ImageTiling::LINEAR
-                && std::env::var("SKWD_VK_PATTERN").as_deref() == Ok("cpu");
+            let want_host = linear_layout(tiling, modifiers) && self.cpu_pattern;
             let host_type = if want_host {
                 (0..mem_props.memory_type_count).find(|&i| {
                     reqs.memory_type_bits & (1 << i) != 0
@@ -933,7 +1008,7 @@ impl Renderer {
                 self.device.get_image_subresource_layout(
                     output.image,
                     vk::ImageSubresource {
-                        aspect_mask: xr24_layout_aspect(tiling),
+                        aspect_mask: layout_aspect(tiling, vk::ImageAspectFlags::COLOR),
                         mip_level: 0,
                         array_layer: 0,
                     },
@@ -956,6 +1031,117 @@ impl Renderer {
             Ok(output)
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct LinearExport {
+    pub(super) modifier: bool,
+    pub(super) render: bool,
+}
+
+struct LinearImage {
+    format: vk::Format,
+    flags: vk::ImageCreateFlags,
+    usage: vk::ImageUsageFlags,
+    views: &'static [vk::Format],
+}
+
+const LINEAR_MODIFIERS: [u64; 1] = [crate::dmabuf::DRM_MOD_LINEAR];
+
+fn nv12_usage(storage: bool) -> (vk::ImageCreateFlags, vk::ImageUsageFlags) {
+    if storage {
+        (
+            vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE,
+            vk::ImageUsageFlags::STORAGE,
+        )
+    } else {
+        (vk::ImageCreateFlags::empty(), vk::ImageUsageFlags::TRANSFER_DST)
+    }
+}
+
+pub(super) fn cpu_pattern() -> bool {
+    std::env::var("SKWD_VK_PATTERN").as_deref() == Ok("cpu")
+}
+
+fn linear_layout(tiling: vk::ImageTiling, modifiers: &[u64]) -> bool {
+    tiling == vk::ImageTiling::LINEAR || modifiers == LINEAR_MODIFIERS
+}
+
+fn linear_tiling(modifier_ext: bool) -> (vk::ImageTiling, &'static [u64]) {
+    if modifier_ext {
+        (vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT, &LINEAR_MODIFIERS)
+    } else {
+        (vk::ImageTiling::LINEAR, &[])
+    }
+}
+
+pub(super) fn linear_export(
+    instance: &ash::Instance,
+    phys: vk::PhysicalDevice,
+    modifier_ext: bool,
+    direct_render: bool,
+) -> LinearExport {
+    choose_linear(modifier_ext, direct_render, |modifier, render| {
+        let image = LinearImage {
+            format: vk::Format::B8G8R8A8_UNORM,
+            flags: vk::ImageCreateFlags::empty(),
+            usage: export_image_usage(vk::ImageUsageFlags::empty(), render),
+            views: &[],
+        };
+        linear_dmabuf_supported(instance, phys, modifier, &image)
+    })
+}
+
+fn choose_linear(
+    modifier_ext: bool,
+    direct_render: bool,
+    supported: impl Fn(bool, bool) -> bool,
+) -> LinearExport {
+    let modifier = modifier_ext && supported(true, false);
+    LinearExport { modifier, render: direct_render && supported(modifier, true) }
+}
+
+fn linear_dmabuf_supported(
+    instance: &ash::Instance,
+    phys: vk::PhysicalDevice,
+    modifier: bool,
+    image: &LinearImage,
+) -> bool {
+    let (tiling, modifiers) = linear_tiling(modifier);
+    let mut external = vk::PhysicalDeviceExternalImageFormatInfo::default()
+        .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+    let mut modifier = vk::PhysicalDeviceImageDrmFormatModifierInfoEXT::default()
+        .drm_format_modifier(crate::dmabuf::DRM_MOD_LINEAR)
+        .sharing_mode(vk::SharingMode::EXCLUSIVE);
+    let mut info = vk::PhysicalDeviceImageFormatInfo2::default()
+        .format(image.format)
+        .ty(vk::ImageType::TYPE_2D)
+        .tiling(tiling)
+        .usage(image.usage)
+        .flags(image.flags)
+        .push_next(&mut external);
+    if !modifiers.is_empty() {
+        info = info.push_next(&mut modifier);
+    }
+    let mut views = vk::ImageFormatListCreateInfo::default().view_formats(image.views);
+    if !image.views.is_empty() {
+        info = info.push_next(&mut views);
+    }
+    let mut supported = vk::ExternalImageFormatProperties::default();
+    let mut properties = vk::ImageFormatProperties2::default().push_next(&mut supported);
+    let queried = unsafe {
+        instance.get_physical_device_image_format_properties2(phys, &info, &mut properties)
+    };
+    queried.is_ok()
+        && supported
+            .external_memory_properties
+            .external_memory_features
+            .contains(vk::ExternalMemoryFeatureFlags::EXPORTABLE)
+}
+
+fn export_image_usage(gl_usage: vk::ImageUsageFlags, direct_render: bool) -> vk::ImageUsageFlags {
+    let usage = gl_usage | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
+    if direct_render { usage | vk::ImageUsageFlags::COLOR_ATTACHMENT } else { usage }
 }
 
 fn gl_interop_image_usage(features: vk::FormatFeatureFlags) -> vk::ImageUsageFlags {
@@ -988,11 +1174,14 @@ fn single_plane_modifiers(
         .collect()
 }
 
-fn xr24_layout_aspect(tiling: vk::ImageTiling) -> vk::ImageAspectFlags {
-    if tiling == vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT {
-        vk::ImageAspectFlags::MEMORY_PLANE_0_EXT
+fn layout_aspect(tiling: vk::ImageTiling, aspect: vk::ImageAspectFlags) -> vk::ImageAspectFlags {
+    if tiling != vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT {
+        return aspect;
+    }
+    if aspect == vk::ImageAspectFlags::PLANE_1 {
+        vk::ImageAspectFlags::MEMORY_PLANE_1_EXT
     } else {
-        vk::ImageAspectFlags::COLOR
+        vk::ImageAspectFlags::MEMORY_PLANE_0_EXT
     }
 }
 

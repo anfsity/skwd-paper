@@ -184,6 +184,7 @@ fn rectangular_matrix_roundtrip() -> anyhow::Result<()> {
                     values: values.clone(),
                     target: None,
                     binds: Vec::new(),
+                    writes_alpha: false,
                 };
                 let pipeline = renderer.create_effect_pipeline_for(
                     &pass.vertex,
@@ -689,5 +690,55 @@ fn unsubmitted_fence_skips_wait() -> anyhow::Result<()> {
     unsafe { renderer.device.reset_fences(&[renderer.fence])? };
     renderer.destroy_quad_buffer(quad);
     renderer.wait_render()?;
+    Ok(())
+}
+
+#[cfg(feature = "shared-device")]
+#[test]
+#[ignore = "requires isolated Vulkan qualification"]
+fn same_program_shared() -> anyhow::Result<()> {
+    use super::{EffectPipelineSpec, Renderer};
+    use paper_scene::shader::{Stage, translate};
+
+    let shared = crate::shared::test_device();
+    let mut renderer = Renderer::new_shared_headless(
+        (
+            shared.entry.clone(),
+            shared.instance.clone(),
+            shared.phys,
+            shared.device.clone(),
+            shared.gfx_family,
+            shared.queue,
+        ),
+        4,
+        4,
+    )?;
+    let vertex = translate(
+        "attribute vec3 a_Position;\nvoid main(){gl_Position=vec4(a_Position,1.0);}",
+        Stage::Vertex,
+        &std::collections::BTreeMap::new(),
+    );
+    let fragment = |tint: &str| {
+        translate(
+            &format!("uniform vec4 g_Tint;\nvoid main(){{gl_FragColor=g_Tint*{tint};}}"),
+            Stage::Fragment,
+            &std::collections::BTreeMap::new(),
+        )
+    };
+    let target = renderer.create_scene_target(4, 4)?;
+    let spec = EffectPipelineSpec::quad(target.format, crate::vk::SceneBlend::Copy, None);
+    let first = renderer.create_effect_pipeline_for(&vertex, &fragment("1.0"), None, "a", spec)?;
+    let second = renderer.create_effect_pipeline_for(&vertex, &fragment("1.0"), None, "a", spec)?;
+    let other = renderer.create_effect_pipeline_for(&vertex, &fragment("0.5"), None, "a", spec)?;
+    let blended = EffectPipelineSpec { blend: crate::vk::SceneBlend::Add, ..spec };
+    let added =
+        renderer.create_effect_pipeline_for(&vertex, &fragment("1.0"), None, "a", blended)?;
+    renderer.destroy_scene_target(target);
+    assert_eq!(first.pipeline, second.pipeline);
+    assert_ne!(first.set, second.set);
+    assert_ne!(first.pipeline, other.pipeline);
+    assert_ne!(first.pipeline, added.pipeline);
+    drop((first, second, other, added));
+    assert!(renderer.programs.iter().all(|(_, program)| program.strong_count() == 0));
     Ok(())
 }

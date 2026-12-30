@@ -918,7 +918,7 @@ fn rope_kinds_track_history() {
         let pkg =
             Package::parse(crate::tests::build_pkg(&[("particles/p.json", definition.as_bytes())]))
                 .unwrap();
-        let assets = crate::effects::Assets::discover(Some("/nonexistent"));
+        let assets = crate::effects::Assets::new(None);
         let context = LoadContext {
             pkg: &pkg,
             assets: &assets,
@@ -1020,7 +1020,7 @@ fn renderer_records_parse() {
         {"name":"sprite"},{"name":"sprite"},{"name":"ropetrail","length":0.2,"fadealpha":false},
         {"name":"unknown"}],"emitter":[{"name":"boxrandom","instantaneous":1}]}"#;
     let pkg = Package::parse(crate::tests::build_pkg(&[("particles/p.json", definition)])).unwrap();
-    let assets = crate::effects::Assets::discover(Some("/nonexistent"));
+    let assets = crate::effects::Assets::new(None);
     let context = LoadContext {
         pkg: &pkg,
         assets: &assets,
@@ -2602,9 +2602,9 @@ fn instance_overrides_bind_properties() {
     let bytes = crate::tests::build_pkg(&files);
     let pkg = Package::parse(bytes).unwrap();
     let mut props = std::collections::BTreeMap::new();
-    props.insert("spd".to_string(), vec![10.0]);
-    props.insert("tint".to_string(), vec![0.5, 0.25, 1.0]);
-    let assets = Assets::discover(Some("/nonexistent")).with_properties(props);
+    props.insert("spd".to_string(), vec![10.0].into());
+    props.insert("tint".to_string(), vec![0.5, 0.25, 1.0].into());
+    let assets = Assets::new(None).with_properties(props);
     let context = LoadContext {
         pkg: &pkg,
         assets: &assets,
@@ -2961,7 +2961,7 @@ fn world_space_systems_keep_object_scale_off_positions_and_sizes_but_on_velocity
     let files: Vec<(&str, &[u8])> = vec![("particles/p.json", particle)];
     let bytes = crate::tests::build_pkg(&files);
     let pkg = Package::parse(bytes).unwrap();
-    let assets = Assets::discover(Some("/nonexistent"));
+    let assets = Assets::new(None);
     let context = LoadContext {
         pkg: &pkg,
         assets: &assets,
@@ -3114,7 +3114,7 @@ fn oscillate_position_integrates_a_radians_per_second_wave_on_particle_age_with_
 fn cursor_control_point_spawns_a_trail_without_moving_existing_particles() {
     let doc = br#"{"controlpoint":[{"id":0,"flags":1,"offset":"4 6 0"},{"id":80,"flags":1}],"emitter":[{"name":"boxrandom","rate":10,"instantaneous":1}],"initializer":[{"name":"lifetimerandom","min":10,"max":10}]}"#;
     let pkg = crate::pkg::Package::parse(crate::tests::build_pkg(&[("p.json", doc)])).unwrap();
-    let assets = crate::effects::Assets::discover(Some("/nonexistent"));
+    let assets = crate::effects::Assets::new(None);
     let object = serde_json::json!({"origin":"100 200 0","scale":"2 3 1"});
     let context = LoadContext {
         pkg: &pkg,
@@ -3619,7 +3619,7 @@ fn overridden_system(
     .to_string();
     let bytes = crate::tests::build_pkg(&[("particles/p.json", definition.as_bytes())]);
     let pkg = crate::pkg::Package::parse(bytes).unwrap();
-    let assets = crate::effects::Assets::discover(Some("/nonexistent"));
+    let assets = crate::effects::Assets::new(None);
     let context = LoadContext {
         pkg: &pkg,
         assets: &assets,
@@ -3643,7 +3643,7 @@ fn tint_system(definition: &Value, overrides: &Value, version: u32) -> ParticleS
         text.as_bytes(),
     )]))
     .unwrap();
-    let assets = crate::effects::Assets::discover(Some("/nonexistent"));
+    let assets = crate::effects::Assets::new(None);
     let context = LoadContext {
         pkg: &pkg,
         assets: &assets,
@@ -3896,7 +3896,7 @@ fn child_inherits_root_override() {
         ("particles/child.json", child.as_bytes()),
     ]))
     .unwrap();
-    let assets = crate::effects::Assets::discover(Some("/nonexistent"));
+    let assets = crate::effects::Assets::new(None);
     let context = LoadContext {
         pkg: &pkg,
         assets: &assets,
@@ -3943,7 +3943,7 @@ fn count_preserves_capacity() {
     let pkg =
         crate::pkg::Package::parse(crate::tests::build_pkg(&[("particles/p.json", definition)]))
             .unwrap();
-    let assets = crate::effects::Assets::discover(Some("/nonexistent"));
+    let assets = crate::effects::Assets::new(None);
     let context = LoadContext {
         pkg: &pkg,
         assets: &assets,
@@ -4282,7 +4282,7 @@ fn child_definitions_load_recursively_with_bounds_and_instance_overrides() {
         ("child.json", child.as_bytes()),
     ]))
     .unwrap();
-    let assets = crate::effects::Assets::discover(Some("/nonexistent"));
+    let assets = crate::effects::Assets::new(None);
     let context = LoadContext {
         pkg: &pkg,
         assets: &assets,
@@ -4767,7 +4767,7 @@ fn quad_requires_supported_geometry() {
 fn bounds_flags_ignore() {
     let bytes = crate::tests::build_pkg(&[]);
     let pkg = crate::pkg::Package::parse(bytes).unwrap();
-    let assets = crate::effects::Assets::discover(Some("/nonexistent"));
+    let assets = crate::effects::Assets::new(None);
     let context = LoadContext {
         pkg: &pkg,
         assets: &assets,
@@ -4825,7 +4825,7 @@ fn bounds_delete_defers() {
 fn bounds_static_gate() {
     let bytes = crate::tests::build_pkg(&[]);
     let pkg = crate::pkg::Package::parse(bytes).unwrap();
-    let assets = crate::effects::Assets::discover(Some("/nonexistent"));
+    let assets = crate::effects::Assets::new(None);
     let mut context = LoadContext {
         pkg: &pkg,
         assets: &assets,
@@ -5278,7 +5278,7 @@ fn parsed_death_producer() {
         ("child.json", br#"{"emitter":[{"name":"boxrandom"}]}"#),
     ]))
     .unwrap();
-    let assets = crate::effects::Assets::discover(Some("/nonexistent"));
+    let assets = crate::effects::Assets::new(None);
     let context = LoadContext {
         pkg: &pkg,
         assets: &assets,
@@ -5992,6 +5992,7 @@ fn boids_corrected_step() {
     system.operators.clear();
     let mut sim = spawn_one(&system);
     sim.particles[0].vel = [10.0, 0.0, 0.0];
+    sim.set_fps_cap(10);
     system.operators.push(
         parse_operator(&serde_json::json!({
             "name":"boids","flags":0,"neighborthreshold":200,
@@ -6045,12 +6046,40 @@ fn rope_selects_geometry_shader() {
         ),
     ]))
     .unwrap();
-    let assets = crate::effects::Assets::discover(Some("/nonexistent"));
+    let assets = crate::effects::Assets::new(None);
     let material = serde_json::json!({"passes":[{"shader":"genericparticle"}]});
     let render = ParticleRender { renderer: Renderer::Rope, ..ParticleRender::SPRITE };
     let pass = super::engine_pass(&pkg, &assets, Some(&material), render, None).unwrap();
     assert!(pass.geometry.is_some());
     assert_eq!(pass.name, "genericropeparticle");
+}
+
+#[test]
+fn broken_geometry_skipped() {
+    let pkg = Package::parse(crate::tests::build_pkg(&[
+        (
+            "particles/p.json",
+            br#"{"material":"materials/p.json","maxcount":10,"emitter":[{"name":"boxrandom","rate":2}]}"#,
+        ),
+        ("materials/p.json", br#"{"passes":[{"shader":"broken"}]}"#),
+        ("shaders/broken.vert", b"attribute vec4 a_PositionVec4;\nvoid main(){gl_Position=a_PositionVec4;}\n"),
+        ("shaders/broken.geom", b"in vec4 gl_Position;\nout vec4 gl_Position;\n[maxvertexcount(1)]\nvoid entry(){}\n"),
+        ("shaders/broken.frag", b"void main(){gl_FragColor=vec4(1.0);}\n"),
+    ]))
+    .unwrap();
+    let assets = crate::effects::Assets::new(None);
+    let context = LoadContext {
+        pkg: &pkg,
+        assets: &assets,
+        defaults: ParticleDefaults::ORTHOGRAPHIC,
+        viewport: None,
+        bounds_static: false,
+        version: 0,
+    };
+    let object = serde_json::json!({"id": 1, "particle": "particles/p.json"});
+    let (system, skipped) = super::load(&context, &object, "particles/p.json");
+    assert!(system.unwrap().pass.is_none());
+    assert_eq!(skipped, ["particle particles/p.json: render pass unavailable"]);
 }
 
 #[test]
@@ -6066,7 +6095,7 @@ fn particle_lighting_tracks_material() {
         ),
     ]))
     .unwrap();
-    let assets = crate::effects::Assets::discover(Some("/nonexistent"));
+    let assets = crate::effects::Assets::new(None);
     for (material, lit) in [
         (
             serde_json::json!({"passes": [{"shader": "genericparticle", "combos": {"LIGHTING": 1}}]}),
@@ -6293,4 +6322,29 @@ fn floor_matches_std() {
             assert_eq!(floored.to_bits(), value.floor().to_bits(), "{value}");
         }
     }
+}
+
+#[test]
+fn prewarm_uncapped() {
+    for (count, start, steps) in [(1, 60.0, 1200), (500, 300.0, 1500)] {
+        let mut sys = single(Operator::Movement { gravity: [0.0; 3], drag: 0.0 });
+        sys.max_count = count;
+        sys.start_time = start;
+        assert!(sys.prewarm_steps(sys.prewarm_step()).abs_diff(steps) <= 1, "{count} {start}");
+    }
+}
+
+#[test]
+fn half_steps_follow_cap() {
+    let fall = |fps: u32, dt: f32| {
+        let mut sys = single(Operator::Movement { gravity: [0.0, -1000.0, 0.0], drag: 0.0 });
+        sys.emitters = vec![point_emitter([0.0; 3], 0.0, 1)];
+        let mut sim = Sim::new(3);
+        sim.set_fps_cap(fps);
+        sim.step(&sys, 0.0);
+        sim.step(&sys, dt);
+        sim.particles[0].pos[1]
+    };
+    assert_ne!(fall(20, 0.025), fall(30, 0.025));
+    assert_eq!(fall(30, 0.1), fall(60, 0.1));
 }

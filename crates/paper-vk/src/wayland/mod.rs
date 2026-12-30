@@ -1,3 +1,4 @@
+mod colours;
 mod mirror;
 mod model;
 mod pointer;
@@ -5,7 +6,9 @@ mod protocol;
 mod target;
 mod widgets;
 
-pub(crate) use mirror::request as request_mirror;
+#[cfg(test)]
+pub(crate) use mirror::claim_stills;
+pub(crate) use mirror::{Still, offer_still, refuse_still, request as request_mirror};
 #[cfg(feature = "shared-device")]
 pub use model::SurfaceUi;
 pub use model::Target;

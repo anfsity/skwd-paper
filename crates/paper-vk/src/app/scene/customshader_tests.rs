@@ -26,8 +26,8 @@ fn customshader_swap_rollback() {
     let baseline =
         (vk::Renderer::scene_target_live_allocations(), vk::Renderer::effect_live_allocations());
     let candidate = |selection| {
-        let assets = paper_scene::effects::Assets::discover(Some("/nonexistent"))
-            .with_properties(Properties::from([("style".into(), vec![selection])]))
+        let assets = paper_scene::effects::Assets::new(None)
+            .with_properties(Properties::from([("style".into(), vec![selection].into())]))
             .with_custom_shaders(&project)?;
         let mut model = paper_scene::model::load_with(&package, &assets)?;
         build_group(&shared, &mut model, false, &[(64, 64)], FillMode::Fit)
@@ -40,7 +40,7 @@ fn customshader_swap_rollback() {
     let directory = root.path().to_str().unwrap();
     let mut source = properties::PropertySource::new(directory, &Properties::new());
     let mut ctl = crate::ctl::Ctl::start_opts("", true, 100, false, false);
-    let unchanged = Properties::from([("style".into(), vec![0.0])]);
+    let unchanged = Properties::from([("style".into(), vec![0.0].into())]);
     let allocations =
         (vk::Renderer::scene_target_live_allocations(), vk::Renderer::effect_live_allocations());
     assert!(group.update_properties(&mut source, directory, &unchanged, &mut ctl));
@@ -94,11 +94,11 @@ fn customshader_update_routing() {
     let source = properties::PropertySource::new(directory, &Properties::new());
     use paper_scene::effects::customshader::Change;
     assert!(
-        source.change(directory, &Properties::from([("style".into(), vec![0.0])]))
+        source.change(directory, &Properties::from([("style".into(), vec![0.0].into())]))
             == Change::Unchanged
     );
     assert!(
-        source.change(directory, &Properties::from([("style".into(), vec![1.0])]))
+        source.change(directory, &Properties::from([("style".into(), vec![1.0].into())]))
             == Change::Reload
     );
 }

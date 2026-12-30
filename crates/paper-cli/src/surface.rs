@@ -4,9 +4,9 @@ use paper_control::{
 };
 use std::sync::Arc;
 
-use super::{DRAWING_DIRECTORY, DRAWING_SNAPSHOT, Manager, freeze_parent, wait_snapshots};
+use super::{Manager, TAKE_DIRECTORY, TAKE_SNAPSHOT, freeze_parent, wait_snapshots};
 
-const DRAWING_ACK: &str = "applied.ppm";
+const TAKE_ACK: &str = "applied.ppm";
 
 fn validate_overrides(
     request: &SurfaceOverridesRequest,
@@ -85,7 +85,7 @@ impl Manager {
             .workers
             .iter()
             .filter(|worker| {
-                worker.drawing_hold.is_some()
+                worker.take_hold.is_some()
                     && (self.surface_retry.contains(&worker.pid())
                         || effective_surface(
                             &previous,
@@ -106,7 +106,7 @@ impl Manager {
             }
             if let Err(rollback) = self.refresh_photos(&held).await {
                 self.surface_retry.extend(held);
-                tracing::warn!("restore drawing photo failed: {rollback:#}");
+                tracing::warn!("restore take photo failed: {rollback:#}");
             }
             return Err(error);
         }
@@ -123,7 +123,7 @@ impl Manager {
     ) -> Result<()> {
         let mut failure = None;
         for worker in self.workers.iter_mut().chain(&mut self.overlays) {
-            if !worker.drawing_overlay()
+            if !worker.held_overlay()
                 && let Some(surface) =
                     effective_surface(request, worker.assignment.source.kind, base)
                 && let Err(error) = worker.set_surface(surface).await
@@ -151,7 +151,7 @@ impl Manager {
                             .outputs
                             .iter()
                             .any(|output| worker.assignment.outputs.contains(output))
-                        && overlay.drawing_overlay())
+                        && overlay.held_overlay())
                     .then_some(index)
                 })
                 .collect();
@@ -170,19 +170,19 @@ impl Manager {
         let output = self.overlays[overlay].output.clone();
         let directory = Arc::new(
             tempfile::Builder::new()
-                .prefix(DRAWING_DIRECTORY)
+                .prefix(TAKE_DIRECTORY)
                 .tempdir_in(self.freeze_parent.clone().map_or_else(freeze_parent, Ok)?)?,
         );
-        let photo = directory.path().join(DRAWING_SNAPSHOT);
+        let photo = directory.path().join(TAKE_SNAPSHOT);
         self.workers[index].snapshot(&photo, &output, true).await?;
         wait_snapshots(&mut self.workers, &[index], std::slice::from_ref(&photo)).await?;
         self.workers[index].pending_photos.push(Arc::clone(&directory));
-        let ack = directory.path().join(DRAWING_ACK);
+        let ack = directory.path().join(TAKE_ACK);
         let mut command = PaperCommand::snapshot(&ack.display().to_string(), &output);
-        command.drawing_photo = Some(photo.display().to_string());
+        command.take_photo = Some(photo.display().to_string());
         self.overlays[overlay].send(&command).await?;
         wait_snapshots(&mut self.overlays, &[overlay], &[ack]).await?;
-        self.workers[index].drawing_hold = Some(directory);
+        self.workers[index].take_hold = Some(directory);
         Ok(())
     }
 }

@@ -60,12 +60,12 @@ fn selected(project: &Value, properties: &Properties) -> Result<BTreeMap<String,
         let name = name.to_ascii_lowercase();
         let value = properties
             .get(&name)
-            .filter(|values| values.len() == 1)
-            .and_then(|values| values.first())
+            .and_then(crate::model::Property::numbers)
+            .and_then(|values| (values.len() == 1).then(|| values[0]))
             .ok_or_else(|| anyhow!("customshader {name} selection missing"))?;
         let choice = choices
             .into_iter()
-            .find(|choice| choice.value == *value)
+            .find(|choice| choice.value == value)
             .ok_or_else(|| anyhow!("customshader {name} selection not declared"))?;
         ensure!(selected.insert(name, choice.shader).is_none(), "duplicate customshader property");
     }
@@ -83,7 +83,7 @@ pub fn change(project: &Value, before: &Properties, after: &Properties) -> Chang
     let defaults = super::parse_properties(project);
     let effective = |overrides: &Properties| {
         let mut properties = defaults.clone();
-        properties.extend(overrides.clone());
+        properties.extend(super::typed_overrides(super::declarations_of(project), overrides));
         properties
     };
     let before = effective(before);

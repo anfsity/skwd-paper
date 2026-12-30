@@ -110,7 +110,11 @@ fn ffmpeg_bindings_are_stock_current_and_not_vendored() {
     let lockfile = fs::read_to_string(root.join("Cargo.lock")).expect("read workspace lockfile");
     assert!(!manifest.contains("ffmpeg-sys-the-third = { git"));
     assert!(!manifest.contains("skwd-ffmpeg-sys"));
-    for crate_manifest in ["crates/paper-audio/Cargo.toml", "crates/paper-vk/Cargo.toml"] {
+    for crate_manifest in [
+        "crates/paper-audio/Cargo.toml",
+        "crates/paper-ffvk/Cargo.toml",
+        "crates/paper-vk/Cargo.toml",
+    ] {
         let contents = fs::read_to_string(root.join(crate_manifest)).expect("read FFmpeg consumer");
         assert!(contents.contains("ffmpeg-the-third = { version = \"6\""));
     }
@@ -121,7 +125,7 @@ fn ffmpeg_bindings_are_stock_current_and_not_vendored() {
     assert!(package.contains("version = \"6.0.0+ffmpeg-9.0\""));
     assert!(package.contains("source = \"registry+https://github.com/rust-lang/crates.io-index\""));
     assert!(!root.join("vendor").exists(), "third-party forks must not be vendored");
-    let shim = fs::read_to_string(root.join("crates/paper-vk/native/ffmpeg_vulkan.c"))
+    let shim = fs::read_to_string(root.join("crates/paper-ffvk/native/ffmpeg_vulkan.c"))
         .expect("read Paper Vulkan shim");
     assert!(shim.contains("#include <libavutil/hwcontext_vulkan.h>"));
     assert!(shim.contains("LIBAVUTIL_VERSION_MAJOR >= 61"));
@@ -188,18 +192,23 @@ fn presentation_paths_open_decoders_through_the_fallback_cascade() {
 fn scene_readback_owns_resources() {
     let source = fs::read_to_string(root().join("crates/paper-vk/src/vk/scene.rs"))
         .expect("read native scene renderer");
-    let readback = source
-        .split_once("fn read_scene_pixels(")
-        .and_then(|(_, body)| body.split_once("\n    }\n"))
-        .map(|(body, _)| body)
-        .expect("native readback body");
+    let body = |name: &str| {
+        source
+            .split_once(name)
+            .and_then(|(_, body)| body.split_once("\n    }\n"))
+            .map(|(body, _)| body)
+            .expect("native readback body")
+    };
+    let create = body("fn create_scene_readback(");
+    let read = body("fn read_scene_into<");
 
-    assert!(
-        readback.contains("let readback = self.create_readback_buf(size)?;"),
-        "scene capture must acquire the drop-owned readback allocation before fallible GPU work"
-    );
-    assert!(readback.contains("readback.buffer"));
-    assert!(readback.contains("readback.ptr"));
+    let acquire = create
+        .find("let buffer = self.create_readback_buf(size)?;")
+        .expect("scene capture must acquire the drop-owned readback allocation");
+    let convert = create.find("create_scene_target_fmt(").expect("conversion target");
+    assert!(acquire < convert, "allocation before conversion");
+    assert!(read.contains("readback.buffer.buffer"));
+    assert!(read.contains("readback.buffer.ptr"));
     for raw_lifecycle in [
         "create_buffer(",
         "allocate_memory(",
@@ -209,7 +218,7 @@ fn scene_readback_owns_resources() {
         "free_memory(",
     ] {
         assert!(
-            !readback.contains(raw_lifecycle),
+            !create.contains(raw_lifecycle) && !read.contains(raw_lifecycle),
             "scene capture reintroduced an early-return leak through {raw_lifecycle}"
         );
     }
@@ -238,7 +247,7 @@ fn nv12_direct_present_uses_the_decode_cascade_without_losing_the_requested_sour
     );
     let compact = source.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(
-        compact.contains("run_shared_dmabuf_with( target, &path,"),
+        compact.contains("present_plain(target, &path,"),
         "the nv12 hand-off must carry the requested source, not the source it started on"
     );
 }
@@ -250,11 +259,11 @@ fn private_ci_pins_system_verifier_checkout() {
     assert_private_checkout(
         &workflow,
         "liixini/skwd-verify",
-        "09f2b56581b4e817b1f17d3c4291c83484c90175",
+        "9010e08a8ef1817e19d741727d260ad156ce7dd2",
         ".ci/checkouts/skwd-verify",
     );
     assert_eq!(workflow.matches("token: ${{ secrets.SKWD_SUITE_READ_TOKEN }}").count(), 1);
-    assert_eq!(workflow.matches("persist-credentials: false").count(), 2);
+    assert_eq!(workflow.matches("persist-credentials: false").count(), 3);
     for required in [
         "working-directory: .ci/checkouts/skwd-verify",
         "pkg-config --exists dav1d",

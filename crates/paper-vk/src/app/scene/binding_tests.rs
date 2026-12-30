@@ -72,7 +72,7 @@ fn binding_updates(base: bool, written: bool) {
     assert!(group.update_properties(
         &mut source,
         directory,
-        &Properties::from([("opacity".into(), vec![0.5])]),
+        &Properties::from([("opacity".into(), vec![0.5].into())]),
         &mut ctl,
     ));
     assert_eq!(center(&mut group), [if written { 223 } else { 191 }, 0, 0, 255]);
@@ -81,7 +81,7 @@ fn binding_updates(base: bool, written: bool) {
         allocations
     );
     for (properties, pixel, getter) in [
-        (Properties::from([("strength".into(), vec![0.625])]), 159, "0.625"),
+        (Properties::from([("strength".into(), vec![0.625].into())]), 159, "0.625"),
         (Properties::new(), 191, "0.75"),
     ] {
         let accepted = group.update_properties(&mut source, directory, &properties, &mut ctl);

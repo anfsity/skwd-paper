@@ -1,4 +1,6 @@
+pub(crate) mod cpu;
 pub(crate) mod gpu;
+pub(crate) mod media;
 pub(crate) mod widgets;
 
 use std::io::Write;
@@ -7,12 +9,20 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 
+use crate::decode::picture::Picture;
+use crate::frame_source::{FrameSlot, ensure_frame_slot, needs_frame_slot, src_of};
+use crate::timing::{Lag, PresentLatency, publish_order};
 use crate::vk::Src;
+use paper_runtime::plasma::Shown;
+use std::rc::Rc;
 
 const MIN_SIDE: u32 = 16;
 const FADE_EASE: [f32; 2] = [3.0, -2.0];
 const MIN_DURATION_MS: u64 = 100;
 const LOOP_PAUSE_MS: u64 = 600;
+const LATE_STEPS: f64 = 1.5;
+const WIDGET_TARGET_FPS: u32 = 0;
+const STREAM_READY: u8 = paper_runtime::plasma::LATE_ACKS | paper_runtime::plasma::SHOWN_REPORTS;
 
 pub(crate) fn parse_size(value: Option<&str>) -> (u32, u32) {
     value
@@ -22,35 +32,40 @@ pub(crate) fn parse_size(value: Option<&str>) -> (u32, u32) {
 }
 
 fn load(path: &str) -> Result<(u32, u32, Vec<u8>)> {
+    if let Ok(frame) = paper_runtime::snapshot::read_rgba(std::path::Path::new(path)) {
+        return Ok(frame);
+    }
     if let Ok(reader) =
         image::ImageReader::open(path).and_then(|reader| reader.with_guessed_format())
         && let Ok(image) = reader.decode()
     {
-        let image = image.to_rgba8();
+        let image = image.into_rgba8();
         return Ok((image.width(), image.height(), image.into_raw()));
     }
     let mut decoder = crate::decode::SwDecoder::open_threads(path, 1)?;
     let (source, _) = decoder.next_raw()?;
-    let (width, height) = (source.width(), source.height());
-    let mut rgba = ffmpeg_the_third::frame::Video::empty();
-    let mut scaler = ffmpeg_the_third::software::scaling::Context::get(
-        source.format(),
-        width,
-        height,
-        ffmpeg_the_third::format::Pixel::RGBA,
-        width,
-        height,
-        ffmpeg_the_third::software::scaling::Flags::BILINEAR,
-    )
-    .with_context(|| format!("create transition scaler for {path}"))?;
-    scaler.run(&source, &mut rgba).with_context(|| format!("convert transition frame {path}"))?;
-    let row = width as usize * 4;
-    let stride = rgba.stride(0);
-    let mut pixels = Vec::with_capacity(row * height as usize);
-    for line in rgba.data(0).chunks(stride).take(height as usize) {
-        pixels.extend_from_slice(&line[..row]);
-    }
-    Ok((width, height, pixels))
+    let raster = crate::decode::picture::Raster {
+        size: crate::decode::picture::shown_size(&source),
+        flags: paper_swscale::BILINEAR_EXACT,
+    };
+    let image = crate::decode::picture::upright_rgba(&source, raster)
+        .with_context(|| format!("convert transition frame {path}"))?;
+    Ok((image.width(), image.height(), image.into_raw()))
+}
+
+fn upload(
+    renderer: &mut crate::vk::Renderer,
+    path: &str,
+) -> Result<(crate::vk::SceneTexture, (u32, u32))> {
+    let (width, height, pixels) = load(path)?;
+    let pixels = paper_scene::tex::Pixels::rgba(width, height, pixels);
+    let texture = renderer.create_scene_texture_pixels(
+        &pixels,
+        true,
+        false,
+        crate::vk::MipSampling::Disabled,
+    )?;
+    Ok((texture, (width, height)))
 }
 
 pub(crate) struct Preview<'a> {
@@ -59,13 +74,43 @@ pub(crate) struct Preview<'a> {
     pub(crate) shader: &'a str,
     pub(crate) size: (u32, u32),
     pub(crate) duration_ms: u64,
+    pub(crate) not_before_ms: Option<u64>,
     pub(crate) frame_interval: std::time::Duration,
     pub(crate) drawing: Option<paper_control::DrawingTransition>,
+    pub(crate) analysis: Option<paper_control::AnalysisTake>,
+    pub(crate) media: [Option<media::Native<'a>>; 2],
+    pub(crate) looks: [Option<media::Media<'a>>; 2],
+    pub(crate) widgets: Option<paper_control::WidgetScene>,
+    pub(crate) connector: &'a str,
+    pub(crate) logical: [u32; 2],
+    pub(crate) grounds: [Option<&'a str>; 2],
 }
 
 impl Preview<'_> {
+    fn wait_start(&self) -> bool {
+        let Some(at_ms) = self.not_before_ms else { return false };
+        crate::app::signal_primed(self.connector, at_ms);
+        let lead = paper_control::transitions::lead(Some(at_ms));
+        lead.inspect(|lead| std::thread::sleep(*lead)).is_some()
+    }
+
     fn extent(&self) -> (u32, u32) {
         (self.size.0.max(MIN_SIDE), self.size.1.max(MIN_SIDE))
+    }
+
+    fn target(&self, socket: RawFd) -> StreamTarget {
+        let (width, height) = self.extent();
+        StreamTarget {
+            connector: self.connector.to_owned(),
+            logical: self.logical,
+            ..StreamTarget::single(socket, width, height, WIDGET_TARGET_FPS, false)
+        }
+    }
+
+    fn looks(&self, target: &StreamTarget) -> Result<[Vec<Option<widgets::Look>>; 2]> {
+        let Some(scene) = &self.widgets else { return Ok(Default::default()) };
+        let [from, to] = self.grounds;
+        Ok([widgets::looks(scene, target, from)?, widgets::looks(scene, target, to)?])
     }
 
     fn renderer(&self) -> Result<(crate::shared::SharedDevice, crate::vk::Renderer)> {
@@ -78,22 +123,54 @@ impl Preview<'_> {
     }
 }
 
+struct Side {
+    photo: crate::vk::SceneTexture,
+    graded: Option<crate::vk::SceneTarget>,
+    uv: [f32; 4],
+}
+
+impl Side {
+    fn load(
+        renderer: &mut crate::vk::Renderer,
+        path: &str,
+        media: Option<&media::Native<'_>>,
+        scene: Option<&media::Media<'_>>,
+        surface: (u32, u32),
+    ) -> Result<Self> {
+        let (photo, size) = upload(renderer, path)?;
+        let placed = media::placed_uv(media, size, surface);
+        let look = match scene {
+            Some(scene) => crate::app::StillLook::load(renderer, scene.path, &scene.properties)?,
+            None => None,
+        };
+        let Some(look) = look else { return Ok(Self { photo, graded: None, uv: placed }) };
+        let uv = look.uv(size, surface, placed);
+        let graded = look.graded(renderer, (photo.view, size));
+        look.release(renderer)?;
+        Ok(Self { photo, graded: graded?, uv })
+    }
+
+    fn view(&self) -> ash::vk::ImageView {
+        self.graded.as_ref().map_or(self.photo.view, |graded| graded.view)
+    }
+}
+
 struct Pair {
-    from: crate::vk::SceneTexture,
-    from_uv: [f32; 4],
-    to: crate::vk::SceneTexture,
-    to_uv: [f32; 4],
+    from: Side,
+    to: Side,
     drawing: Option<crate::app::DrawingTexture>,
+    analysis: Option<[crate::vk::AnalysisMaps; 2]>,
     sand: Option<i32>,
     effect: Option<usize>,
 }
 
 impl Pair {
     fn load(renderer: &mut crate::vk::Renderer, preview: &Preview) -> Result<Self> {
-        let (width, height) = preview.extent();
         renderer.ensure_scene_pool(2)?;
-        let (from_width, from_height, from_pixels) = load(preview.from)?;
-        let (to_width, to_height, to_pixels) = load(preview.to)?;
+        let [from_media, to_media] = preview.media.each_ref().map(Option::as_ref);
+        let [from_look, to_look] = preview.looks.each_ref().map(Option::as_ref);
+        let from = Side::load(renderer, preview.from, from_media, from_look, preview.extent())?;
+        let to = Side::load(renderer, preview.to, to_media, to_look, preview.extent())?;
         let drawing = preview
             .drawing
             .as_ref()
@@ -101,22 +178,31 @@ impl Pair {
                 crate::app::load_drawing(
                     renderer,
                     drawing,
-                    std::path::Path::new(preview.to),
+                    [std::path::Path::new(preview.to); 2],
                     std::time::Duration::from_millis(preview.duration_ms),
                 )
             })
             .transpose()?;
         let shader = paper_shaders::resolve_shader(preview.shader);
         let sand = paper_shaders::sand_style_index(shader);
-        Ok(Self {
-            from: renderer.create_scene_texture(from_width, from_height, &from_pixels)?,
-            from_uv: crate::fill::mode_uv(from_width, from_height, width, height),
-            to: renderer.create_scene_texture(to_width, to_height, &to_pixels)?,
-            to_uv: crate::fill::mode_uv(to_width, to_height, width, height),
-            drawing,
-            sand,
-            effect: sand.is_none().then(|| paper_shaders::effect_index(shader)).flatten(),
-        })
+        let effect = sand.is_none().then(|| paper_shaders::effect_index(shader)).flatten();
+        let analysis = preview
+            .analysis
+            .as_ref()
+            .map(|analysis| {
+                crate::app::load_analysis(
+                    renderer,
+                    analysis,
+                    [std::path::Path::new(preview.from), std::path::Path::new(preview.to)],
+                    effect,
+                )
+            })
+            .transpose()?;
+        renderer.seed_transition(paper_shaders::transition_seed());
+        if let Some(effect) = effect {
+            renderer.prepare_transition(effect, analysis.as_ref())?;
+        }
+        Ok(Self { from, to, drawing, analysis, sand, effect })
     }
 
     fn render(
@@ -127,15 +213,16 @@ impl Pair {
         progress: f32,
         reverse: bool,
     ) -> Result<()> {
-        let from = Src::Rgba(self.from.view);
+        let from = Src::Rgba(self.from.view());
         let to = self
             .drawing
             .as_ref()
-            .map_or(Src::Rgba(self.to.view), |drawing| drawing.source(self.to.view));
-        let ((a, a_uv), (b, b_uv)) = if reverse && self.drawing.is_none() {
-            ((&to, self.to_uv), (&from, self.from_uv))
+            .map_or(Src::Rgba(self.to.view()), |drawing| drawing.source(self.to.view()));
+        let ((a, a_uv), (b, b_uv)) = if reverse && self.drawing.is_none() && self.analysis.is_none()
+        {
+            ((&to, self.to.uv), (&from, self.from.uv))
         } else {
-            ((&from, self.from_uv), (&to, self.to_uv))
+            ((&from, self.from.uv), (&to, self.to.uv))
         };
         match (self.sand, self.effect) {
             (Some(style), _) => {
@@ -157,11 +244,7 @@ pub(crate) fn stream(preview: &Preview, write_header: bool, once: bool) -> Resul
     let (_shared, mut renderer) = preview.renderer()?;
     let pair = Pair::load(&mut renderer, preview)?;
     let mut export = renderer.create_export_image_opts(width, height, false)?;
-    let target = if renderer.direct_render() {
-        renderer.create_export_rt(&export)?
-    } else {
-        renderer.create_render_target(width, height)?
-    };
+    let target = renderer.create_export_target(&export, width, height)?;
     let readback = renderer.create_readback_buf(u64::from(width) * u64::from(height) * 4)?;
     unsafe {
         libc::fcntl(libc::STDOUT_FILENO, libc::F_SETPIPE_SZ, 1024 * 1024);
@@ -175,29 +258,30 @@ pub(crate) fn stream(preview: &Preview, write_header: bool, once: bool) -> Resul
     }
     output.flush()?;
     let duration_ms = preview.duration_ms.max(MIN_DURATION_MS);
+    let timing = paper_control::transitions::TakeTiming::worker(once.then_some(preview.shader));
     let span = duration_ms + LOOP_PAUSE_MS;
-    let started = Instant::now();
+    let stream = preview.target(NO_SOCKET);
+    let mut widgets = widgets::Widgets::default();
+    let mut swap = widgets::LookSwap::start(&mut widgets, preview.looks(&stream)?);
+    let mut started = Instant::now();
     let mut frames = 0u64;
     loop {
         let frame_deadline = Instant::now() + preview.frame_interval;
         let elapsed = started.elapsed().as_millis() as u64;
-        let reverse = (elapsed / span) % 2 == 1;
-        let progress = ((elapsed % span) as f32 / duration_ms as f32).clamp(0.0, 1.0);
+        let reverse = !once && (elapsed / span) % 2 == 1;
+        let phase = if once { elapsed } else { elapsed % span };
+        let progress = timing.progress((phase as f32 / duration_ms as f32).min(1.0));
+        swap.update(&mut widgets, progress);
+        widgets.sync(preview.widgets.as_ref(), &stream, &mut renderer)?;
         pair.render(&mut renderer, &target, &mut export, progress, reverse)?;
-        renderer.read_export_to(&export, &readback, width, height)?;
-        let bgra = unsafe {
-            std::slice::from_raw_parts(readback.ptr, width as usize * height as usize * 4)
-        };
-        for (source, target) in bgra.chunks_exact(4).zip(rgba.chunks_exact_mut(4)) {
-            target[0] = source[2];
-            target[1] = source[1];
-            target[2] = source[0];
-            target[3] = source[3];
-        }
+        read_rgba(&mut renderer, (&export, &readback), (width, height), &mut rgba)?;
         if output.write_all(&rgba).is_err() || output.flush().is_err() {
             return Ok(());
         }
         frames += 1;
+        if frames == 1 && preview.wait_start() {
+            started = Instant::now();
+        }
         if once && progress >= 1.0 {
             tracing::debug!(
                 frames,
@@ -213,6 +297,24 @@ pub(crate) fn stream(preview: &Preview, write_header: bool, once: bool) -> Resul
             std::thread::sleep(delay);
         }
     }
+}
+
+pub(crate) fn read_rgba(
+    renderer: &mut crate::vk::Renderer,
+    (export, readback): (&crate::vk::ExportImage, &crate::vk::ReadbackBuf),
+    (width, height): (u32, u32),
+    rgba: &mut [u8],
+) -> Result<()> {
+    renderer.read_export_to(export, readback, width, height)?;
+    let bgra =
+        unsafe { std::slice::from_raw_parts(readback.ptr, width as usize * height as usize * 4) };
+    for (source, target) in bgra.chunks_exact(4).zip(rgba.chunks_exact_mut(4)) {
+        target[0] = source[2];
+        target[1] = source[1];
+        target[2] = source[0];
+        target[3] = source[3];
+    }
+    Ok(())
 }
 
 pub(crate) fn video_stream(path: &str, stream: &StreamTarget, write_header: bool) -> Result<()> {
@@ -236,44 +338,56 @@ pub(crate) fn video_stream(path: &str, stream: &StreamTarget, write_header: bool
     .context("video renderer")?;
     let mut decoder = shared.open_decoder(path)?;
     let hardware = matches!(decoder, crate::decode::AnyDecoder::Vk(_));
+    let software_video = matches!(decoder, crate::decode::AnyDecoder::Sw(_));
     let (video_width, video_height) = decoder.dims();
+    let (shown_width, shown_height) = decoder.shown_dims();
     let upload =
         (!hardware).then(|| renderer.create_upload_path(video_width, video_height)).transpose()?;
     let mut export = renderer.create_export_image_opts(width, height, false)?;
-    let target = if renderer.direct_render() {
-        renderer.create_export_rt(&export)?
-    } else {
-        renderer.create_render_target(width, height)?
-    };
-    let readback = renderer.create_readback_buf(u64::from(width) * u64::from(height) * 4)?;
-    let uv = crate::fill::mode_uv(video_width, video_height, width, height);
-    let mut rgba = vec![0u8; width as usize * height as usize * 4];
-    let mut output = std::io::BufWriter::new(std::io::stdout().lock());
-    if write_header {
-        output.write_all(b"SKWP")?;
-        output.write_all(&width.to_le_bytes())?;
-        output.write_all(&height.to_le_bytes())?;
-    }
-    output.flush()?;
+    let target = renderer.create_export_target(&export, width, height)?;
+    let uv = crate::fill::mode_uv(shown_width, shown_height, width, height);
+    let mut output = cpu::Frames::new(&renderer, width, height, write_header, shared.venus)?;
     let mut first_frame = true;
-    let mut first_pts = None;
-    let mut last_pts = None;
+    let mut clock = crate::timing::StreamClock::new(frame_step);
+    let mut pacer = crate::timing::Pacer::new();
+    let mut lag = Lag::new(decoder.loop_length());
+    let origin = decoder.origin();
     let mut next_emit = 0.0;
-    let mut started = Instant::now();
     let mut ctl = crate::ctl::Ctl::start(path, true, 0, false);
+    ctl.clock.set_timeline(decoder.loop_length(), 1.0);
+    ctl.seed_widgets(crate::ctl::startup_widgets());
     ctl.route_output_pauses();
     ctl.set_paused(stream.paused);
     let mut widgets = widgets::Widgets::default();
     let mut held_frame = None;
+    let mut draw = |renderer: &mut crate::vk::Renderer,
+                    frame: &ffmpeg_the_third::frame::Video,
+                    output: &mut cpu::Frames| {
+        let source = if let Some(upload) = &upload {
+            renderer.upload_video(upload, frame)?;
+            Src::Views(upload.luma_view, upload.chroma_view, Picture::of(frame))
+        } else {
+            Src::Avvk(frame)
+        };
+        renderer.render_to(&target, &mut export, &source, uv)?;
+        output.capture(renderer, &export)
+    };
     loop {
         let _ = ctl.poll();
         route_pauses(&mut ctl, &mut targets);
         widgets.sync(ctl.take_widgets().as_ref(), stream, &mut renderer)?;
+        if ctl.freeze_pending()
+            && let Some((frame, _)) = &held_frame
+        {
+            let overlay = renderer.take_overlay();
+            let drawn = draw(&mut renderer, frame, &mut output);
+            renderer.restore_overlay(overlay);
+            drawn?;
+            crate::freeze::write_rgba_requested(&mut ctl, (width, height), output.frame(), None)?;
+        }
         if ctl.paused && !first_frame && !widgets.pending {
-            let held = Instant::now();
             let wake: Vec<_> = ctl.wake_fd().into_iter().chain(widgets.wake_fd()).collect();
             wait_any_free(&[], &mut [], &[], &wake, None)?;
-            started += held.elapsed();
             continue;
         }
         let (frame, pts) = if ctl.paused
@@ -283,52 +397,51 @@ pub(crate) fn video_stream(path: &str, stream: &StreamTarget, write_header: bool
         } else {
             decoder.next()?
         };
-        if last_pts.is_some_and(|last| pts < last) {
-            first_pts = None;
+        let (relative, looped) = clock.advance(pts);
+        if looped {
             next_emit = 0.0;
-            started = Instant::now();
         }
-        last_pts = Some(pts);
-        let origin = *first_pts.get_or_insert(pts);
-        let relative = (pts - origin).max(0.0);
         if !ctl.paused && relative + frame_step * 0.25 < next_emit {
             continue;
         }
         next_emit = relative + frame_step;
-        let deadline = started + std::time::Duration::from_secs_f64(relative);
+        let deadline = pacer.due(&ctl.clock, Instant::now(), pts - origin);
+        let behind = !first_frame && lag.missed(deadline);
         if let Some(delay) = deadline.checked_duration_since(Instant::now()) {
             std::thread::sleep(delay);
         }
-        let source = if let Some(upload) = &upload {
-            renderer.upload_video(upload, &frame)?;
-            Src::Views(upload.luma_view, upload.chroma_view)
+        let written = if cpu_video_path(
+            software_video,
+            shared.venus,
+            renderer.has_overlay(),
+            crate::surface::needs_shader(),
+        ) {
+            let pixels = cpu::video_pixels(&frame, (width, height), crate::fill::fill_mode())?;
+            output.write_rgba(&pixels)?
         } else {
-            Src::Avvk(&frame)
+            draw(&mut renderer, &frame, &mut output)?;
+            output.send()
         };
-        renderer.render_to(&target, &mut export, &source, uv)?;
-        renderer.read_export_to(&export, &readback, width, height)?;
-        let bgra = unsafe {
-            std::slice::from_raw_parts(readback.ptr, width as usize * height as usize * 4)
-        };
-        for (source, target) in bgra.chunks_exact(4).zip(rgba.chunks_exact_mut(4)) {
-            target[0] = source[2];
-            target[1] = source[1];
-            target[2] = source[0];
-            target[3] = source[3];
-        }
-        if output.write_all(&rgba).is_err() || output.flush().is_err() {
+        if !written {
             return Ok(());
         }
         held_frame = Some((frame, pts));
         widgets.pending = false;
+        if behind {
+            lag.catch_up(&mut decoder, &ctl.clock);
+        }
         if first_frame {
-            paper_runtime::plasma::frame_ready()?;
+            paper_runtime::plasma::frame_ready(paper_runtime::plasma::LATE_ACKS)?;
             first_frame = false;
         }
         if unsafe { libc::getppid() } <= 1 {
             return Ok(());
         }
     }
+}
+
+fn cpu_video_path(software_video: bool, venus: bool, overlay: bool, shader: bool) -> bool {
+    software_video && venus && !overlay && !shader
 }
 
 pub(crate) fn packet(
@@ -382,7 +495,12 @@ pub(crate) fn send_packet(
     }
 }
 
-pub(crate) fn receive_ack(socket: RawFd, block: bool) -> std::io::Result<Option<usize>> {
+pub(crate) enum Received {
+    Ack(usize),
+    Shown(Shown),
+}
+
+pub(crate) fn receive(socket: RawFd, block: bool) -> std::io::Result<Option<Received>> {
     loop {
         let mut bytes = [0u8; 32];
         let flags = if block { 0 } else { libc::MSG_DONTWAIT };
@@ -400,11 +518,13 @@ pub(crate) fn receive_ack(socket: RawFd, block: bool) -> std::io::Result<Option<
             }
             return Err(error);
         }
-        if let Some(slot) = paper_runtime::plasma::acknowledged_slot(
-            &bytes[..len as usize],
-            paper_runtime::plasma::stream_epoch(),
-        ) {
-            return Ok(Some(slot));
+        let bytes = &bytes[..len as usize];
+        let epoch = paper_runtime::plasma::stream_epoch();
+        if let Some(slot) = paper_runtime::plasma::acknowledged_slot(bytes, epoch) {
+            return Ok(Some(Received::Ack(slot)));
+        }
+        if let Some(shown) = Shown::parse(bytes, epoch) {
+            return Ok(Some(Received::Shown(shown)));
         }
     }
 }
@@ -442,6 +562,10 @@ impl StreamTarget {
     }
 }
 
+fn late_limit(frame_step: f64, source_step: f64) -> std::time::Duration {
+    std::time::Duration::from_secs_f64(frame_step.max(source_step) * LATE_STEPS)
+}
+
 pub(crate) fn pacing_fps(targets: &[StreamTarget]) -> u32 {
     targets.iter().map(|target| target.fps).max().unwrap_or(30).clamp(1, 240)
 }
@@ -469,13 +593,19 @@ fn route_pauses(ctl: &mut crate::ctl::Ctl, targets: &mut [StreamTarget]) {
     }
 }
 
-pub(crate) fn drain_acks(socket: RawFd, free: &mut [bool; 3]) -> std::io::Result<()> {
-    while let Some(slot) = receive_ack(socket, false)? {
-        if let Some(value) = free.get_mut(slot) {
-            *value = true;
+pub(crate) fn drain_acks(socket: RawFd, free: &mut [bool; 3]) -> std::io::Result<Vec<Shown>> {
+    let mut shown = Vec::new();
+    while let Some(received) = receive(socket, false)? {
+        match received {
+            Received::Ack(slot) => {
+                if let Some(value) = free.get_mut(slot) {
+                    *value = true;
+                }
+            }
+            Received::Shown(report) => shown.push(report),
         }
     }
-    Ok(())
+    Ok(shown)
 }
 
 pub(crate) fn wait_any_free(
@@ -548,10 +678,12 @@ struct Sink {
     next_emit: f64,
     emitted: bool,
     widgets: widgets::Widgets,
-    held: Option<ffmpeg_the_third::frame::Video>,
-    paused_upload: Option<crate::vk::UploadPath>,
+    held: Option<Rc<crate::decode::RenderFrame>>,
+    paused_upload: Option<FrameSlot>,
     held_transition: Option<(ffmpeg_the_third::frame::Video, f32)>,
     paused_from: Option<crate::vk::UploadPath>,
+    sent: u64,
+    latency: PresentLatency,
 }
 
 struct Fade<'a> {
@@ -563,13 +695,17 @@ struct Fade<'a> {
 
 impl Drop for Sink {
     fn drop(&mut self) {
+        let _ = self.renderer.wait_render();
         self.clear_paused();
     }
 }
 
 impl Sink {
     fn clear_paused(&mut self) {
-        for upload in [self.paused_upload.take(), self.paused_from.take()].into_iter().flatten() {
+        if let Some(slot) = self.paused_upload.take() {
+            slot.destroy(&self.renderer);
+        }
+        if let Some(upload) = self.paused_from.take() {
             self.renderer.destroy_upload_path(upload);
         }
     }
@@ -620,48 +756,46 @@ impl Sink {
         }
     }
 
-    fn redraw(&mut self, software: bool, sand: Option<i32>, effect: Option<usize>) -> Result<()> {
+    fn redraw(&mut self, sand: Option<i32>, effect: Option<usize>) -> Result<()> {
         let Some(slot) = self.free.iter().position(|free| *free) else { return Ok(()) };
         let Some(frame) = self.held.take() else { return Ok(()) };
-        let source = if software {
-            if self.paused_upload.is_none() {
-                self.paused_upload =
-                    Some(self.renderer.create_upload_path(frame.width(), frame.height())?);
-            }
-            let upload = self.paused_upload.as_ref().unwrap();
-            self.renderer.upload_video(upload, &frame)?;
-            Src::Views(upload.luma_view, upload.chroma_view)
-        } else {
-            Src::Avvk(&frame)
-        };
+        let mut backing = self.paused_upload.take();
         let transition = self.held_transition.take();
-        let from = if let Some((old, _)) = &transition {
-            if self.paused_from.is_none() {
-                self.paused_from =
-                    Some(self.renderer.create_upload_path(old.width(), old.height())?);
-            }
-            let upload = self.paused_from.as_ref().unwrap();
-            self.renderer.upload_video(upload, old)?;
-            Some(Src::Views(upload.luma_view, upload.chroma_view))
-        } else {
-            None
-        };
-        let fade = from.as_ref().zip(transition.as_ref()).map(|(source, (_, progress))| Fade {
-            source,
-            progress: *progress,
-            sand,
-            effect,
-        });
-        self.draw(slot, &source, fade)?;
-        self.publish(slot)?;
+        let drawn =
+            (|| -> Result<()> {
+                if needs_frame_slot(&frame) {
+                    ensure_frame_slot(&mut backing, &self.renderer, &frame, 0.0)?;
+                }
+                let source = src_of(&frame, backing.as_ref());
+                let from = if let Some((old, _)) = &transition {
+                    if self.paused_from.is_none() {
+                        self.paused_from =
+                            Some(self.renderer.create_upload_path(old.width(), old.height())?);
+                    }
+                    let upload = self.paused_from.as_ref().unwrap();
+                    self.renderer.upload_video(upload, old)?;
+                    Some(Src::Views(upload.luma_view, upload.chroma_view, Picture::of(old)))
+                } else {
+                    None
+                };
+                let fade = from.as_ref().zip(transition.as_ref()).map(|(source, (_, progress))| {
+                    Fade { source, progress: *progress, sand, effect }
+                });
+                self.draw(slot, &source, fade)?;
+                self.publish(slot, None)
+            })();
+        self.paused_upload = backing;
         self.held = Some(frame);
         self.held_transition = transition;
+        drawn?;
         self.widgets.pending = false;
         Ok(())
     }
 
     fn drain_acks(&mut self) -> Result<()> {
-        Ok(drain_acks(self.target.socket, &mut self.free)?)
+        let shown = drain_acks(self.target.socket, &mut self.free)?;
+        self.latency.reported(shown);
+        Ok(())
     }
 
     fn announce(&self) -> Result<()> {
@@ -694,15 +828,27 @@ impl Sink {
         true
     }
 
-    fn publish(&mut self, slot: usize) -> Result<()> {
+    fn publish(&mut self, slot: usize, drawn: Option<u64>) -> Result<()> {
         self.renderer.wait_render()?;
         self.renderer.complete_external_signal(&self.semaphores[slot])?;
         self.widgets.publish(&self.target, slot)?;
-        send_packet(self.target.socket, &packet(2, slot as u8, 0, 0, 0, 0, 0), None)
-            .context("send dmabuf frame")?;
+        let serial = match drawn {
+            Some(drawn) => {
+                self.sent += 1;
+                self.latency.sent(self.sent, drawn);
+                self.sent
+            }
+            None => paper_runtime::plasma::UNTRACKED,
+        };
+        let frame = paper_runtime::plasma::frame_packet(
+            slot as u8,
+            paper_runtime::plasma::stream_epoch(),
+            serial,
+        );
+        send_packet(self.target.socket, &frame, None).context("send dmabuf frame")?;
         self.free[slot] = false;
         if !self.emitted {
-            paper_runtime::plasma::frame_ready_on(self.target.socket)?;
+            paper_runtime::plasma::frame_ready_on(self.target.socket, STREAM_READY)?;
         }
         self.emitted = true;
         Ok(())
@@ -760,6 +906,8 @@ fn build_sink(
         paused_upload: None,
         held_transition: None,
         paused_from: None,
+        sent: 0,
+        latency: PresentLatency::default(),
     })
 }
 
@@ -770,18 +918,58 @@ struct Transition {
     frames: u64,
 }
 
+impl Transition {
+    fn load(renderer: &crate::vk::Renderer, old: &mut crate::decode::SwDecoder) -> Result<Self> {
+        let (frame, _) = old.next()?;
+        let upload = renderer.create_upload_path(old.width, old.height)?;
+        renderer.upload_nv12(
+            &upload,
+            frame.data(0),
+            frame.stride(0),
+            frame.data(1),
+            frame.stride(1),
+        )?;
+        Ok(Self { frame: crate::decode::retain_frame(&frame)?, upload, started: None, frames: 0 })
+    }
+
+    fn source(&self) -> Src<'_> {
+        Src::Views(self.upload.luma_view, self.upload.chroma_view, Picture::of(&self.frame))
+    }
+}
+
 struct VideoStreamer {
     sinks: Vec<Sink>,
     ctl: crate::ctl::Ctl,
-    upload: Option<crate::vk::UploadPath>,
+    slot: Option<FrameSlot>,
+    serial: u64,
+    current: Option<Rc<crate::decode::RenderFrame>>,
+    imported: bool,
     transition: Option<Transition>,
     sand: Option<i32>,
     effect: Option<usize>,
     duration: std::time::Duration,
     frame_step: f64,
+    clock: crate::timing::StreamClock,
+    pacer: crate::timing::Pacer,
+    lag: Lag,
+    origin: f64,
     frame_duration: std::time::Duration,
     timeline_shift: std::time::Duration,
     emitted: bool,
+}
+
+impl Drop for VideoStreamer {
+    fn drop(&mut self) {
+        for sink in &self.sinks {
+            let _ = sink.renderer.wait_render();
+        }
+        if let Some(slot) = self.slot.take() {
+            slot.destroy(&self.sinks[0].renderer);
+        }
+        if let Some(transition) = self.transition.take() {
+            self.sinks[0].renderer.destroy_upload_path(transition.upload);
+        }
+    }
 }
 
 impl VideoStreamer {
@@ -804,94 +992,86 @@ impl VideoStreamer {
         }
     }
 
-    fn wait_for_slot(&mut self) -> Result<()> {
+    fn wait_for_slot(&mut self) -> Result<std::time::Duration> {
+        let mut paused_at = None;
+        let mut held = std::time::Duration::ZERO;
         loop {
             let _ = self.ctl.poll();
             self.route_pauses();
+            if self.ctl.paused && self.emitted {
+                paused_at.get_or_insert_with(Instant::now);
+            } else if let Some(started) = paused_at.take() {
+                held += started.elapsed();
+            }
             let scene = self.ctl.take_widgets();
             for sink in &mut self.sinks {
                 sink.drain_acks()?;
                 sink.widgets.sync(scene.as_ref(), &sink.target, &mut sink.renderer)?;
                 if sink.widgets.pending && sink.emitted && (self.ctl.paused || sink.target.paused) {
-                    sink.redraw(self.upload.is_some(), self.sand, self.effect)?;
+                    sink.redraw(self.sand, self.effect)?;
                 }
             }
-            let sockets: Vec<RawFd> = self.sinks.iter().map(|sink| sink.target.socket).collect();
-            let active: Vec<bool> = self
+            let playing = |sink: &Sink| {
+                sink.target.active(sink.emitted) && (!self.ctl.paused || !sink.emitted)
+            };
+            let ready = self.sinks.iter().any(|sink| {
+                (sink.widgets.pending || playing(sink)) && sink.free.iter().any(|slot| *slot)
+            });
+            if ready && self.sinks.iter().any(playing) {
+                return Ok(held);
+            }
+            let wake: Vec<_> = self
                 .sinks
                 .iter()
-                .map(|sink| {
-                    sink.widgets.pending
-                        || (sink.target.active(sink.emitted) && (!self.ctl.paused || !sink.emitted))
-                })
-                .collect();
-            let mut free: Vec<[bool; 3]> = self.sinks.iter().map(|sink| sink.free).collect();
-            let wake: Vec<_> = self
-                .ctl
-                .wake_fd()
-                .into_iter()
+                .map(|sink| sink.target.socket)
+                .chain(self.ctl.wake_fd())
                 .chain(self.sinks.iter().filter_map(|sink| sink.widgets.wake_fd()))
                 .collect();
-            let ready = wait_any_free(&sockets, &mut free, &active, &wake, None)?;
-            for (sink, slots) in self.sinks.iter_mut().zip(free) {
-                sink.free = slots;
-            }
-            if ready
-                && self.sinks.iter().any(|sink| {
-                    sink.target.active(sink.emitted) && (!self.ctl.paused || !sink.emitted)
-                })
-            {
-                return Ok(());
-            }
+            wait_any_free(&[], &mut [], &[], &wake, None)?;
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    fn realign_late_start(&self, deadline: Instant) -> Instant {
+        let now = Instant::now();
+        if self.emitted || now <= deadline {
+            return deadline;
+        }
+        let frame = self.ctl.clock.at(deadline);
+        self.ctl.clock.align(frame, paper_audio::MediaClock::ns(now));
+        now
+    }
+
+    fn drops_late(&mut self, now: Instant, deadline: Instant) -> bool {
+        let limit = late_limit(self.frame_step, self.clock.frame_step);
+        self.emitted && self.pacer.drops(now.checked_duration_since(deadline), limit)
+    }
+
     fn emit(
         &mut self,
-        frame: &ffmpeg_the_third::frame::Video,
-        decoder: &mut crate::decode::AnyDecoder,
-        upload_frame: bool,
-        deadline: Instant,
+        frame: &Rc<crate::decode::RenderFrame>,
+        mut deadline: Instant,
         relative: f64,
     ) -> Result<bool> {
-        let mut deadline = deadline + self.timeline_shift;
-        let wait_started = Instant::now();
-        self.wait_for_slot()?;
-        let now = Instant::now();
-        let shift = crate::timing::stream_resume_shift(
-            deadline,
-            now,
-            now.duration_since(wait_started),
-            self.frame_duration,
-        );
-        self.shift_timeline(shift);
-        deadline += shift;
-        if self.emitted
-            && now
-                .checked_duration_since(deadline)
-                .is_some_and(|late| late.as_secs_f64() > self.frame_step * 1.5)
-        {
+        let held = self.wait_for_slot()?;
+        self.shift_timeline(held);
+        deadline = self.realign_late_start(deadline + held);
+        let order = publish_order(deadline, self.sinks.iter().map(|sink| &sink.latency));
+        if order.first().is_some_and(|&(_, first)| self.drops_late(Instant::now(), first)) {
             return Ok(self.transition.is_some());
         }
-        let transferred = if upload_frame && let crate::decode::AnyDecoder::Vaapi(decoder) = decoder
-        {
-            Some(decoder.transfer_frame(frame)?)
-        } else {
-            None
-        };
-        let frame = transferred.as_ref().unwrap_or(frame);
-        if let Some(delay) = deadline.checked_duration_since(Instant::now()) {
-            std::thread::sleep(delay);
-        }
-        let source = if let Some(upload) = &self.upload {
-            if upload_frame {
-                self.sinks[0].renderer.upload_video(upload, frame)?;
+        if self.current.as_ref().is_none_or(|current| !Rc::ptr_eq(current, frame)) {
+            self.serial += 1;
+            if needs_frame_slot(frame) {
+                ensure_frame_slot(
+                    &mut self.slot,
+                    &self.sinks[0].renderer,
+                    frame,
+                    self.serial as f64,
+                )?;
             }
-            Src::Views(upload.luma_view, upload.chroma_view)
-        } else {
-            Src::Avvk(frame)
-        };
+            self.current = Some(Rc::clone(frame));
+        }
+        let source = src_of(frame, self.slot.as_ref());
         let mut finish_transition = false;
         let progress = self.transition.as_mut().map(|transition| {
             let started = *transition.started.get_or_insert_with(Instant::now);
@@ -903,10 +1083,14 @@ impl VideoStreamer {
             transition.frames += 1;
             progress
         });
-        let old_source = self.transition.as_ref().map(|transition| {
-            Src::Views(transition.upload.luma_view, transition.upload.chroma_view)
-        });
-        for sink in &mut self.sinks {
+        let old_source = self.transition.as_ref().map(Transition::source);
+        let audible = self.ctl.clock.heard().is_some();
+        for (index, at) in order {
+            let sink = &mut self.sinks[index];
+            if let Some(delay) = at.checked_duration_since(Instant::now()) {
+                std::thread::sleep(delay);
+            }
+            let drawn = paper_control::monotonic_ns();
             sink.drain_acks()?;
             if !sink.target.active(sink.emitted)
                 || (self.ctl.paused && sink.emitted)
@@ -934,20 +1118,30 @@ impl VideoStreamer {
                     crate::decode::retain_frame(&transition.frame).map(|frame| (frame, progress))
                 })
                 .transpose()?;
-            sink.publish(slot)?;
+            sink.publish(slot, audible.then_some(drawn))?;
+            if !self.imported
+                && self.slot.as_ref().is_some_and(FrameSlot::imported)
+                && progress.is_none_or(|progress| progress > 0.0)
+            {
+                tracing::info!("skwd-wall-vk: Plasma stream sampled VAAPI DRM-PRIME import");
+                self.imported = true;
+            }
             sink.widgets.pending = false;
-            sink.held = Some(crate::decode::retain_frame(frame)?);
+            sink.clear_paused();
+            sink.held = Some(Rc::clone(frame));
             self.emitted = true;
         }
         if finish_transition {
-            if let Some(Transition { started: Some(started), frames, .. }) = &self.transition {
-                tracing::info!(
-                    frames,
-                    fps = *frames as f64 / started.elapsed().as_secs_f64().max(0.001),
-                    "skwd-wall-vk: stream transition complete"
-                );
+            if let Some(Transition { upload, started, frames, .. }) = self.transition.take() {
+                if let Some(started) = started {
+                    tracing::info!(
+                        frames,
+                        fps = frames as f64 / started.elapsed().as_secs_f64().max(0.001),
+                        "skwd-wall-vk: stream transition complete"
+                    );
+                }
+                self.sinks[0].renderer.destroy_upload_path(upload);
             }
-            self.transition = None;
             for sink in &mut self.sinks {
                 sink.renderer.clear_transition()?;
             }
@@ -956,17 +1150,28 @@ impl VideoStreamer {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn dmabuf_video_stream(
-    path: &str,
-    targets: Vec<StreamTarget>,
-    transition_from: Option<&str>,
-    shader: &str,
-    duration_ms: u64,
-    mute: bool,
-    volume: u32,
-    write_header: bool,
-) -> Result<()> {
+pub(crate) struct VideoStream<'a> {
+    pub(crate) path: &'a str,
+    pub(crate) targets: Vec<StreamTarget>,
+    pub(crate) transition_from: Option<&'a str>,
+    pub(crate) shader: &'a str,
+    pub(crate) duration_ms: u64,
+    pub(crate) mute: bool,
+    pub(crate) volume: u32,
+    pub(crate) write_header: bool,
+}
+
+pub(crate) fn dmabuf_video_stream(stream: VideoStream<'_>) -> Result<()> {
+    let VideoStream {
+        path,
+        targets,
+        transition_from,
+        shader,
+        duration_ms,
+        mute,
+        volume,
+        write_header,
+    } = stream;
     let targets: Vec<StreamTarget> = targets
         .into_iter()
         .map(|target| StreamTarget {
@@ -980,54 +1185,44 @@ pub(crate) fn dmabuf_video_stream(
     let frame_step = 1.0 / f64::from(fps);
     let shared = crate::shared::create(std::ptr::null_mut()).context("video Vulkan device")?;
     let mut decoder = shared.open_decoder(path)?;
-    let hardware = matches!(decoder, crate::decode::AnyDecoder::Vk(_));
-    let (video_width, video_height) = decoder.dims();
     let mut old_decoder = transition_from
         .filter(|from| *from != path)
         .map(|from| crate::decode::SwDecoder::open_threads(from, 1))
         .transpose()?;
-    let old_dims = old_decoder.as_ref().map(|old| (old.width, old.height));
+    let old_dims = old_decoder.as_ref().map(crate::decode::SwDecoder::shown_dims);
+    let mut pending = Some(next_video_frame(&mut decoder)?);
+    let sockets: Vec<RawFd> = targets.iter().map(|target| target.socket).collect();
+    let take_over = || {
+        paper_runtime::plasma::take_over(
+            std::env::var(paper_runtime::plasma::PRELUDES_ENV).ok().as_deref(),
+            &sockets,
+        )
+        .context("take over Plasma stream")
+    };
     let single = targets.len() == 1;
     let built = targets
         .iter()
         .cloned()
-        .map(|target| build_sink(&shared, target, (video_width, video_height), old_dims))
+        .map(|target| build_sink(&shared, target, decoder.shown_dims(), old_dims))
         .collect::<Result<Vec<_>>>();
     let sinks = match built {
         Ok(sinks) => sinks,
         Err(error) if single => {
             tracing::warn!(%error, "skwd-wall-vk: external stream unavailable, using CPU frames");
+            take_over()?;
             return video_stream(path, &targets[0], write_header);
         }
         Err(error) => return Err(error),
     };
-    let upload = (!hardware)
-        .then(|| sinks[0].renderer.create_upload_path(video_width, video_height))
-        .transpose()?;
-    let transition = match old_decoder.as_mut() {
-        Some(old) => {
-            let (old_frame, _) = old.next()?;
-            let old_upload = sinks[0].renderer.create_upload_path(old.width, old.height)?;
-            sinks[0].renderer.upload_nv12(
-                &old_upload,
-                old_frame.data(0),
-                old_frame.stride(0),
-                old_frame.data(1),
-                old_frame.stride(1),
-            )?;
-            Some(Transition {
-                frame: crate::decode::retain_frame(&old_frame)?,
-                upload: old_upload,
-                started: None,
-                frames: 0,
-            })
-        }
-        None => None,
-    };
+    let transition =
+        old_decoder.as_mut().map(|old| Transition::load(&sinks[0].renderer, old)).transpose()?;
     let shader = paper_shaders::resolve_shader(shader);
     let sand = paper_shaders::sand_style_index(shader);
     let effect = sand.is_none().then(|| paper_shaders::effect_index(shader)).flatten();
+    take_over()?;
     let mut ctl = crate::ctl::Ctl::start(path, mute, volume, true);
+    ctl.clock.set_timeline(decoder.loop_length(), 1.0);
+    ctl.seed_widgets(crate::ctl::startup_widgets());
     ctl.route_output_pauses();
     ctl.set_paused(targets.iter().all(|target| target.paused));
     for sink in &sinks {
@@ -1036,63 +1231,76 @@ pub(crate) fn dmabuf_video_stream(
     let mut streamer = VideoStreamer {
         sinks,
         ctl,
-        upload,
+        slot: None,
+        serial: 0,
+        current: None,
+        imported: false,
         transition,
         sand,
         effect,
         duration: std::time::Duration::from_millis(duration_ms.max(100)),
         frame_step,
+        clock: crate::timing::StreamClock::new(frame_step),
+        pacer: crate::timing::Pacer::new(),
+        lag: Lag::new(decoder.loop_length()),
+        origin: decoder.origin(),
         frame_duration: std::time::Duration::from_secs_f64(frame_step),
         timeline_shift: std::time::Duration::ZERO,
         emitted: false,
     };
-    let mut first_pts = None;
-    let mut last_pts = None;
+    let seed = paper_shaders::transition_seed();
+    for sink in &mut streamer.sinks {
+        sink.renderer.seed_transition(seed);
+    }
     let mut next_emit = 0.0;
-    let mut started = Instant::now();
     let mut previous_frame = None;
     let mut last_deadline = None;
     let mut transition_active = streamer.transition.is_some();
     loop {
-        let (frame, pts) = match &mut decoder {
-            crate::decode::AnyDecoder::Vaapi(decoder) => decoder.next_hw_frame()?,
-            _ => decoder.next()?,
+        let (frame, pts) = match pending.take() {
+            Some(frame) => frame,
+            None => next_video_frame(&mut decoder)?,
         };
-        if last_pts.is_some_and(|last| pts < last) {
-            first_pts = None;
+        let (relative, looped) = streamer.clock.advance(pts);
+        if looped {
             next_emit = 0.0;
-            started = Instant::now();
-            streamer.emitted = false;
             for sink in &mut streamer.sinks {
                 sink.next_emit = 0.0;
             }
             previous_frame = None;
             last_deadline = None;
-            streamer.timeline_shift = std::time::Duration::ZERO;
         }
-        last_pts = Some(pts);
-        let origin = *first_pts.get_or_insert(pts);
-        let relative = (pts - origin).max(0.0);
         if relative + frame_step * 0.25 < next_emit {
             continue;
         }
         next_emit = relative + frame_step;
-        let deadline = started + std::time::Duration::from_secs_f64(relative);
-        if let Some(previous_deadline) = last_deadline
+        let media = pts - streamer.origin;
+        let deadline = streamer.pacer.due(&streamer.ctl.clock, Instant::now(), media);
+        let behind = streamer.emitted && streamer.lag.missed(deadline);
+        if let Some((previous_deadline, previous_relative)) = last_deadline
             && let Some(previous) = previous_frame.as_ref()
         {
             let mut fill_deadline: Instant = previous_deadline + streamer.frame_duration;
             while transition_active && fill_deadline < deadline {
-                let fill_relative = fill_deadline.duration_since(started).as_secs_f64();
-                transition_active =
-                    streamer.emit(previous, &mut decoder, false, fill_deadline, fill_relative)?;
+                let fill_relative = previous_relative
+                    + fill_deadline.duration_since(previous_deadline).as_secs_f64();
+                transition_active = streamer.emit(previous, fill_deadline, fill_relative)?;
                 fill_deadline += streamer.frame_duration;
             }
         }
-        transition_active = streamer.emit(&frame, &mut decoder, true, deadline, relative)?;
-        last_deadline = Some(deadline);
+        transition_active = streamer.emit(&frame, deadline, relative)?;
+        last_deadline = Some((deadline, relative));
         previous_frame = Some(frame);
+        if behind {
+            streamer.lag.catch_up(&mut decoder, &streamer.ctl.clock);
+        }
     }
+}
+
+fn next_video_frame(
+    decoder: &mut crate::decode::AnyDecoder,
+) -> Result<(Rc<crate::decode::RenderFrame>, f64)> {
+    decoder.next_render().map(|(frame, pts)| (Rc::new(frame), pts))
 }
 
 #[cfg(test)]

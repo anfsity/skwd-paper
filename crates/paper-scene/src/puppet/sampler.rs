@@ -20,7 +20,7 @@ impl Scratch {
             samples.iter().all(|(layer, seconds)| seconds.is_finite()
                 && *seconds >= 0.0
                 && layer.blend.is_finite()
-                && (0.0..=1.0).contains(&layer.blend)),
+                && layer.blend >= 0.0),
             "puppet palette sample invalid"
         );
         if samples.iter().all(|(layer, _)| !layer.visible || layer.blend == 0.0) {
@@ -79,6 +79,7 @@ impl Dynamics {
         mesh: &Mesh,
         rest: (&[Mat4], &[Mat4]),
         owner: &Mat4,
+        samples: &[(AnimationLayer, f32)],
         time: f32,
     ) -> Result<()> {
         let dt = self
@@ -89,14 +90,18 @@ impl Dynamics {
         self.world.extend_from_slice(rest.0);
         self.matrices.clear();
         self.matrices.extend_from_slice(rest.1);
-        let frame = super::spring::Frame { dt, owner, scale: super::spring::owner_scale(owner) };
-        ensure!(
-            self.simulation.step(&mesh.springs, &mesh.bones, &mut self.world, &frame),
-            super::spring::POSE_INVALID
-        );
+        let frame =
+            super::spring::Frame { dt, owner, scale: super::spring::owner_scale(owner), samples };
+        ensure!(self.simulation.step(mesh, &mut self.world, &frame), super::spring::POSE_INVALID);
         ensure!(self.simulation.correct(&mut self.matrices), super::spring::PALETTE_INVALID);
         Ok(())
     }
+}
+
+struct Edit {
+    revision: u64,
+    world: Vec<Mat4>,
+    palette: Vec<Mat4>,
 }
 
 pub struct Sampler {
@@ -106,6 +111,7 @@ pub struct Sampler {
     revision: u64,
     dynamics: Option<Dynamics>,
     owner: Mat4,
+    edit: Option<Edit>,
 }
 
 impl Sampler {
@@ -137,7 +143,18 @@ impl Sampler {
             revision: 0,
             dynamics,
             owner: crate::matrix::IDENTITY,
+            edit: None,
         })
+    }
+
+    pub fn edit(&mut self, edit: Option<(u64, Vec<Mat4>)>) {
+        if edit.as_ref().map(|(revision, _)| *revision)
+            == self.edit.as_ref().map(|edit| edit.revision)
+        {
+            return;
+        }
+        self.revision = self.revision.wrapping_add(1);
+        self.edit = edit.map(|(revision, world)| Edit { revision, world, palette: Vec::new() });
     }
 
     pub fn set_owner(&mut self, owner: Mat4) {
@@ -153,10 +170,31 @@ impl Sampler {
             self.samples.extend_from_slice(samples);
             self.revision = self.revision.wrapping_add(1);
         }
+        if let Some(edit) = &mut self.edit {
+            if resampled || edit.palette.is_empty() {
+                ensure!(
+                    edit.world.len() == self.mesh.bones.len()
+                        && self.scratch.matrices.world.len() == edit.world.len(),
+                    "puppet edited pose size mismatch"
+                );
+                edit.palette = edit
+                    .world
+                    .iter()
+                    .zip(&self.scratch.matrices.world)
+                    .zip(&self.scratch.matrices.palette)
+                    .map(|((edited, reference), skin)| super::edited_skin(reference, edited, skin))
+                    .collect::<Result<_>>()?;
+            }
+            return Ok(Sample {
+                matrices: &edit.palette,
+                world: &edit.world,
+                revision: self.revision,
+            });
+        }
         if let Some(dynamics) = &mut self.dynamics {
             if resampled || dynamics.time != Some(time) {
                 let rest = (&self.scratch.matrices.world[..], &self.scratch.matrices.palette[..]);
-                dynamics.step(&self.mesh, rest, &self.owner, time)?;
+                dynamics.step(&self.mesh, rest, &self.owner, samples, time)?;
                 self.revision = self.revision.wrapping_add(1);
             }
             return Ok(Sample {

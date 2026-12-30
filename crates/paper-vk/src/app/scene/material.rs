@@ -25,12 +25,29 @@ const HALF: f32 = 0.5;
 const AXES: usize = 3;
 const CHANNELS: usize = 4;
 const MIP_INFO: &str = "MipMapInfo";
+const RESOLUTION: &str = "Resolution";
 const MODEL_TRANSLATION_X: usize = 12;
 const MODEL_TRANSLATION_Y: usize = 13;
 const TEXTURE_PREFIX: &str = "g_Texture";
 
-pub(super) fn history_mips(values: &mut BTreeMap<String, Vec<f32>>, slot: usize) {
-    values.insert(format!("{TEXTURE_PREFIX}{slot}{MIP_INFO}"), vec![vk::SceneHistory::MIP_INFO]);
+pub(super) fn bind_history<'a>(
+    binds: impl IntoIterator<Item = &'a (usize, EffectBind)>,
+    values: &mut BTreeMap<String, Vec<f32>>,
+    history: vk::HistoryBinding,
+) {
+    for (slot, bind) in binds {
+        if *bind == EffectBind::SceneHistory {
+            history_mips(values, *slot, history);
+        }
+    }
+}
+
+fn history_mips(values: &mut BTreeMap<String, Vec<f32>>, slot: usize, history: vk::HistoryBinding) {
+    values.insert(format!("{TEXTURE_PREFIX}{slot}{MIP_INFO}"), vec![history.levels as f32]);
+    values.insert(
+        format!("{TEXTURE_PREFIX}{slot}{RESOLUTION}"),
+        super::size4(history.extent).to_vec(),
+    );
 }
 
 enum Input {
@@ -175,13 +192,13 @@ impl Puppet {
                 paper_scene::puppet::sampled_world(&puppet.mesh, &samples, &mut clock.world, None)?;
                 anyhow::ensure!(
                     spring.step(
-                        &puppet.mesh.springs,
-                        &puppet.mesh.bones,
+                        &puppet.mesh,
                         &mut clock.world,
                         &paper_scene::puppet::spring::Frame {
                             dt: clock.dt,
                             owner,
                             scale: paper_scene::puppet::spring::owner_scale(owner),
+                            samples: &samples,
                         },
                     ),
                     paper_scene::puppet::spring::POSE_INVALID
@@ -238,6 +255,7 @@ pub(super) struct Material {
     canvas: (f32, f32),
     pub size: (u32, u32),
     image_scale: [f32; 2],
+    fog: bool,
 }
 
 struct BasePass {
@@ -312,7 +330,7 @@ impl Material {
                 .filter(|puppet| puppet.clock.is_some())
                 .and_then(|puppet| puppet.model.as_ref())
                 .is_some_and(|puppet| {
-                    !puppet.mesh.springs.is_empty()
+                    puppet.mesh.simulated()
                         || puppet.layers.iter().any(paper_scene::puppet::AnimationLayer::animated)
                 })
     }
@@ -384,7 +402,7 @@ impl Material {
         self.gpu.target = target;
     }
 
-    fn insert_world(&self, values: &mut BTreeMap<String, Vec<f32>>, screen: Mat4, offscreen: bool) {
+    fn world_model(&self, offscreen: bool) -> Vec<f32> {
         let mut model = self.uniforms[FX_MODEL_MATRIX].clone();
         if offscreen {
             for (column, scale) in
@@ -393,9 +411,25 @@ impl Material {
                 column.iter_mut().for_each(|value| *value *= scale);
             }
         }
-        values.insert(FX_ALT_MODEL.into(), model);
+        model
+    }
+
+    fn insert_world(&self, values: &mut BTreeMap<String, Vec<f32>>, screen: Mat4, offscreen: bool) {
+        values.insert(FX_ALT_MODEL.into(), self.world_model(offscreen));
         values.insert(FX_ALT_NORMAL.into(), self.uniforms[FX_NORMAL_MATRIX].clone());
         values.insert(FX_ALT_VIEW_PROJECTION.into(), screen.to_vec());
+    }
+
+    pub fn apply_object(
+        &mut self,
+        object: &serde_json::Value,
+        properties: &paper_scene::model::Properties,
+    ) {
+        for pass in
+            self.passes.iter_mut().chain(self.prelit.as_mut().map(|prelit| &mut prelit.pass))
+        {
+            pass.script_values = pass.meta.object_values(object, properties);
+        }
     }
 
     pub fn sprite(&mut self, frame: &paper_scene::model::SpriteFrame) {
@@ -417,7 +451,7 @@ impl Material {
         }
         if let Some(puppet) = &mut self.puppet
             && let Some(model) = &mut puppet.model
-            && !model.mesh.springs.is_empty()
+            && model.mesh.simulated()
         {
             model.planar_owner = state.planar_owner;
             model.world = super::spring_owner(state, canvas);
@@ -433,6 +467,7 @@ impl Material {
 struct BaseSource<'a> {
     name: &'a str,
     resolution: [f32; 4],
+    levels: f32,
     slot: usize,
     skinned: bool,
     prelit: bool,
@@ -448,7 +483,7 @@ impl BaseSource<'_> {
         let blend = pass_blend(pass.blend);
         let depth = vk::EffectDepth {
             test: self.state.test == paper_scene::effects::material::DepthMode::Enabled,
-            write: self.state.write == paper_scene::effects::material::DepthMode::Enabled,
+            write: self.state.writes(pass.blend),
             cull: self.state.cull == paper_scene::effects::material::CullMode::Normal,
             order: vk::DepthOrder::Greater,
         };
@@ -488,7 +523,7 @@ struct PassSources<'a> {
     cookie: Option<(ash::vk::ImageView, ash::vk::Sampler, ash::vk::Extent2D)>,
     shadows: Option<&'a super::shadow::Shadows>,
     reflection: Option<&'a super::mesh::Reflection>,
-    history: Option<&'a vk::SceneHistory>,
+    history: Option<vk::HistoryBinding>,
 }
 
 impl PassSources<'_> {
@@ -518,21 +553,24 @@ impl PassSources<'_> {
                     let target = self.reflection.context("base reflection missing")?.target();
                     Ok((target.view, target.sampler))
                 }
-                Input::History => {
-                    self.history.context("base material history missing").map(|history| {
-                        let (view, sampler, _) = history.sample();
-                        (view, sampler)
-                    })
-                }
+                Input::History => self
+                    .history
+                    .context("base material history missing")
+                    .map(|history| (history.view, history.sampler)),
             })
             .collect()
     }
 }
 
-fn input_mips(inputs: &[Input], values: &mut BTreeMap<String, Vec<f32>>) {
+fn input_mips(
+    inputs: &[Input],
+    history: Option<vk::HistoryBinding>,
+    values: &mut BTreeMap<String, Vec<f32>>,
+) {
+    let Some(history) = history else { return };
     for (slot, input) in inputs.iter().enumerate() {
         if matches!(input, Input::History) {
-            history_mips(values, slot);
+            history_mips(values, slot, history);
         }
     }
 }
@@ -550,7 +588,9 @@ fn palette_values(
         };
         matrices.extend_from_slice(matrix);
     }
-    values.insert(palette.uniform.clone(), matrices);
+    if let Some(uniform) = &palette.uniform {
+        values.insert(uniform.clone(), matrices);
+    }
     if let Some(alpha) = &palette.alpha {
         values.insert(alpha.name.clone(), alpha.weights.clone());
     }
@@ -576,7 +616,7 @@ pub(super) struct Build<'a, 'device> {
     pub unreflected: std::collections::BTreeSet<String>,
     pub renderer: &'a mut vk::Renderer,
     pub interner: &'a mut TextureInterner<'device>,
-    pub textures: &'a mut Vec<vk::SceneTexture>,
+    pub textures: &'a mut super::SceneTextures,
     pub slots: &'a mut [usize],
     pub quads: &'a mut [vk::SceneQuad],
     pub screen: ash::vk::Extent2D,
@@ -591,10 +631,8 @@ impl Build<'_, '_> {
         gpu: &mut Gpu,
     ) -> Result<BasePass> {
         let pipeline_spec = spec.pipeline(self.renderer, pass);
-        let meta = PassMeta::of(pass);
-        if meta.matrix_offset(FX_MODEL_PROJECTION).is_none() {
-            return Err(anyhow!("{}: base shader lacks image projection", spec.name));
-        }
+        let mut meta = PassMeta::of(pass);
+        meta.set_mip_levels(0, spec.levels);
         gpu.pipelines.push(
             self.renderer
                 .create_effect_pipeline_for(
@@ -733,6 +771,7 @@ impl Build<'_, '_> {
         }
         let authored = material.prelit.take();
         let baked = authored.is_some();
+        let fog = material.fog;
         let resolution = if channels.is_some() {
             [
                 layer.texture.img_width as f32,
@@ -751,6 +790,7 @@ impl Build<'_, '_> {
         let spec = BaseSource {
             name: &layer.name,
             resolution,
+            levels: self.textures[source].levels as f32,
             slot: source,
             skinned,
             prelit: baked,
@@ -795,17 +835,13 @@ impl Build<'_, '_> {
             view.view = self.textures[source].view;
             view.sampler = self.textures[source].sampler;
             self.renderer.point_slot_at(&view, view.view);
-            self.textures.push(view);
-            Some(self.textures.len() - 1)
+            Some(self.textures.push(view))
         } else {
             None
         };
         let blend = pass_blend(material.blend);
-        let image = (
-            layer.size.0 / if layer.scale.0 == 0.0 { 1.0 } else { layer.scale.0 },
-            layer.size.1 / if layer.scale.1 == 0.0 { 1.0 } else { layer.scale.1 },
-        );
-        let image = layer.geometry.map_or(image, |geometry| (geometry.size[0], geometry.size[1]));
+        let [width, height] = layer.authored_size();
+        let image = (width, height);
         let size = (image.0.max(1.0) as u32, image.1.max(1.0) as u32);
         let still = layer.kind == paper_scene::model::LayerKind::Image
             && !layer.spritesheet
@@ -818,14 +854,7 @@ impl Build<'_, '_> {
         } else {
             [1.0; 2]
         };
-        let inset = if layer.pad_uv {
-            [
-                paper_scene::model::IMAGE_UV_INSET / layer.texture.width as f32,
-                paper_scene::model::IMAGE_UV_INSET / layer.texture.height as f32,
-            ]
-        } else {
-            [0.0; 2]
-        };
+        let inset = layer.uv_inset();
         let palette = if let Some(skin) = skin {
             Some(skin.palette)
         } else {
@@ -842,8 +871,7 @@ impl Build<'_, '_> {
         view.view = self.textures[source].view;
         view.sampler = self.textures[source].sampler;
         self.renderer.point_slot_at(&view, view.view);
-        let slot = self.textures.len();
-        self.textures.push(view);
+        let slot = self.textures.push(view);
         let [width, height, image_width, image_height] = resolution;
         let source_uv = [image_width / width, image_height / height];
         let mut uniforms = layer_uniforms(layer, canvas, lights, self.world);
@@ -933,6 +961,7 @@ impl Build<'_, '_> {
             canvas,
             size,
             image_scale,
+            fog,
         }))
     }
 }
@@ -966,7 +995,7 @@ impl Group {
             cookie: self.cookie_sample(),
             shadows: self.shadows.as_ref(),
             reflection: self.reflection.as_ref(),
-            history: self.scene_history.as_ref(),
+            history: self.history_binding(),
         };
         for material in &mut self.materials {
             self.textures[material.slot].effect = None;
@@ -999,7 +1028,7 @@ impl Group {
                 let [u, v] = prelit.source_uv;
                 values.insert(ROTATION.into(), vec![u, 0.0, 0.0, v]);
                 values.insert(TRANSLATION.into(), vec![0.0; 2]);
-                input_mips(&prelit.pass.inputs, &mut values);
+                input_mips(&prelit.pass.inputs, sources.history, &mut values);
                 palette_values(palette, &mut values)?;
                 let mut screen: Mat4 = material.uniforms[super::FX_VIEW_PROJECTION]
                     .as_slice()
@@ -1102,8 +1131,13 @@ impl Group {
                 if material.effect && (offscreen || material.palette.is_some()) {
                     values.insert(COLOR.into(), vec![1.0; super::RGBA_CHANNELS]);
                 }
-                input_mips(&pass.inputs, &mut values);
-                values.insert(FX_MODEL_MATRIX.into(), model.to_vec());
+                input_mips(&pass.inputs, sources.history, &mut values);
+                let world = if offscreen && material.fog {
+                    material.world_model(true)
+                } else {
+                    model.to_vec()
+                };
+                values.insert(FX_MODEL_MATRIX.into(), world);
                 if pass.meta.matrix_offset(FX_ALT_MODEL).is_some() {
                     let mut screen: Mat4 = if let Some(camera) = self.camera {
                         let mut view = authored_perspective(camera, self.canvas, true).0;
@@ -1139,14 +1173,12 @@ impl Group {
                     clip.apply(view_projection, false);
                 }
                 if camera.is_some() || material.palette.is_some() || offscreen {
-                    camera_uniforms(
-                        &pass.meta,
-                        &mut values,
-                        &view,
-                        &projection,
-                        material.palette.as_ref().map(|_| super::orthographic_eye(self.canvas)),
-                    )?;
+                    camera_uniforms(&pass.meta, &mut values, &view, &projection)?;
                 }
+                values.insert(
+                    super::mesh::EYE_POSITION.into(),
+                    layer_eye(self.camera, material.palette.is_some(), self.canvas).to_vec(),
+                );
                 if offscreen {
                     let inverse =
                         model_inverse((canvas.0 * HALF, canvas.1 * HALF, 0.0), [1.0; AXES], 0.0);
@@ -1176,6 +1208,7 @@ impl Group {
                 let bytes = pass_bytes(&values, pipe.hlsl);
                 let views = sources.views(&self.textures, &pass.inputs, pipe)?;
                 self.renderer.write_effect_inputs(pipe, &views, &bytes);
+                let projection_offset = pass.meta.matrix_offset(FX_MODEL_PROJECTION);
                 if let (Some(slot), Some(mirror), false) =
                     (material.mirror_slot, material.gpu.mirror.as_ref(), offscreen)
                 {
@@ -1183,7 +1216,7 @@ impl Group {
                     let mut mirrored = view;
                     super::mesh::mirror_view(&mut mirrored);
                     let projection = mat4_mul(&mirrored, &model);
-                    camera_uniforms(&pass.meta, &mut values, &mirrored, &projection, None)?;
+                    camera_uniforms(&pass.meta, &mut values, &mirrored, &projection)?;
                     values.insert(FX_MODEL_PROJECTION.into(), projection.to_vec());
                     super::reflection::mirror_overrides(&mut values, &[super::mesh::EYE_POSITION]);
                     let bytes = pass_bytes(&values, pipe.hlsl);
@@ -1192,10 +1225,8 @@ impl Group {
                     self.textures[slot].effect = Some(vk::SceneEffect::new(
                         pipe,
                         material.gpu.vertices.as_ref().expect("base vertices"),
-                        Some(vk::EffectProjection::fixed(
-                            projection,
-                            pass.meta.matrix_offset(FX_MODEL_PROJECTION).expect("base projection"),
-                        )),
+                        projection_offset
+                            .map(|offset| vk::EffectProjection::fixed(projection, offset)),
                     )?);
                 }
 
@@ -1208,32 +1239,20 @@ impl Group {
                             index_type: ash::vk::IndexType::UINT16,
                             count: *count,
                         },
-                        Some(vk::EffectProjection::fixed(
-                            projection,
-                            pass.meta.matrix_offset(FX_MODEL_PROJECTION).expect("base projection"),
-                        )),
+                        projection_offset
+                            .map(|offset| vk::EffectProjection::fixed(projection, offset)),
                     )?
                 } else {
                     vk::SceneEffect::new(
                         pipe,
                         material.gpu.vertices.as_ref().expect("base vertices"),
-                        Some(if camera.is_some() {
-                            vk::EffectProjection::fixed(
-                                projection,
-                                pass.meta
-                                    .matrix_offset(FX_MODEL_PROJECTION)
-                                    .expect("base projection"),
-                            )
-                        } else {
-                            vk::EffectProjection::for_layer(
-                                placed,
-                                model,
-                                canvas,
-                                pass.meta
-                                    .matrix_offset(FX_MODEL_PROJECTION)
-                                    .expect("base projection"),
-                            )
-                            .viewed(clip)
+                        projection_offset.map(|offset| {
+                            if camera.is_some() {
+                                vk::EffectProjection::fixed(projection, offset)
+                            } else {
+                                vk::EffectProjection::for_layer(placed, model, canvas, offset)
+                                    .viewed(clip)
+                            }
                         }),
                     )?
                 };
@@ -1267,17 +1286,24 @@ impl Group {
     }
 }
 
+fn layer_eye(
+    camera: Option<paper_scene::model::Camera>,
+    puppet: bool,
+    canvas: (f32, f32),
+) -> [f32; AXES] {
+    match camera.filter(|_| !puppet) {
+        Some(camera) => camera.eye,
+        None => super::orthographic_eye(canvas),
+    }
+}
+
 fn camera_uniforms(
     meta: &PassMeta,
     values: &mut BTreeMap<String, Vec<f32>>,
     view: &Mat4,
     projection: &Mat4,
-    eye: Option<[f32; AXES]>,
 ) -> Result<()> {
     values.insert(super::FX_VIEW_PROJECTION.into(), view.to_vec());
-    if let Some(eye) = eye {
-        values.insert(super::mesh::EYE_POSITION.into(), eye.to_vec());
-    }
     if meta.matrix_offset(FX_PROJECTION_INVERSE).is_some() {
         let inverse = paper_scene::matrix::mat4_inverse(projection)
             .context("image camera projection is singular")?;

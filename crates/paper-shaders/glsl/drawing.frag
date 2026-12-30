@@ -5,6 +5,8 @@ const float FOCUS_SCALE = 65535.0;
 const uint FOCUS_MASK = 65535u;
 const uint FOCUS_BITS = 16u;
 const int RAINBOW_INK = 1;
+const int PAPER_SLOT = 0;
+const int INK_SLOT = 1;
 const vec3 SPECTRUM_PHASE = vec3(0.0, 0.33, 0.67);
 const float SPECTRUM_RUN = 0.55;
 const float SPECTRUM_DRIFT = 0.04;
@@ -13,12 +15,15 @@ const float RAINBOW_DENSITY = 1.15;
 const float WET_DARKEN = 0.55;
 const float WET_WEIGHT = 0.6;
 #define aspect (u_res.x/u_res.y)
-#define focus ((vec2(uint(u_pid_base)&FOCUS_MASK,uint(u_pid_base)>>FOCUS_BITS)/FOCUS_SCALE-u_uv_b.zw)/u_uv_b.xy)
-vec2 drawingUv(vec2 p) { return fill_wrap(clamp(p,vec2(0),vec2(1))*u_uv_b.xy+u_uv_b.zw); }
-vec4 drawing(vec2 p) { return texture(chroma_b,drawingUv(p)); }
-vec4 strokes(vec2 p) { return texture(chroma_a,drawingUv(p)); }
-  vec3 drawingPaper() { return unpackUnorm4x8(u_paper).rgb; }
-  vec3 inkColour() { return unpackUnorm4x8(u_ink).rgb; }
+#define inkScale vec2(u_ink_scale_x,u_ink_scale_y)
+#define inkOffset vec2(u_ink_offset_x,u_ink_offset_y)
+#define focus ((vec2(uint(u_pid_base)&FOCUS_MASK,uint(u_pid_base)>>FOCUS_BITS)/FOCUS_SCALE-inkOffset)/inkScale)
+vec2 drawingUv(vec2 p) { return fill_wrap(clamp(p,vec2(0),vec2(1))*inkScale+inkOffset); }
+bool offPage(vec2 uv) { return uv!=clamp(uv,vec2(0),vec2(1)); }
+vec4 drawing(vec2 p) { vec2 uv=drawingUv(p); return offPage(uv)?vec4(0):texture(chroma_b,uv); }
+vec4 strokes(vec2 p) { vec2 uv=drawingUv(p); return offPage(uv)?vec4(0):texture(chroma_a,uv); }
+  vec3 drawingPaper() { return transition_colour(PAPER_SLOT); }
+  vec3 inkColour() { return transition_colour(INK_SLOT); }
   vec3 photo(vec2 p) { return texB(clamp(p,vec2(0),vec2(1))).rgb; }
   vec3 spectrum(float hue) { return 0.5+0.5*cos(2.0*PI*(hue+SPECTRUM_PHASE)); }
   vec3 inked(vec2 p, float amount) {

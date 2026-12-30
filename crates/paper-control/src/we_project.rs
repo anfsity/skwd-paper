@@ -4,14 +4,27 @@ use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 
 pub const MAX_PRESET_DEPTH: usize = 32;
+pub const WE_ASSETS_ENV: &str = "SKWD_WE_ASSETS";
+const UTF8_BOM: &[u8] = b"\xef\xbb\xbf";
 
 pub struct Project {
     pub source: PathBuf,
     pub directories: Vec<PathBuf>,
     pub document: Value,
+    pub preset: Map<String, Value>,
 }
 
 pub fn read(directory: &Path) -> io::Result<Value> {
+    let bytes = project_bytes(directory)?;
+    let value: Value = serde_json::from_slice(without_bom(&bytes))
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    if !value.is_object() {
+        return Err(io::Error::other("Wallpaper Engine project must be an object"));
+    }
+    Ok(value)
+}
+
+fn project_bytes(directory: &Path) -> io::Result<Vec<u8>> {
     let path = directory.join("project.json");
     let mut bytes = Vec::new();
     std::fs::File::open(&path)
@@ -20,13 +33,11 @@ pub fn read(directory: &Path) -> io::Result<Value> {
     if bytes.len() > 16 * 1024 * 1024 {
         return Err(io::Error::other("Wallpaper Engine project exceeds 16 MiB"));
     }
-    let value: Value =
-        serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes))
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-    if !value.is_object() {
-        return Err(io::Error::other("Wallpaper Engine project must be an object"));
-    }
-    Ok(value)
+    Ok(bytes)
+}
+
+pub fn without_bom(bytes: &[u8]) -> &[u8] {
+    bytes.strip_prefix(UTF8_BOM).unwrap_or(bytes)
 }
 
 pub fn dependency(document: &Value) -> io::Result<Option<String>> {
@@ -95,20 +106,22 @@ impl Project {
                 ));
             }
         };
+        let mut preset = Map::new();
+        for values in presets.iter().rev() {
+            preset.extend(values.iter().map(|(name, value)| (name.clone(), value.clone())));
+        }
         if let Some(properties) = document
             .get_mut("general")
             .and_then(|general| general.get_mut("properties"))
             .and_then(Value::as_object_mut)
         {
-            for preset in presets.iter().rev() {
-                for (name, value) in preset {
-                    if let Some(entry) = properties.get_mut(name).and_then(Value::as_object_mut) {
-                        entry.insert("value".into(), value.clone());
-                    }
+            for (name, value) in &preset {
+                if let Some(entry) = properties.get_mut(name).and_then(Value::as_object_mut) {
+                    entry.insert("value".into(), value.clone());
                 }
             }
         }
-        Ok(Self { source, directories, document })
+        Ok(Self { source, directories, document, preset })
     }
 
     pub fn declarations(&self) -> Map<String, Value> {
@@ -117,6 +130,16 @@ impl Project {
             .and_then(|general| general.get("properties"))
             .and_then(Value::as_object)
             .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn declaration_order(&self) -> Vec<String> {
+        project_bytes(&self.source)
+            .ok()
+            .and_then(|bytes| {
+                let mut reader = serde_json::Deserializer::from_slice(without_bom(&bytes));
+                serde::de::DeserializeSeed::deserialize(order::Section::Root, &mut reader).ok()
+            })
             .unwrap_or_default()
     }
 
@@ -170,6 +193,8 @@ fn package_in(directory: &Path) -> io::Result<PathBuf> {
             ))
         })
 }
+
+mod order;
 
 #[cfg(test)]
 #[path = "we_project_tests.rs"]

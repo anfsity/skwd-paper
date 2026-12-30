@@ -40,3 +40,44 @@ fn staged_generation_preserves_releases() {
     assert!(buffers.retired(old));
     assert!(buffers.release(candidate));
 }
+
+fn hidden_attach(buffers: &mut BufferGenerations, free: &mut Vec<usize>, bi: usize) {
+    if let Some((_, freed)) = buffers.hide((0, bi, buffers.current()))
+        && !free.contains(&freed)
+    {
+        free.push(freed);
+    }
+}
+
+#[test]
+fn hidden_ring_reuses() {
+    let mut buffers = BufferGenerations::default();
+    let mut free = vec![0, 1];
+    for _ in 0..8 {
+        let bi = free.pop().expect("free buffer");
+        hidden_attach(&mut buffers, &mut free, bi);
+        assert!(!free.is_empty());
+    }
+}
+
+#[test]
+fn shown_not_freed() {
+    let mut buffers = BufferGenerations::default();
+    let mut free = vec![0, 1];
+    let hidden = free.pop().expect("free buffer");
+    hidden_attach(&mut buffers, &mut free, hidden);
+    buffers.show(0);
+    let next = free.pop().expect("free buffer");
+    hidden_attach(&mut buffers, &mut free, next);
+    assert!(free.is_empty());
+}
+
+#[test]
+fn stale_hidden_kept() {
+    let mut buffers = BufferGenerations::default();
+    let mut free = vec![];
+    hidden_attach(&mut buffers, &mut free, 1);
+    buffers.rotate(1);
+    hidden_attach(&mut buffers, &mut free, 0);
+    assert!(free.is_empty());
+}

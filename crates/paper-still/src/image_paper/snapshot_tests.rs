@@ -59,3 +59,13 @@ fn captures_styled_buffer() {
     std::fs::remove_file(path).unwrap();
     std::fs::remove_file(buffer).unwrap();
 }
+
+#[test]
+fn frames_source() {
+    let bounds = (0, 0, 1920, 540);
+    let right =
+        framing((1920, 540), (960, 540), FillMode::Span, Some((bounds, (960, 0, 960, 540))));
+    assert_eq!(right.uv, [0.5, 1.0, 0.5, 0.0]);
+    let fill = framing((1920, 1080), (540, 1080), FillMode::Fill, None);
+    assert_eq!(fill, View::placed((1920, 1080), (540, 1080), FillMode::Fill));
+}

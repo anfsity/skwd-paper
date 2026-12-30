@@ -94,10 +94,10 @@
     "label": "update-1",
     "fields": [
       {
-        "runtime": 0.00170519994571805,
+        "runtime": 0.0005381000228226185,
         "frametimeType": "number",
-        "frametime": 0.00170519994571805,
-        "frame": 0.2046239823102951,
+        "frametime": 0.0005381000228226185,
+        "frame": 0.06457199901342392,
         "rate": 2,
         "playing": true
       }
@@ -112,10 +112,10 @@
     "label": "update-2",
     "fields": [
       {
-        "runtime": 0.1336957961320877,
+        "runtime": 0.034005697816610336,
         "frametimeType": "number",
-        "frametime": 0.13199059665203094,
-        "frame": 16.043495178222656,
+        "frametime": 0.033467598259449005,
+        "frame": 4.080683708190918,
         "rate": 2,
         "playing": true
       }
@@ -130,10 +130,10 @@
     "label": "update-3",
     "fields": [
       {
-        "runtime": 0.15728279948234558,
+        "runtime": 0.05041839927434921,
         "frametimeType": "number",
-        "frametime": 0.023586999624967575,
-        "frame": 18.87393569946289,
+        "frametime": 0.016412699595093727,
+        "frame": 6.050207614898682,
         "rate": 2,
         "playing": true
       }
@@ -150,10 +150,10 @@
       {
         "returnType": "undefined",
         "state": {
-          "runtime": 0.15728279948234558,
+          "runtime": 0.05041839927434921,
           "frametimeType": "number",
-          "frametime": 0.023586999624967575,
-          "frame": 18.87393569946289,
+          "frametime": 0.016412699595093727,
+          "frame": 6.050207614898682,
           "rate": 1,
           "playing": true
         }
@@ -169,10 +169,10 @@
     "label": "update-4",
     "fields": [
       {
-        "runtime": 0.18718869984149933,
+        "runtime": 0.06670410186052322,
         "frametimeType": "number",
-        "frametime": 0.029905900359153748,
-        "frame": 20.668289184570312,
+        "frametime": 0.016285700723528862,
+        "frame": 7.027349472045898,
         "rate": 1,
         "playing": true
       }
@@ -187,10 +187,10 @@
     "label": "update-5",
     "fields": [
       {
-        "runtime": 0.2170753926038742,
+        "runtime": 0.08296450227499008,
         "frametimeType": "number",
-        "frametime": 0.029886700212955475,
-        "frame": 22.461490631103516,
+        "frametime": 0.016260400414466858,
+        "frame": 8.002973556518555,
         "rate": 1,
         "playing": true
       }
@@ -207,10 +207,10 @@
       {
         "returnType": "undefined",
         "state": {
-          "runtime": 0.2170753926038742,
+          "runtime": 0.08296450227499008,
           "frametimeType": "number",
-          "frametime": 0.029886700212955475,
-          "frame": 22.461490631103516,
+          "frametime": 0.016260400414466858,
+          "frame": 8.002973556518555,
           "rate": 1,
           "playing": false
         }
@@ -226,10 +226,10 @@
     "label": "update-6",
     "fields": [
       {
-        "runtime": 0.24689869582653046,
+        "runtime": 0.09937570244073868,
         "frametimeType": "number",
-        "frametime": 0.02982329949736595,
-        "frame": 22.461490631103516,
+        "frametime": 0.016411200165748596,
+        "frame": 8.002973556518555,
         "rate": 1,
         "playing": false
       }
@@ -246,10 +246,10 @@
       {
         "returnType": "undefined",
         "state": {
-          "runtime": 0.24689869582653046,
+          "runtime": 0.09937570244073868,
           "frametimeType": "number",
-          "frametime": 0.02982329949736595,
-          "frame": 22.461490631103516,
+          "frametime": 0.016411200165748596,
+          "frame": 8.002973556518555,
           "rate": 1,
           "playing": true
         }
@@ -265,10 +265,10 @@
     "label": "update-7",
     "fields": [
       {
-        "runtime": 0.277340292930603,
+        "runtime": 0.11566879600286484,
         "frametimeType": "number",
-        "frametime": 0.03044160082936287,
-        "frame": 24.287988662719727,
+        "frametime": 0.016293099150061607,
+        "frame": 8.980559349060059,
         "rate": 1,
         "playing": true
       }
@@ -283,10 +283,10 @@
     "label": "update-8",
     "fields": [
       {
-        "runtime": 0.30827629566192627,
+        "runtime": 0.13183319568634033,
         "frametimeType": "number",
-        "frametime": 0.030936000868678093,
-        "frame": 26.144147872924805,
+        "frametime": 0.016164399683475494,
+        "frame": 9.950422286987305,
         "rate": 1,
         "playing": true
       }
@@ -303,10 +303,10 @@
       {
         "returnType": "undefined",
         "state": {
-          "runtime": 0.30827629566192627,
+          "runtime": 0.13183319568634033,
           "frametimeType": "number",
-          "frametime": 0.030936000868678093,
-          "frame": 26.144147872924805,
+          "frametime": 0.016164399683475494,
+          "frame": 9.950422286987305,
           "rate": 1,
           "playing": false
         }
@@ -324,9 +324,9 @@
       {
         "returnType": "undefined",
         "state": {
-          "runtime": 0.30827629566192627,
+          "runtime": 0.13183319568634033,
           "frametimeType": "number",
-          "frametime": 0.030936000868678093,
+          "frametime": 0.016164399683475494,
           "frame": 119.99999237060547,
           "rate": 1,
           "playing": false
@@ -343,9 +343,9 @@
     "label": "update-9",
     "fields": [
       {
-        "runtime": 0.3383857011795044,
+        "runtime": 0.14810959994792938,
         "frametimeType": "number",
-        "frametime": 0.030109399929642677,
+        "frametime": 0.016276400536298752,
         "frame": 119.99999237060547,
         "rate": 1,
         "playing": false

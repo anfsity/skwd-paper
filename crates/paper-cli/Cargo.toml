@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
+publish = false
 description = "Standalone wallpaper composition controller"
 
 [[bin]]
@@ -25,6 +26,9 @@ tracing = { workspace = true }
 tempfile = { workspace = true }
 wayland-client = "0.31"
 smithay-client-toolkit = { version = "0.19", default-features = false }
+
+[dev-dependencies]
+paper-runtime = { path = "../paper-runtime", features = ["test-support"] }
 
 [lints]
 workspace = true

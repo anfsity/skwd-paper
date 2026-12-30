@@ -23,6 +23,25 @@ fn same_time_state() {
 }
 
 #[test]
+fn edited_pose_skins() {
+    let mut sampler = sampler();
+    let samples = [(
+        AnimationLayer { visible: true, id: 1, rate: 1.0, blend: 1.0, additive: false },
+        1.0 / 30.0,
+    )];
+    let sampled = sampler.sample(&samples, 0.0).unwrap();
+    let (revision, mut world) = (sampled.revision, sampled.world.to_vec());
+    world[0][12] += 5.0;
+    sampler.edit(Some((1, world.clone())));
+    let edited = sampler.sample(&samples, 0.0).unwrap();
+    assert_eq!(edited.matrices[0][12], 15.0);
+    assert_eq!(edited.world, world);
+    assert_ne!(edited.revision, revision);
+    sampler.edit(None);
+    assert_eq!(sampler.sample(&samples, 0.0).unwrap().matrices[0][12], 10.0);
+}
+
+#[test]
 fn retained_sample_storage() {
     let mut sampler = sampler();
     let pointers = (
@@ -422,4 +441,11 @@ fn rest_pose_layers() {
     assert_close(&posed, &both);
     let sole = sampler.sample(&[(additive, 1.0 / 30.0)], 0.0).unwrap().matrices.to_vec();
     assert_close(&posed, &sole);
+}
+
+#[test]
+fn overblend_extrapolates() {
+    let mut sampler = sampler();
+    let layer = AnimationLayer { visible: true, id: 1, rate: 1.0, blend: 2.0, additive: false };
+    assert_eq!(sampler.sample(&[(layer, 1.0 / 30.0)], 0.0).unwrap().matrices[0][12], 20.0);
 }

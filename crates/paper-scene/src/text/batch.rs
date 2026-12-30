@@ -26,30 +26,48 @@ pub(super) struct Glyph {
     pub bitmap: Vec<u8>,
 }
 
+impl Glyph {
+    pub(super) fn crop(self, [right, bottom]: [i64; 2]) -> Option<Self> {
+        let [x, y, width, height] = self.bounds;
+        let left = x.max(0);
+        let top = y.max(0);
+        let right = (x + width).min(right);
+        let bottom = (y + height).min(bottom);
+        if left >= right || top >= bottom {
+            return None;
+        }
+        let bounds = [left, top, right - left, bottom - top];
+        if bounds == self.bounds {
+            return Some(self);
+        }
+        let bitmap = (top - y..bottom - y)
+            .flat_map(|row| {
+                let start = (row * width + left - x) as usize;
+                self.bitmap[start..start + bounds[2] as usize].iter().copied()
+            })
+            .collect();
+        Some(Self { bounds, bitmap })
+    }
+
+    pub(super) fn stamp(&self, plane: &mut [u8], width: u32) {
+        let [x, y, columns, _] = self.bounds;
+        for (row, line) in self.bitmap.chunks_exact(columns as usize).enumerate() {
+            let start = ((y + row as i64) * i64::from(width) + x) as usize;
+            for (target, coverage) in plane[start..start + line.len()].iter_mut().zip(line) {
+                *target = (*target).max(*coverage);
+            }
+        }
+    }
+}
+
 impl Batch {
     pub(super) fn pack(canvas: [u32; 2], glyphs: Vec<Glyph>) -> Option<Self> {
         let mut images = Vec::new();
         let mut unique = HashMap::new();
         let mut placements = Vec::new();
         for glyph in glyphs {
-            let [x, y, width, height] = glyph.bounds;
-            let left = x.max(0);
-            let top = y.max(0);
-            let right = (x + width).min(i64::from(canvas[0]));
-            let bottom = (y + height).min(i64::from(canvas[1]));
-            if left >= right || top >= bottom {
+            let Some(Glyph { bounds, bitmap }) = glyph.crop(canvas.map(i64::from)) else {
                 continue;
-            }
-            let bounds = [left, top, right - left, bottom - top];
-            let bitmap = if bounds == glyph.bounds {
-                glyph.bitmap
-            } else {
-                (top - y..bottom - y)
-                    .flat_map(|row| {
-                        let start = (row * width + left - x) as usize;
-                        glyph.bitmap[start..start + bounds[2] as usize].iter().copied()
-                    })
-                    .collect()
             };
             let [_, _, width, height] = bounds;
             let image = (width as u32, height as u32, Arc::<[u8]>::from(bitmap));

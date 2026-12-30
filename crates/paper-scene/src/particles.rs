@@ -3,7 +3,6 @@ use crate::model::ProjectionMode;
 use crate::pkg::Package;
 use serde_json::Value;
 use std::cell::Cell;
-use std::collections::BTreeMap;
 
 #[path = "particles_audio.rs"]
 mod audio;
@@ -75,12 +74,13 @@ pub const MAX_TRAIL_SEGMENTS: usize = 32;
 const DEFAULT_TRAIL_SEGMENTS: usize = 4;
 const MIN_TRAIL_SEGMENTS: usize = 2;
 const MIN_TRAIL_LENGTH: f32 = 0.001;
-const MAX_PREWARM_STEPS: usize = 600;
 const MIN_PREWARM_STEP: f32 = 0.001;
 const PREWARM_PARTICLE_THRESHOLD: usize = 500;
 const PREWARM_SMALL_STEP: f32 = 0.05;
 const PREWARM_LARGE_STEP: f32 = 0.2;
 const DRAG_REFERENCE_DT: f32 = 0.025;
+const HALF_STEP_FPS: std::ops::RangeInclusive<u32> = 1..=20;
+const HALF_STEPS: usize = 2;
 const DRAG_EXPONENT: f32 = 0.7;
 const STEP_NAME: &str = "name";
 const UNNAMED_STEP: &str = "unnamed";
@@ -170,11 +170,69 @@ const COLOR_RANDOM: &str = "colorrandom";
 const COLOR_CHANGE: &str = "colorchange";
 const INITIALIZER_FIELD: &str = "initializer";
 const OPERATOR_FIELD: &str = "operator";
+const ENGINE_STEPS: [(&str, &[&str]); 3] = [
+    (EMITTER_FIELD, &["sphererandom", "boxrandom", "layerpath", "layerimage"]),
+    (
+        INITIALIZER_FIELD,
+        &[
+            "lifetimerandom",
+            "sizerandom",
+            "colorrandom",
+            "hsvcolorrandom",
+            "colorlist",
+            "alpharandom",
+            "velocityrandom",
+            "inheritcontrolpointvelocity",
+            "turbulentvelocityrandom",
+            "rotationrandom",
+            "positionoffsetrandom",
+            "angularvelocityrandom",
+            "mapsequencearoundcontrolpoint",
+            "mapsequencebetweencontrolpoints",
+            "remapinitialvalue",
+            "inheritinitialvaluefromevent",
+        ],
+    ),
+    (
+        OPERATOR_FIELD,
+        &[
+            "movement",
+            "movementpath",
+            "angularmovement",
+            "alphafade",
+            "sizechange",
+            "colorchange",
+            "alphachange",
+            "oscillateposition",
+            "oscillatealpha",
+            "oscillatesize",
+            "controlpointattract",
+            "maintaindistancetocontrolpoint",
+            "maintaindistancebetweencontrolpoints",
+            "reducemovementnearcontrolpoint",
+            "turbulence",
+            "vortex",
+            "vortex_v2",
+            "boids",
+            "capvelocity",
+            "remapvalue",
+            "inheritvaluefromevent",
+            "collisionplane",
+            "collisionsphere",
+            "collisionbox",
+            "collisionbounds",
+            "collisionquad",
+            "collisionmodel",
+            "collisionmodelstatic",
+            "forcepath",
+        ],
+    ),
+];
 const MIN_FIELD: &str = "min";
 const MAX_FIELD: &str = "max";
 const START_VALUE_FIELD: &str = "startvalue";
-const INSTANCE_OVERRIDE_FIELD: &str = "instanceoverride";
-const COLORN_FIELD: &str = "colorn";
+pub(crate) const INSTANCE_OVERRIDE_FIELD: &str = "instanceoverride";
+pub(crate) const COLORN_FIELD: &str = "colorn";
 const LEGACY_COLOR_FIELD: &str = "color";
 const DEFINITION_FLAGS_FIELD: &str = "flags";
 const COLOR_VERSION: u32 = 5;
@@ -464,7 +522,7 @@ fn recenter_range((min, max): (f32, f32), center: f32) -> (f32, f32) {
     (low, (low + span).min(1.0))
 }
 
-fn num_bound(value: Option<&Value>, props: &BTreeMap<String, Vec<f32>>, fallback: f32) -> f32 {
+fn num_bound(value: Option<&Value>, props: &crate::model::Properties, fallback: f32) -> f32 {
     value
         .and_then(|raw| crate::effects::bound_value(raw, props))
         .and_then(|parts| parts.first().copied())
@@ -1552,7 +1610,7 @@ impl ParticleSystem {
         let step = step.max(MIN_PREWARM_STEP);
         let mut elapsed = 0.0;
         let mut steps = 0;
-        while elapsed < self.start_time && steps < MAX_PREWARM_STEPS {
+        while elapsed < self.start_time {
             elapsed += step;
             steps += 1;
         }
@@ -2320,12 +2378,17 @@ fn parse_steps<T>(
     for (index, entry) in doc.get(key).and_then(Value::as_array).into_iter().flatten().enumerate() {
         if let Some(step) = parse(entry) {
             steps.push(step);
-        } else {
-            let name = entry.get(STEP_NAME).and_then(Value::as_str).unwrap_or(UNNAMED_STEP);
+        } else if let Some(name) = engine_step(key, entry) {
             skipped.push(format!("particle {path}: {key} {index} ({name}) unsupported"));
         }
     }
     steps
+}
+
+fn engine_step<'a>(key: &str, entry: &'a Value) -> Option<&'a str> {
+    let name = entry.get(STEP_NAME).and_then(Value::as_str)?;
+    let (_, known) = ENGINE_STEPS.iter().find(|(field, _)| *field == key)?;
+    known.iter().any(|step| step.eq_ignore_ascii_case(name)).then_some(name)
 }
 
 pub enum Source<'a> {
@@ -2585,11 +2648,13 @@ fn load_inner(
         },
         skipped,
     );
-    let authored =
-        doc.get(EMITTER_FIELD).and_then(Value::as_array).is_some_and(|list| !list.is_empty());
-    let parent =
-        doc.get(BOUNDS_CHILDREN).and_then(Value::as_array).is_some_and(|list| !list.is_empty());
-    if emitters.is_empty() && (authored || !parent) {
+    let lost = doc
+        .get(EMITTER_FIELD)
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .any(|entry| engine_step(EMITTER_FIELD, entry).is_some());
+    if emitters.is_empty() && lost {
         skipped.push(format!("particle {path}: no supported emitters"));
         return None;
     }
@@ -2723,17 +2788,22 @@ fn load_inner(
     let blend = material_blend(material.as_ref());
     let texture = if emitters.is_empty() { None } else { sprite_texture(&source, &doc) };
     let pass = engine_pass(pkg, assets, material.as_ref(), primary, texture.as_ref());
+    let mut unavailable = pass.is_none();
     let extra_passes = extra_renderers
         .iter()
         .enumerate()
         .map(|(index, render)| {
             if *render == primary || extra_renderers[..index].contains(render) {
-                None
-            } else {
-                engine_pass(pkg, assets, material.as_ref(), *render, texture.as_ref())
+                return None;
             }
+            let pass = engine_pass(pkg, assets, material.as_ref(), *render, texture.as_ref());
+            unavailable |= pass.is_none();
+            pass
         })
         .collect();
+    if unavailable && material.is_some() && !emitters.is_empty() {
+        skipped.push(format!("particle {path}: render pass unavailable"));
+    }
     let grab_slot = pass.as_ref().and_then(|pass| {
         pass.binds
             .iter()
@@ -3006,6 +3076,7 @@ pub struct Sim {
     retired: Vec<Particle>,
     step_id: u64,
     scene_frame: Option<u32>,
+    operator_steps: usize,
     clock: crate::effects::FrameClock,
     layer_time: f32,
     layer_visible: bool,
@@ -3058,6 +3129,7 @@ impl Sim {
             retired: Vec::new(),
             step_id: 0,
             scene_frame: None,
+            operator_steps: 1,
             clock: crate::effects::FrameClock::default(),
             layer_time: 0.0,
             layer_visible: true,
@@ -3073,6 +3145,10 @@ impl Sim {
 
     pub fn set_scene_frame(&mut self, frame: u32) {
         self.scene_frame = Some(frame);
+    }
+
+    pub fn set_fps_cap(&mut self, fps: u32) {
+        self.operator_steps = if HALF_STEP_FPS.contains(&fps) { HALF_STEPS } else { 1 };
     }
 
     pub fn hide(&mut self) {
@@ -3695,7 +3771,7 @@ impl Sim {
         }
         let frame_dt = dt.clamp(0.0, 0.25);
         let drag_scale = drag_scale(frame_dt);
-        let substeps = if frame_dt >= 0.05 { 2 } else { 1 };
+        let substeps = self.operator_steps;
         let dt = if self.prewarming { frame_dt } else { frame_dt * system.rate_scale };
         if dt == 0.0
             && self.burst_done

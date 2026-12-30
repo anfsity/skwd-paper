@@ -48,7 +48,7 @@ fn seek_resumes_decoding() {
     let (second, _) = ahead.next().unwrap();
     assert_ne!(first.data(0)[..4], second.data(0)[..4]);
     let mut decoder = ahead.stop().unwrap();
-    decoder.seek(first_pts).unwrap();
+    decoder.seek(first_pts, crate::decode::Keyframe::Before).unwrap();
     let mut ahead = Ahead::start(decoder).unwrap();
     let (again, pts) = ahead.next().unwrap();
     assert_eq!((again.data(0)[..4].to_vec(), pts), (first.data(0)[..4].to_vec(), first_pts));

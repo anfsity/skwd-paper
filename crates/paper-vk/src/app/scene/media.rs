@@ -168,6 +168,10 @@ fn events(properties: &PropMap) -> Value {
     })
 }
 
+fn idle() -> Value {
+    json!({ MEDIA_STATUS: { ENABLED_FIELD: false } })
+}
+
 fn current(
     connection: &Connection,
     previous: &str,
@@ -242,9 +246,7 @@ fn supervise(
         }
         if !offline {
             tracing::warn!(%error, "media bus unavailable");
-            let mut events = events(&PropMap::new());
-            events[MEDIA_STATUS][ENABLED_FIELD] = Value::Bool(false);
-            publish(output, stop, Snapshot { events, art: None, art_changed: true });
+            publish(output, stop, Snapshot { events: idle(), art: None, art_changed: true });
             offline = true;
         }
         let mut poll = libc::pollfd { fd: stop.as_raw_fd(), events: 0, revents: 0 };
@@ -283,6 +285,7 @@ fn watch(
             break;
         }
         let (name, properties) = current(connection, &previous, stop)?;
+        let without_player = name.is_empty() && previous.is_empty();
         previous = name;
         let url = prop_cast::<PropMap>(&properties, "Metadata")
             .map(|m| text(m, "mpris:artUrl"))
@@ -295,6 +298,9 @@ fn watch(
         }
         let mut events = events(&properties);
         events["mediaThumbnailChanged"] = thumbnail.clone();
+        if without_player {
+            events = idle();
+        }
         publish(output, stop, Snapshot { events, art: art.clone(), art_changed });
         loop {
             let mut changed = false;
@@ -430,14 +436,16 @@ impl super::Group {
             return Ok(());
         };
         if snapshot.art_changed {
-            for (kind, slot) in &self.media_slots {
-                let image = match kind {
+            for (key, slot) in &self.media_slots {
+                let image = match key.kind {
                     paper_scene::model::MediaTexture::Current => snapshot.art.as_ref(),
                     paper_scene::model::MediaTexture::Previous => self.media_art.as_ref(),
                 };
-                let empty = Pixels::rgba(1, 1, vec![0; 4]);
+                if image.is_none() && self.media_art.is_none() {
+                    continue;
+                }
                 let next = self.renderer.create_scene_texture_pixels(
-                    image.unwrap_or(&empty),
+                    image.unwrap_or(&key.placeholder),
                     true,
                     false,
                     crate::vk::MipSampling::Disabled,

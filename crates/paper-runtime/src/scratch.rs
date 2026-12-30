@@ -36,6 +36,11 @@ pub fn file(kind: &str, suffix: &str) -> io::Result<tempfile::NamedTempFile> {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn claimed() -> Option<&'static Path> {
+    DIR.get()?.as_deref()
+}
+
 pub fn sweep() {
     sweep_in(&std::env::temp_dir(), None);
 }

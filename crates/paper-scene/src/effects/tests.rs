@@ -1,6 +1,7 @@
 use super::{
     Assets, CompositeBuffer, EffectBind, EffectPass, FrameClock, PassMeta, daytime, daytime_now,
 };
+use crate::model::Property;
 use crate::shader::{Uniform, UniformKind};
 use std::collections::BTreeMap;
 
@@ -22,7 +23,9 @@ fn pass_meta(names: &[&str]) -> PassMeta {
             .collect(),
         constants: BTreeMap::new(),
         resolutions: Vec::new(),
+        mips: Vec::new(),
         ndc: false,
+        writes_alpha: false,
     }
 }
 
@@ -35,9 +38,9 @@ fn material_user_bindings() {
     let material = serde_json::json!({"passes":[{"shader":"bound",
         "constantshadervalues":{"color":"1 1 1","alpha":0.25,"missing":0.75},
         "usershadervalues":{"Tint":"color","enabled":"alpha","absent":"missing"}}]});
-    let assets = Assets::discover(Some("")).with_properties(BTreeMap::from([
-        ("tint".into(), vec![0.25, 0.5, 1.0]),
-        ("enabled".into(), vec![1.0]),
+    let assets = Assets::new(None).with_properties(BTreeMap::from([
+        ("tint".into(), vec![0.25, 0.5, 1.0].into()),
+        ("enabled".into(), vec![1.0].into()),
     ]));
     let passes =
         super::build_material(&package, &assets, &material, None, None, None, None).unwrap();
@@ -56,9 +59,65 @@ fn material_user_bindings() {
 }
 
 #[test]
+fn reused_passes_match() {
+    let texture = crate::tests::build_tex("TEXB0001", 0, 0, &[255; 64], false, None);
+    let package = crate::pkg::Package::parse(crate::tests::build_pkg(&[
+        (
+            "shaders/mix.vert",
+            b"// [COMBO] {\"combo\":\"MODE\",\"default\":1}\nattribute vec3 a_Position;\nvoid main(){gl_Position=vec4(a_Position*float(MODE),1.0);}".as_slice(),
+        ),
+        (
+            "shaders/mix.frag",
+            b"uniform sampler2D g_Texture1; // {\"combo\":\"MASK\",\"material\":\"mask\"}\nuniform vec3 g_Color; // {\"material\":\"color\"}\nvoid main(){\n#if MASK\ngl_FragColor=texSample2D(g_Texture1,vec2(0.5));\n#else\ngl_FragColor=vec4(g_Color,1.0);\n#endif\n}".as_slice(),
+        ),
+        ("materials/mask.tex", &texture),
+    ]))
+    .unwrap();
+    let variants = [
+        serde_json::json!({"shader":"mix"}),
+        serde_json::json!({"shader":"mix","combos":{"MODE":2}}),
+        serde_json::json!({"shader":"mix","textures":[null,"mask"]}),
+        serde_json::json!({"shader":"mix","constantshadervalues":{"color":"0 1 0"}}),
+    ];
+    let reusing = Assets::new(None).with_load_cache();
+    let mut sources = std::collections::BTreeSet::new();
+    for variant in variants.iter().chain(&variants) {
+        let material = serde_json::json!({"passes":[variant]});
+        let build = |assets: &Assets| {
+            let pass = super::build_material(&package, assets, &material, None, None, None, None)
+                .unwrap()
+                .remove(0);
+            let stages = [&pass.vertex, &pass.fragment].map(|stage| {
+                format!(
+                    "{}{:?}{:?}{}",
+                    stage.source, stage.uniforms, stage.samplers, stage.block_size
+                )
+            });
+            (stages, pass.hlsl, pass.values, pass.binds)
+        };
+        let reused = build(&reusing);
+        assert_eq!(reused, build(&Assets::new(None)));
+        sources.insert(reused.0);
+    }
+    assert_eq!(sources.len(), 3);
+}
+
+#[test]
+fn probes_drop_source() {
+    let stages = super::translation::Stages::new(&super::translation::Sources {
+        vertex: "attribute vec3 a_Position;\nvoid main(){gl_Position=vec4(a_Position,1.0);}".into(),
+        geometry: None,
+        fragment: "uniform sampler2D g_Texture1; // {\"material\":\"mask\"}\nuniform vec3 g_Color; // {\"material\":\"color\"}\nvoid main(){gl_FragColor=texSample2D(g_Texture1,vec2(0.5))*vec4(g_Color,1.0);}".into(),
+    });
+    let probe = stages.probe(&BTreeMap::new());
+    assert_eq!(probe.source.capacity(), 0);
+    assert!(!probe.samplers.is_empty() && !probe.uniforms.is_empty());
+}
+
+#[test]
 fn bound_constants_survive_frames() {
     let mut meta = pass_meta(&["g_Value", "g_Other"]);
-    meta.property_source = Some((0, 0));
+    meta.property_source = Some(super::PropertySource::Effect(0, 0));
     meta.uniforms[0].material = Some("amount".into());
     meta.uniforms[1].material = Some("other".into());
     meta.user_uniforms.insert("g_Value".into());
@@ -75,9 +134,22 @@ fn bound_constants_survive_frames() {
 }
 
 #[test]
+fn material_source_values() {
+    let mut meta = pass_meta(&["g_Tint"]);
+    meta.uniforms[0].material = Some("tint".into());
+    meta.property_source = Some(super::PropertySource::Material("materials/a.json".into()));
+    let object = serde_json::json!({
+        "materials":{"materials/a.json":{"constantshadervalues":{"tint":"0 1 0"}}},
+        "effects":[{"passes":[{"constantshadervalues":{"tint":"1 0 0"}}]}]
+    });
+    let values = meta.object_values(&object, &BTreeMap::new());
+    assert_eq!(values, BTreeMap::from([("g_Tint".into(), vec![0.0, 1.0, 0.0])]));
+}
+
+#[test]
 fn authored_aliases_are_exact() {
     let assets =
-        Assets::discover(Some("")).with_properties(BTreeMap::from([("level".into(), vec![0.75])]));
+        Assets::new(None).with_properties(BTreeMap::from([("level".into(), vec![0.75].into())]));
     let uniforms = [("g_Value", Some("amount")), ("g_Plain", None)];
     for key in ["amount", "Amount", "g_Value", "Value", "value", "g_Plain"] {
         let expected = if key == "amount" { Some(vec![0.75]) } else { None };
@@ -95,7 +167,7 @@ fn authored_aliases_are_exact() {
 #[test]
 fn user_binding_overrides() {
     let assets =
-        Assets::discover(Some("")).with_properties(BTreeMap::from([("level".into(), vec![0.75])]));
+        Assets::new(None).with_properties(BTreeMap::from([("level".into(), vec![0.75].into())]));
     let uniforms = [("g_Value", Some("amount")), ("g_Other", Some("other"))];
     let pass = serde_json::json!({"usershadervalues":{"level":"amount"}});
     for (bindings, expected) in [
@@ -116,7 +188,7 @@ fn user_binding_overrides() {
 fn runtime_uniforms_stay_explicit() {
     let mut meta = pass_meta(&["g_Value"]);
     meta.uniforms[0].material = Some("amount".into());
-    meta.property_source = Some((0, 0));
+    meta.property_source = Some(super::PropertySource::Effect(0, 0));
     meta.constants.insert("g_Value".into(), vec![0.25]);
     for key in ["g_Value", "Amount", "Value"] {
         let object =
@@ -170,14 +242,13 @@ void main() { gl_FragColor = vec4(g_BarColor, 1.0); }"#;
             {"constantshadervalues":{"Bar Color":"0.25 0.5 0.75"}}
         ]}
     ]});
-    let (effects, skipped) =
-        super::load_effects(&package, &Assets::discover(Some("")), &object, false);
+    let (effects, skipped) = super::load_effects(&package, &Assets::new(None), &object, false);
     assert_eq!(effects.len(), 1);
     assert_eq!(skipped.len(), 1);
     assert_eq!(effects[0].passes.len(), 2);
-    assert_eq!(effects[0].passes[0].property_source, Some((2, 1)));
+    assert_eq!(effects[0].passes[0].property_source, Some(super::PropertySource::Effect(2, 1)));
     assert_eq!(effects[0].passes[1].property_source, None);
-    let (retained, _) = super::load_effects(&package, &Assets::discover(Some("")), &object, true);
+    let (retained, _) = super::load_effects(&package, &Assets::new(None), &object, true);
     assert_eq!(retained.len(), 2);
     assert_eq!(retained[0].state.source, Some(0));
     assert!(!retained[0].state.visible);
@@ -206,7 +277,7 @@ fn time_dependency_exact_uniform() {
 fn assets_dir_discovered() {
     let directory = tempfile::tempdir().unwrap();
     std::fs::create_dir(directory.path().join("shaders")).unwrap();
-    assert!(Assets::discover(directory.path().to_str()).available());
+    assert!(Assets::discover(directory.path().to_str(), None).available());
 }
 
 #[test]
@@ -216,7 +287,7 @@ fn asset_reads_confined() {
     std::fs::create_dir_all(assets_root.join("shaders")).unwrap();
     std::fs::write(assets_root.join("shaders/inside.vert"), "inside").unwrap();
     std::fs::write(directory.path().join("outside.vert"), "outside").unwrap();
-    let assets = Assets::discover(assets_root.to_str());
+    let assets = Assets::discover(assets_root.to_str(), None);
 
     assert_eq!(assets.read("shaders/inside.vert").as_deref(), Some("inside"));
     assert!(assets.read("../outside.vert").is_none());
@@ -231,7 +302,7 @@ fn loaded_shared_assets_record_property_dependencies_and_unknown_json() {
         r#"{"size":{"user":"Opacity","value":1}}"#,
     )
     .unwrap();
-    let assets = Assets::discover(directory.path().to_str());
+    let assets = Assets::discover(directory.path().to_str(), None);
     assert_eq!(assets.property_dependencies(), Some(std::collections::BTreeSet::new()));
     assert!(assets.read("material.json").is_some());
     assert_eq!(
@@ -251,7 +322,7 @@ fn asset_reads_reject_symlink_escapes() {
     let outside = directory.path().join("outside.vert");
     std::fs::write(&outside, "outside").unwrap();
     std::os::unix::fs::symlink(&outside, assets_root.join("shaders/escape.vert")).unwrap();
-    let assets = Assets::discover(assets_root.to_str());
+    let assets = Assets::discover(assets_root.to_str(), None);
 
     assert!(assets.read("shaders/escape.vert").is_none());
 }
@@ -307,6 +378,7 @@ fn engine_uniforms_follow_the_documented_definitions() {
         values: BTreeMap::new(),
         target: None,
         binds: Vec::new(),
+        writes_alpha: false,
     };
     let meta = PassMeta::of(&pass);
     let clock = FrameClock { time: 3.0, dt: 0.5, daytime: 0.25 };
@@ -344,7 +416,9 @@ fn upper_texture_metadata() {
         uniforms: translated.uniforms,
         constants: BTreeMap::from([("g_Texture12Translation".into(), vec![0.25, 0.5])]),
         resolutions,
+        mips: Vec::new(),
         ndc: true,
+        writes_alpha: false,
     };
     let mut slots = vec![None; 16];
     slots[12] = Some([128.0, 64.0, 120.0, 60.0]);
@@ -366,6 +440,34 @@ fn upper_texture_metadata() {
                 .collect();
             assert_eq!(actual, expected, "{name}");
         }
+    }
+}
+
+#[test]
+fn mipinfo_every_slot() {
+    let source = "uniform float g_Texture0MipMapInfo;\nuniform float g_Texture1MipMapInfo;\nuniform float g_Texture2MipMapInfo;\nvoid main() { gl_FragColor = vec4(g_Texture1MipMapInfo); }";
+    let translated =
+        crate::shader::translate(source, crate::shader::Stage::Fragment, &BTreeMap::new());
+    let meta = PassMeta {
+        property_source: None,
+        user_uniforms: std::collections::BTreeSet::new(),
+        name: "mips".into(),
+        uniforms: translated.uniforms,
+        constants: BTreeMap::new(),
+        resolutions: Vec::new(),
+        mips: vec![None, Some(9.0)],
+        ndc: true,
+        writes_alpha: false,
+    };
+    let bytes = meta.uniform_bytes(FrameClock::default(), None, 64, 64, (64, 64), &[]);
+    for (name, expected) in [
+        ("g_Texture0MipMapInfo", 1.0),
+        ("g_Texture1MipMapInfo", 9.0),
+        ("g_Texture2MipMapInfo", 1.0),
+    ] {
+        let uniform = meta.uniforms.iter().find(|uniform| uniform.name == name).unwrap();
+        let word = &bytes[uniform.offset..uniform.offset + size_of::<f32>()];
+        assert_eq!(f32::from_le_bytes(word.try_into().unwrap()), expected, "{name}");
     }
 }
 
@@ -399,6 +501,7 @@ fn effect_projection_follows_the_backend_clip_convention() {
         values: BTreeMap::new(),
         target: None,
         binds: Vec::new(),
+        writes_alpha: false,
     };
     let meta = PassMeta::of(&pass);
     let clock = FrameClock { time: 0.0, dt: 0.0, daytime: 0.0 };
@@ -493,6 +596,7 @@ fn annotated_vector_defaults_keep_every_lane() {
         values: BTreeMap::new(),
         target: None,
         binds: Vec::new(),
+        writes_alpha: false,
     };
     let meta = PassMeta::of(&pass);
     let bytes = meta.uniform_bytes(FrameClock::default(), None, 8, 8, (8, 8), &[]);
@@ -532,8 +636,7 @@ fn hidden_loader_failures() {
     .unwrap();
     for file in ["effects/missing.json", "effects/empty.json", "effects/material.json"] {
         let object = serde_json::json!({"effects":[{"file":file,"visible":false}]});
-        let (effects, skipped) =
-            super::load_effects(&package, &Assets::discover(Some("")), &object, true);
+        let (effects, skipped) = super::load_effects(&package, &Assets::new(None), &object, true);
         assert!(skipped.is_empty());
         assert_eq!(effects.len(), 1);
         assert!(!effects[0].state.available);
@@ -553,8 +656,7 @@ fn hidden_recoverable_warnings() {
     for visible in [false, true] {
         let object =
             serde_json::json!({"effects":[{"file":"effects/probe.json","visible":visible}]});
-        let (effects, skipped) =
-            super::load_effects(&package, &Assets::discover(Some("")), &object, true);
+        let (effects, skipped) = super::load_effects(&package, &Assets::new(None), &object, true);
         assert_eq!(effects.len(), 1);
         assert!(effects[0].state.available);
         assert_eq!(effects[0].state.visible, visible);
@@ -575,8 +677,7 @@ fn explicit_bind_scope() {
         ("shaders/probe.frag", b"void main(){\ngl_FragColor=vec4(1.0);\n}"),
     ])).unwrap();
     let object = serde_json::json!({"effects":[{"file":"effects/probe.json"}]});
-    let (effects, skipped) =
-        super::load_effects(&package, &Assets::discover(Some("")), &object, false);
+    let (effects, skipped) = super::load_effects(&package, &Assets::new(None), &object, false);
     assert!(skipped.is_empty());
     let binds = &effects[0].passes[0].binds;
     assert!(binds.contains(&(0, EffectBind::Previous)));
@@ -619,7 +720,9 @@ fn projection_uniform_shape() {
         }],
         constants: std::collections::BTreeMap::new(),
         resolutions: Vec::new(),
+        mips: Vec::new(),
         ndc: false,
+        writes_alpha: false,
     };
     assert_eq!(meta.matrix_offset("g_ModelViewProjectionMatrix"), Some(16));
     meta.uniforms[0].kind = crate::shader::UniformKind::Vec4;
@@ -636,7 +739,7 @@ fn particle_scene_binds() {
         ("shaders/probe.frag", b"#if REFRACT\nuniform sampler2D g_Texture3;\n#endif\nvoid main(){\n#if REFRACT\ngl_FragColor=texture2D(g_Texture3,vec2(0.5));\n#else\ngl_FragColor=vec4(1.0);\n#endif\n}"),
     ])).unwrap();
     let material = serde_json::json!({"passes":[{"shader":"probe","textures":["","","","_rt_FullFrameBuffer"]}]});
-    let assets = Assets::discover(Some("/nonexistent"));
+    let assets = Assets::new(None);
     for active in [false, true] {
         let combos = BTreeMap::from([("REFRACT".into(), i64::from(active))]);
         let pass = super::particle_pass(&package, &assets, &material, &combos).unwrap();
@@ -722,7 +825,7 @@ fn clear_function_admission() {
 fn fluid_effect_graph() {
     let root = std::env::var("SKWD_WE_ENGINE_ASSETS").unwrap();
     let package = crate::pkg::Package::parse(crate::tests::build_pkg(&[])).unwrap();
-    let assets = Assets::discover(Some(&root));
+    let assets = Assets::discover(Some(&root), None);
     let object = serde_json::json!({"effects": [{"file": "effects/fluidsimulation/effect.json"}]});
     let (effects, skipped) = super::load_effects(&package, &assets, &object, false);
     assert!(skipped.is_empty(), "{skipped:?}");
@@ -743,7 +846,7 @@ fn fluid_effect_graph() {
 fn local_effect_includes() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/fixtures/effects/local");
     let package = crate::pkg::Package::parse(crate::tests::build_pkg(&[])).unwrap();
-    let assets = Assets::discover(root.to_str());
+    let assets = Assets::discover(root.to_str(), None);
     let object = serde_json::json!({"effects": [{"file": "effects/nested/effect.json"}]});
     let (effects, skipped) = super::load_effects(&package, &assets, &object, false);
     assert!(skipped.is_empty(), "{skipped:?}");
@@ -764,7 +867,7 @@ fn scoped_property_dependencies() {
         r#"{"constants":{"tint":{"user":"Opacity","value":1}}}"#,
     )
     .unwrap();
-    let assets = Assets::discover(directory.path().to_str());
+    let assets = Assets::discover(directory.path().to_str(), None);
     let scoped = assets.with_effect("effects/nested/effect.json");
     assert!(scoped.read("materials/tint.json").is_some());
     assert_eq!(
@@ -802,7 +905,7 @@ fn texture_component_combos() {
             let material = serde_json::json!({"passes":[{"shader":"mask","textures":slots,"combos":{"C0":authored}}]});
             let passes = super::build_material(
                 &package,
-                &Assets::discover(Some("")),
+                &Assets::new(None),
                 &material,
                 None,
                 None,
@@ -833,7 +936,7 @@ fn texture_asset_aliases() {
     let bytes = crate::tests::build_tex("TEXB0001", 0, 3 << 20, &[255; 64], false, None);
     std::fs::write(directory.path().join("materials/mask.tex"), bytes).unwrap();
     let package = crate::pkg::Package::parse(crate::tests::build_pkg(&[])).unwrap();
-    let assets = Assets::discover(directory.path().to_str());
+    let assets = Assets::discover(directory.path().to_str(), None);
     for name in ["mask", "mask.tex", "materials/mask.tex"] {
         let texture = super::texture_slot(&package, &assets, Some(name)).unwrap();
         assert_eq!(texture.component_mask, 3);
@@ -853,16 +956,9 @@ fn vertex_component_combos() {
     for (input, expected) in [(None, true), (Some(0), false), (Some(1), true)] {
         let input =
             input.map(|component_mask| super::MaterialInput { bones: None, component_mask });
-        let passes = super::build_material(
-            &package,
-            &Assets::discover(Some("")),
-            &material,
-            None,
-            None,
-            None,
-            input,
-        )
-        .unwrap();
+        let passes =
+            super::build_material(&package, &Assets::new(None), &material, None, None, None, input)
+                .unwrap();
         assert_eq!(
             passes[0].fragment.uniforms.iter().any(|uniform| uniform.name == "g_Component"),
             expected
@@ -903,16 +999,173 @@ fn unguarded_default_binds() {
         ]))
         .unwrap();
         let material = serde_json::json!({"passes":[{"shader":"mask"}]});
-        let passes = super::build_material(
-            &package,
-            &Assets::discover(Some("")),
-            &material,
-            None,
-            None,
-            None,
-            None,
-        )
-        .unwrap();
+        let passes =
+            super::build_material(&package, &Assets::new(None), &material, None, None, None, None)
+                .unwrap();
         assert_eq!(passes[0].textures.get(1).is_some_and(Option::is_some), bound);
+    }
+}
+
+#[test]
+fn plain_vector_objects() {
+    let cases = [
+        (serde_json::json!({"x":0.25,"y":0.5,"z":1.0}), Some(vec![0.25, 0.5, 1.0])),
+        (serde_json::json!({"x":1.0,"y":2.0}), Some(vec![1.0, 2.0])),
+        (serde_json::json!({"value":"3 4","x":1.0}), Some(vec![3.0, 4.0])),
+        (serde_json::json!({"name":"x"}), None),
+    ];
+    for (value, expected) in cases {
+        assert_eq!(super::json_numbers(&value), expected, "{value}");
+    }
+}
+
+#[test]
+fn strtod_vector_tokens() {
+    for (raw, want) in [
+        (serde_json::json!("0.5, 1.0"), Some(vec![0.5, 1.0])),
+        (serde_json::json!("0.5,1.0"), Some(vec![0.5])),
+        (serde_json::json!("0.6 , 0.4"), Some(vec![0.6, 0.0, 0.4])),
+        (serde_json::json!("1 abc"), Some(vec![1.0, 0.0])),
+        (serde_json::json!("1e2x -.5"), Some(vec![100.0, -0.5])),
+        (serde_json::json!(0.5), Some(vec![0.5])),
+        (serde_json::json!("abc"), None),
+        (serde_json::json!("-"), None),
+    ] {
+        assert_eq!(super::json_numbers(&raw), want, "{raw}");
+    }
+}
+
+#[test]
+fn string_constants_unsplatted() {
+    let pass =
+        serde_json::json!({"constantshadervalues":{"text":"0.5","number":0.5,"pair":"0.25, 0.75"}});
+    let uniforms =
+        [("u_Text", Some("text")), ("u_Number", Some("number")), ("u_Pair", Some("pair"))];
+    let assets = super::Assets::new(None);
+    let values = super::material_values(&pass, None, &assets, &uniforms.into_iter());
+    assert_eq!(values["u_Text"], [0.5, 0.0, 0.0, 0.0]);
+    assert_eq!(values["u_Number"], [0.5]);
+    assert_eq!(values["u_Pair"], [0.25, 0.75]);
+}
+
+#[test]
+fn property_overrides_strtod() {
+    let raw = serde_json::json!({"Bounds":"0.0, 1.0","Caption":"First|Second","Colour":"1 0 0"});
+    let props = super::parse_property_overrides(raw.as_object().unwrap());
+    assert_eq!(props["bounds"].numbers().as_deref(), Some(&[0.0, 1.0][..]));
+    assert!(props["caption"].numbers().is_none());
+    assert_eq!(props["colour"].numbers().as_deref(), Some(&[1.0, 0.0, 0.0][..]));
+}
+
+#[test]
+fn declared_types_decide() {
+    let project = serde_json::json!({"general":{"properties":{
+        "bounds":{"type":"slider","value":"0.0, 1.0"},
+        "label":{"type":"textinput","value":"x"},
+        "picture":{"type":"scenetexture","value":""},
+        "hours":{"type":"combo","value":"12h","options":[{"value":"12h"},{"value":"24h"}]},
+        "style":{"type":"combo","value":"1","options":[{"value":"1"}]}
+    }}});
+    let defaults = super::parse_properties(&project);
+    assert_eq!(defaults["bounds"], Property::Numbers(vec![0.0, 1.0]));
+    assert_eq!(defaults["hours"], Property::Text("12h".into()));
+    assert_eq!(defaults["style"], Property::Numbers(vec![1.0]));
+    let raw = serde_json::json!({
+        "Bounds": "0.5, 2", "label": "1.50", "picture": "/home/me/a.png", "loose": "0.0, 1.0", "solo": "7"
+    });
+    let typed = super::typed_overrides(
+        super::declarations_of(&project),
+        &super::parse_property_overrides(raw.as_object().unwrap()),
+    );
+    assert_eq!(typed["bounds"], Property::Numbers(vec![0.5, 2.0]));
+    assert_eq!(typed["label"], Property::Text("1.50".into()));
+    assert_eq!(typed["picture"], Property::Text("/home/me/a.png".into()));
+    assert_eq!(typed["loose"], Property::Text("0.0, 1.0".into()));
+    assert_eq!(typed["solo"], Property::Numbers(vec![7.0]));
+}
+
+#[test]
+fn text_combo_conditions() {
+    let raw = serde_json::json!({"hours": "12h", "style": "1"});
+    let props = super::parse_property_overrides(raw.as_object().unwrap());
+    assert_eq!(props["hours"], Property::Text("12h".into()));
+    assert_eq!(props["hours"].numbers().as_deref(), Some(&[12.0][..]));
+    let bound = |name: &str, condition: &str| {
+        super::bound_value(
+            &serde_json::json!({"user": {"name": name, "condition": condition}, "value": false}),
+            &props,
+        )
+    };
+    assert_eq!(bound("hours", "12h"), Some(vec![1.0]));
+    assert_eq!(bound("hours", "24h"), Some(vec![0.0]));
+    assert_eq!(bound("style", "1"), Some(vec![1.0]));
+    assert_eq!(bound("style", "2"), Some(vec![0.0]));
+}
+
+#[test]
+fn composite_layer_known() {
+    let context = super::SceneContext {
+        objects: Some(std::sync::Arc::new(["7".to_string()].into())),
+        ..Default::default()
+    };
+    let composite = |id: &str| EffectBind::parse(&format!("_rt_imageLayerComposite_{id}_a"), None);
+    assert!(!context.lacks_layer(&composite("7")));
+    assert!(context.lacks_layer(&composite("8")));
+    assert!(!super::SceneContext::default().lacks_layer(&composite("8")));
+}
+
+#[test]
+fn undeclared_effect_target() {
+    let package = crate::pkg::Package::parse(crate::tests::build_pkg(&[
+        ("effects/probe.json", br#"{"fbos":[{"name":"_rt_cache"}],"passes":[{"material":"materials/probe.json"}]}"#),
+        ("materials/probe.json", br#"{"passes":[{"shader":"probe","textures":["","_rt_cache","_rt_elsewhere"]}]}"#),
+        ("shaders/probe.vert", b"attribute vec3 a_Position;\nvoid main(){\ngl_Position=vec4(a_Position,1.0);\n}"),
+        ("shaders/probe.frag", b"uniform sampler2D g_Texture1;\nuniform sampler2D g_Texture2;\nvoid main(){\ngl_FragColor=texture2D(g_Texture1,vec2(0.5))+texture2D(g_Texture2,vec2(0.5));\n}"),
+    ])).unwrap();
+    let object = serde_json::json!({"effects":[{"file":"effects/probe.json"}]});
+    let (effects, skipped) = super::load_effects(&package, &Assets::new(None), &object, false);
+    assert!(skipped.is_empty(), "{skipped:?}");
+    let pass = &effects[0].passes[0];
+    assert_eq!(pass.binds, [(1, EffectBind::Named("_rt_cache".into()))]);
+    let texture = pass.textures[2].as_ref().unwrap();
+    assert_eq!(texture.pixels, crate::model::fallback_texture().pixels);
+}
+
+#[test]
+fn media_keeps_authored() {
+    let art = crate::tests::build_tex("TEXB0001", 0, 0, &[255; 64], false, None);
+    let package = crate::pkg::Package::parse(crate::tests::build_pkg(&[
+        ("effects/probe.json", br#"{"passes":[{"material":"materials/probe.json"}]}"#),
+        ("materials/probe.json", br#"{"passes":[{"shader":"probe","textures":[null,"art"],"usertextures":[null,{"name":"$mediaThumbnail","type":"system"}]}]}"#),
+        ("materials/art.tex", &art),
+        ("shaders/probe.vert", b"attribute vec3 a_Position;\nvoid main(){\ngl_Position=vec4(a_Position,1.0);\n}"),
+        ("shaders/probe.frag", b"uniform sampler2D g_Texture1;\nvoid main(){\ngl_FragColor=texture2D(g_Texture1,vec2(0.5));\n}"),
+    ])).unwrap();
+    let object = serde_json::json!({"effects":[{"file":"effects/probe.json"}]});
+    let (effects, skipped) = super::load_effects(&package, &Assets::new(None), &object, false);
+    assert!(skipped.is_empty(), "{skipped:?}");
+    let texture = effects[0].passes[0].textures[1].as_ref().unwrap();
+    assert_eq!(texture.system_texture, Some(crate::model::MediaTexture::Current));
+    assert_eq!(texture.pixels.base_rgba().unwrap()[..4], [255; 4]);
+}
+
+#[test]
+fn alpha_writers_marked() {
+    let package = crate::pkg::Package::parse(crate::tests::build_pkg(&[
+        ("shaders/probe.vert", b"attribute vec3 a_Position;\nvoid main(){gl_Position=vec4(a_Position,1.0);}"),
+        ("shaders/probe.frag", b"// [COMBO] {\"material\":\"write\",\"combo\":\"WRITEALPHA\",\"type\":\"options\",\"default\":0}\nuniform sampler2D g_Texture0;\nvarying vec2 v_TexCoord;\nvoid main(){vec4 albedo=texture2D(g_Texture0,v_TexCoord);\n#if WRITEALPHA\nalbedo.a=1.0;\n#endif\ngl_FragColor=albedo;}"),
+        ("shaders/solid.vert", b"attribute vec3 a_Position;\nvoid main(){gl_Position=vec4(a_Position,1.0);}"),
+        ("shaders/solid.frag", b"void main(){gl_FragColor=vec4(1.0);}"),
+    ])).unwrap();
+    let assets = Assets::new(None);
+    for (pass, writes) in [
+        (serde_json::json!({"shader":"probe"}), false),
+        (serde_json::json!({"shader":"probe","combos":{"WRITEALPHA":1}}), true),
+        (serde_json::json!({"shader":"solid"}), true),
+    ] {
+        let material = serde_json::json!({"passes":[pass]});
+        let built =
+            super::build_material(&package, &assets, &material, None, None, None, None).unwrap();
+        assert_eq!(built[0].writes_alpha, writes, "{material}");
     }
 }

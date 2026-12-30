@@ -45,14 +45,6 @@ impl<'a> Reader<'a> {
         Ok(f32::from_le_bytes(self.take(4)?.try_into().unwrap()))
     }
 
-    pub(crate) fn len_string(&mut self, max: usize) -> Result<String> {
-        let len = self.u32()? as usize;
-        if len > max {
-            return Err(anyhow!("string length {len} exceeds cap {max}"));
-        }
-        Ok(String::from_utf8_lossy(self.take(len)?).into_owned())
-    }
-
     pub(crate) fn nul_string(&mut self, max: usize) -> Result<String> {
         let start = self.pos;
         let cap = (start + max).min(self.data.len());

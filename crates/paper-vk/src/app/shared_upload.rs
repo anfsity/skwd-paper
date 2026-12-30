@@ -1,8 +1,9 @@
+use super::dmabuf_helpers::refresh_ns;
 use super::readiness::signal_ready;
 use super::shared_support::{FrameSlot, draw_source, run_shared_vsync};
 use crate::fill::mode_uv;
 use crate::shared;
-use crate::timing::Pacer;
+use crate::timing::{Lag, Pacer};
 use crate::{ctl, decode, vk, wayland};
 use anyhow::{Context, Result, ensure};
 use std::time::{Duration, Instant};
@@ -26,7 +27,7 @@ pub(super) fn run_shared(
     if dec.still() {
         return Err(anyhow::anyhow!("still sources are rendered by skwd-wall-still"));
     }
-    let (video_w, video_h) = dec.dims();
+    let (video_w, video_h) = dec.shown_dims();
     let (w0, h0) = target.size_at(0);
     let mut renderer = vk::Renderer::new_shared(
         (
@@ -43,6 +44,7 @@ pub(super) fn run_shared(
         h0,
     )
     .context("renderer on shared device")?;
+    super::readiness::swapchain_presentation();
     tracing::info!("skwd-wall-vk: path = shared-device (zero-copy)");
 
     let uv = mode_uv(video_w, video_h, renderer.extent.width, renderer.extent.height);
@@ -51,11 +53,14 @@ pub(super) fn run_shared(
     if std::env::var("SKWD_VK_VSYNC").as_deref() != Ok("0") {
         return run_shared_vsync(target, dec, &mut renderer, uv, ctl);
     }
+    ctl.clock.set_timeline(dec.loop_length(), 1.0);
     let mut pacer = Pacer::new();
+    let mut lag = Lag::new(dec.loop_length());
     let mut frames: u64 = 0;
     let mut slot: Option<FrameSlot> = None;
     let mut last_presented: Option<ffmpeg_the_third::frame::Video> = None;
     let mut report = Instant::now();
+    let mut held = None;
     loop {
         target.pump()?;
         if target.app.closed {
@@ -68,18 +73,33 @@ pub(super) fn run_shared(
             std::thread::sleep(Duration::from_millis(100));
             continue;
         }
-        let (frame, pts) = dec.next_render()?;
-        let now = Instant::now();
-        let due = pacer.due(now, pts);
-        if due > now {
-            std::thread::sleep(due - now);
-        }
+        let (frame, pts) = match held.take() {
+            Some(waiting) => waiting,
+            None => dec.next_render()?,
+        };
+        let due = match wait_due(target, &mut pacer, &ctl, pts - dec.origin())? {
+            Wait::Due(due) => due,
+            Wait::Dropped => continue,
+            Wait::Interrupted => {
+                held = Some((frame, pts));
+                continue;
+            }
+        };
+        let behind = frames > 0 && lag.missed(due);
         let draw_start = Instant::now();
+        let requested = target.request_presentation_feedback_at(0);
+        let drawn = paper_control::monotonic_ns();
         maybe_draw(&mut renderer, &mut slot, &frame, pts, uv)?;
+        if requested {
+            pacer.latency.drawn(drawn);
+        }
         last_presented = Some(decode::retain_frame(frame.video())?);
         report_timing(frames, draw_start, due);
         hash_frame(&frame, frames, pts);
         drop(frame);
+        if behind {
+            lag.catch_up(&mut dec, &ctl.clock);
+        }
         frames += 1;
         if frames == 1 {
             tracing::info!("skwd-wall-vk: first zero-copy frame presented");
@@ -101,6 +121,32 @@ pub(super) fn poll_ignoring_swap(ctl: &mut ctl::Ctl) {
             "skwd-wall-vk: swap to {} ignored on debug path SKWD_VK_PATH=shared",
             req.to
         );
+    }
+}
+
+pub(super) enum Wait {
+    Due(Instant),
+    Dropped,
+    Interrupted,
+}
+
+pub(super) fn wait_due(
+    target: &mut wayland::Target,
+    pacer: &mut Pacer,
+    ctl: &ctl::Ctl,
+    frame: f64,
+) -> Result<Wait> {
+    let period_ns = refresh_ns(&target.app.surfaces[0]);
+    pacer.latency.presented(target.app.surfaces[0].feedbacks.drain(..), period_ns);
+    let now = Instant::now();
+    let refresh = Duration::from_nanos(period_ns);
+    let Some(due) = pacer.pace(&ctl.clock, now, frame, refresh, true) else {
+        return Ok(Wait::Dropped);
+    };
+    if super::shared_support::wait_until_due(target, ctl, due)? {
+        Ok(Wait::Due(due))
+    } else {
+        Ok(Wait::Interrupted)
     }
 }
 

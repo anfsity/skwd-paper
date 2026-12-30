@@ -12,6 +12,7 @@ pub(super) struct SceneMouse {
     shake_offset: [f32; 2],
     layers: Vec<MouseLayer>,
     pub position: [f32; 2],
+    pub screen: [f32; 2],
     pub inside: bool,
     previous: [f32; 2],
     pub(super) buttons: [bool; 3],
@@ -23,6 +24,7 @@ pub(super) struct SceneMouse {
     canvas: [f32; 2],
     fov: f32,
     shadows: Vec<(usize, usize)>,
+    pub(super) placement: paper_scene::settings::Placement,
 }
 
 #[derive(Clone, Copy)]
@@ -72,6 +74,7 @@ impl SceneMouse {
             shake_offset: [0.0; 2],
             layers: model.layers.iter().map(|layer| MouseLayer::new(layer, model.canvas)).collect(),
             position: [0.5; 2],
+            screen: [0.5; 2],
             inside: true,
             previous: [0.5; 2],
             buttons: [false; 3],
@@ -100,6 +103,7 @@ impl SceneMouse {
             canvas: [model.canvas.0, model.canvas.1],
             fov: model.camera_fov,
             shadows: Vec::new(),
+            placement: paper_scene::settings::Placement::default(),
         }
     }
 
@@ -129,13 +133,13 @@ impl SceneMouse {
             return;
         }
         let inside = position.into_iter().all(|value| (0.0..=1.0).contains(&value));
-        let (scale, offset) = paper_geom::fill_uv_remap(
-            self.canvas[0] as u32,
-            self.canvas[1] as u32,
-            surface.0,
-            surface.1,
-            mode,
-        );
+        let source = (self.canvas[0] as u32, self.canvas[1] as u32);
+        let canvas = (self.canvas[0], self.canvas[1]);
+        let (scale, offset) = match super::look::placed_uv(&self.placement, source, surface, canvas)
+        {
+            Some([sx, sy, ox, oy]) => ([sx, sy], [ox, oy]),
+            None => paper_geom::fill_uv_remap(source.0, source.1, surface.0, surface.1, mode),
+        };
         let mapped = std::array::from_fn(|axis| {
             if !inside {
                 return self.position[axis];
@@ -147,8 +151,10 @@ impl SceneMouse {
                 value.clamp(0.0, 1.0)
             }
         });
+        let screen = if inside { position } else { self.screen };
         if self.revision == revision
             && self.position == mapped
+            && self.screen == screen
             && self.buttons == buttons
             && self.inside == inside
         {
@@ -156,6 +162,7 @@ impl SceneMouse {
         }
         self.revision = revision;
         self.position = mapped;
+        self.screen = screen;
         self.inside = inside;
         self.buttons = buttons;
         self.dirty = true;

@@ -1,7 +1,7 @@
 {
-  "receipt": "/home/liixini/projects/skwd-personal/wc18b/rem20/a02/r7/native/captures/clock-step-20261020T223436-7c2f6f/receipt.json",
-  "receipt_sha256": "7ea495a5b9dd93eb2c049dc3f6c68cc9f1f872a134d9754f34bd1efd04c39d5c",
-  "source_package_sha256": "a9cc9cf8b6083c32c024b9f8ad82fa4a97abacb010f23c058102f14cc29b6fe7",
+  "receipt": "/home/liixini/projects/skwd-personal/evidence/skwd-948/research/we-probes-3j/a02/receipt.json",
+  "receipt_sha256": "10c6935d0938f8f17dc5abdba0ec6c62e06b65decb5c254437c0478bf30c1af9",
+  "source_package_sha256": "432d3323abb12c2153453508e74bbf3d7c5d681f600132327315a45854cf1840",
   "entries": {
     "scene.json": {
       "file": "clock-step-scene.json",

@@ -15,7 +15,7 @@ fn channel() -> Vec<u8> {
 fn morph_channel_samples() {
     let bytes = channel();
     let mut at = 0;
-    let clip = clip(&bytes, &mut at, 2, 1).unwrap().unwrap();
+    let clip = clip(&bytes, &mut at, 3, 1).unwrap().unwrap();
     assert_eq!(at, bytes.len());
     assert_eq!(clip.scale, 12.5);
     assert_eq!(clip.tracks[0].shape, 2);
@@ -26,9 +26,9 @@ fn morph_channel_samples() {
 fn rejects_truncated_channels() {
     let bytes = channel();
     for end in 0..bytes.len() {
-        assert!(clip(&bytes[..end], &mut 0, 2, 1).is_err());
+        assert!(clip(&bytes[..end], &mut 0, 3, 1).is_err());
     }
-    assert!(clip(&bytes, &mut 0, 1, 1).is_err());
+    assert!(clip(&bytes, &mut 0, 2, 1).is_err());
 }
 
 #[test]
@@ -122,7 +122,7 @@ fn hidden_morph_sample() {
             modifier: None,
         }],
     });
-    let mut sampled = clip(&channel(), &mut 0, 2, 1).unwrap().unwrap();
+    let mut sampled = clip(&channel(), &mut 0, 3, 1).unwrap().unwrap();
     sampled.scale = 1.0;
     sampled.tracks[0].shape = 0;
     mesh.animations[0].morph = Some(sampled);
@@ -154,7 +154,7 @@ fn morph_moves_vertices() {
             modifier: None,
         }],
     });
-    let mut sampled = clip(&channel(), &mut 0, 2, 1).unwrap().unwrap();
+    let mut sampled = clip(&channel(), &mut 0, 3, 1).unwrap().unwrap();
     sampled.scale = 2.0;
     sampled.tracks[0].shape = 0;
     mesh.animations[0].morph = Some(sampled);
@@ -183,4 +183,36 @@ fn morph_moves_vertices() {
     apply(&mesh, &mut edited, &samples, Some(&[0.0]), &mut alphas).unwrap();
     assert_eq!(edited.positions, rest);
     assert!(alphas.is_empty());
+}
+
+#[test]
+fn short_blobs_clamp() {
+    let mut bytes = b"MDLV0023\0".to_vec();
+    bytes.resize(HEADER_FLAGS_OFFSET + bytes.len(), 0);
+    bytes.extend(1_u32.to_le_bytes());
+    bytes.extend(b"m\0");
+    bytes.extend(ALPHA_DELTAS.to_le_bytes());
+    let vertices = bytes.len();
+    let mut vertex = vec![0; MORPH_STRIDE];
+    vertex[12..16].copy_from_slice(&2.0_f32.to_le_bytes());
+    bytes.extend(vertex);
+    bytes.extend(SIGNATURE);
+    let end_at = bytes.len();
+    bytes.extend([0; 4]);
+    bytes.extend(1_u16.to_le_bytes());
+    bytes.extend(1.0_f32.to_le_bytes());
+    bytes.extend(5_u32.to_le_bytes());
+    bytes.extend(7_u64.to_le_bytes());
+    bytes.extend(b"s\0");
+    bytes.extend(12_u32.to_le_bytes());
+    bytes.extend([1, 0, 2, 0, 3, 0, 4, 0, 5, 0, 6, 0]);
+    bytes.extend(4_u32.to_le_bytes());
+    bytes.extend([9, 0, 8, 0]);
+    let end = bytes.len() as u32;
+    bytes[end_at..end_at + 4].copy_from_slice(&end.to_le_bytes());
+    let morph = parse(&bytes, vertices, 1, MORPH_STRIDE).unwrap().unwrap();
+    assert_eq!(morph.samples, 2);
+    assert_eq!(morph.indices, [2]);
+    assert_eq!(morph.shapes[0].deltas, [[1, 2, 3], [4, 5, 6]]);
+    assert_eq!(morph.shapes[0].alpha, [9, 8]);
 }

@@ -36,7 +36,7 @@ fn cookies_pack_and_reuse() {
     let red = tile([255, 0, 0, 255]);
     let green = tile([0, 255, 0, 255]);
     let pkg = package(&[("materials/red.tex", &red), ("materials/green.tex", &green)]);
-    let assets = Assets::discover(Some(""));
+    let assets = Assets::new(None);
     let lights =
         [spot("red", "red", true), spot("green", "green", true), spot("same", "red", true)];
     let cookies = load(&pkg, &assets, &lights).unwrap().unwrap();
@@ -67,7 +67,7 @@ fn cookies_pack_and_reuse() {
 fn cookies_fallback_and_visibility() {
     let white = tile([255; CHANNELS]);
     let pkg = package(&[("materials/cookie/flashlight1.tex", &white)]);
-    let assets = Assets::discover(Some(""));
+    let assets = Assets::new(None);
     let lights = [spot("hidden", "missing", false), spot("shown", "missing", true)];
     let cookies = load(&pkg, &assets, &lights).unwrap().unwrap();
     assert_eq!(cookies.texture.width, 4);
@@ -80,7 +80,7 @@ fn cookies_fallback_and_visibility() {
     assert_eq!(cookies.layout.uniforms(&disabled)[UNIFORM], [0.0; CHANNELS * 2]);
     let empty = tempfile::tempdir().unwrap();
     std::fs::create_dir(empty.path().join("shaders")).unwrap();
-    let isolated = Assets::discover(empty.path().to_str());
+    let isolated = Assets::discover(empty.path().to_str(), None);
     assert!(load(&package(&[]), &isolated, &lights).is_err());
 }
 
@@ -88,7 +88,7 @@ fn cookies_fallback_and_visibility() {
 fn cookies_compact_visible_spots() {
     let white = tile([255; CHANNELS]);
     let pkg = package(&[("materials/cookie/flashlight1.tex", &white)]);
-    let assets = Assets::discover(Some(""));
+    let assets = Assets::new(None);
     let mut lights = vec![spot("hidden", FALLBACK, false)];
     lights.extend((0..CAPACITY).map(|index| spot(&index.to_string(), FALLBACK, true)));
     let cookies = load(&pkg, &assets, &lights).unwrap().unwrap();
@@ -108,7 +108,7 @@ fn compressed_cookie_pixels() {
     let encoded =
         crate::tests::build_tex("TEXB0002", tex::TexFormat::Dxt1.raw(), 0, &[0; 8], false, None);
     let pkg = package(&[("materials/compressed.tex", &encoded)]);
-    let assets = Assets::discover(Some(""));
+    let assets = Assets::new(None);
     let original = load_texture_or_asset(&pkg, &assets, "compressed").unwrap();
     let cookies = load(&pkg, &assets, &[spot("one", "compressed", true)]).unwrap().unwrap();
     assert!(!cookies.layout.packed());

@@ -21,7 +21,7 @@ if [ -d "$destination" ] && [ -n "$(find "$destination" -mindepth 1 -print -quit
     exit 2
 fi
 
-binary_directory=${SKWD_PAPER_BIN_DIR:-$root/target/release}
+binary_directory=${SKWD_PAPER_BIN_DIR:-$root/target/${SKWD_CARGO_PROFILE:-release}}
 case "$binary_directory" in
     /*) ;;
     *) binary_directory="$root/$binary_directory" ;;
@@ -43,6 +43,11 @@ for path in \
     "$root/LICENSES/ffmpeg-sys-the-third-WTFPL.txt" \
     "$root/LICENSES/OpenH264-BSD-2-Clause.txt" \
     "$root/LICENSES/libyuv-BSD-3-Clause.txt" \
+    "$root/LICENSES/zstd-BSD-3-Clause.txt" \
+    "$root/LICENSES/zstd-crate-MIT.txt" \
+    "$root/LICENSES/zstd-safe-BSD-3-Clause.txt" \
+    "$root/LICENSES/zstd-sys-BSD-3-Clause.txt" \
+    "$root/LICENSES/zstd-sys-bindings-BSD-3-Clause.txt" \
     "$three_license"
 do
     if [ ! -f "$path" ]; then
@@ -70,4 +75,9 @@ install -m644 "$root/LICENSES/libyuv-BSD-3-Clause.txt" \
     "$third_party_directory/libyuv-BSD-3-Clause.txt"
 install -m644 "$root/LICENSES/ffmpeg-sys-the-third-WTFPL.txt" \
     "$third_party_directory/ffmpeg-sys-the-third-LICENSE"
+install -m644 "$root/LICENSES/zstd-BSD-3-Clause.txt" \
+    "$third_party_directory/zstd-BSD-3-Clause.txt"
+for notice in zstd-crate-MIT.txt zstd-safe-BSD-3-Clause.txt zstd-sys-BSD-3-Clause.txt zstd-sys-bindings-BSD-3-Clause.txt; do
+    install -m644 "$root/LICENSES/$notice" "$third_party_directory/$notice"
+done
 install -m644 "$three_license" "$third_party_directory/three-js-LICENSE"

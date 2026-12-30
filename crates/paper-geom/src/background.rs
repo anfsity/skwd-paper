@@ -22,6 +22,17 @@ pub fn blurred_background(
     height: u32,
     bgra: bool,
 ) -> Vec<u8> {
+    let size = [source_width, source_height];
+    blurred_area(source, size, [width, height], bgra, [0, 0, width, height])
+}
+
+pub(crate) fn blurred_area(
+    source: &[u8],
+    [source_width, source_height]: [u32; 2],
+    [width, height]: [u32; 2],
+    bgra: bool,
+    [first_x, first_y, columns, rows]: [u32; 4],
+) -> Vec<u8> {
     let (cx, cy, cw, ch) = crate::fill_crop_rect(source_width, source_height, width, height);
     let small_w = width.clamp(1, 96) as usize;
     let small_h =
@@ -62,13 +73,13 @@ pub fn blurred_background(
             }
         }
     }
-    let mut output = vec![255; width as usize * height as usize * 4];
-    for y in 0..height as usize {
+    let mut output = vec![255; columns as usize * rows as usize * 4];
+    for y in first_y as usize..(first_y + rows) as usize {
         let fy = (y as f32 + 0.5) * small_h as f32 / height as f32 - 0.5;
         let y0 = fy.max(0.0) as usize;
         let y1 = (y0 + 1).min(small_h - 1);
         let wy = fy.max(0.0).fract();
-        for x in 0..width as usize {
+        for x in first_x as usize..(first_x + columns) as usize {
             let fx = (x as f32 + 0.5) * small_w as f32 / width as f32 - 0.5;
             let x0 = fx.max(0.0) as usize;
             let x1 = (x0 + 1).min(small_w - 1);
@@ -78,8 +89,8 @@ pub fn blurred_background(
                     small[y0 * small_w + x0][c] * (1.0 - wx) + small[y0 * small_w + x1][c] * wx;
                 let bottom =
                     small[y1 * small_w + x0][c] * (1.0 - wx) + small[y1 * small_w + x1][c] * wx;
-                output[(y * width as usize + x) * 4 + c] =
-                    (top * (1.0 - wy) + bottom * wy).round() as u8;
+                let at = (y - first_y as usize) * columns as usize + x - first_x as usize;
+                output[at * 4 + c] = (top * (1.0 - wy) + bottom * wy).round() as u8;
             }
         }
     }

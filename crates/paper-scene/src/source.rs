@@ -1,9 +1,9 @@
 use anyhow::{Result, ensure};
-use sha2::{Digest, Sha256};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use twox_hash::XxHash3_128;
 
 thread_local! {
     static CAPTURE: RefCell<Option<Identity>> = const { RefCell::new(None) };
@@ -11,7 +11,7 @@ thread_local! {
 
 #[derive(Default)]
 pub struct Identity {
-    inputs: BTreeMap<Input, [u8; 32]>,
+    inputs: BTreeMap<Input, u128>,
     changed: bool,
 }
 
@@ -56,7 +56,7 @@ impl Identity {
         !self.changed && !other.changed && self.inputs == other.inputs
     }
 
-    fn insert(&mut self, input: Input, hash: [u8; 32]) {
+    fn insert(&mut self, input: Input, hash: u128) {
         if let Some(previous) = self.inputs.insert(input, hash) {
             self.changed |= previous != hash;
         }
@@ -66,9 +66,13 @@ impl Identity {
 fn record(input: Input, bytes: &[u8]) {
     CAPTURE.with_borrow_mut(|capture| {
         if let Some(identity) = capture {
-            identity.insert(input, Sha256::digest(bytes).into());
+            identity.insert(input, digest(bytes));
         }
     });
+}
+
+pub(crate) fn digest(bytes: &[u8]) -> u128 {
+    XxHash3_128::oneshot(bytes)
 }
 
 pub(crate) fn file(path: &Path, bytes: &[u8]) {
@@ -105,17 +109,17 @@ pub(crate) fn read(path: &Path) -> std::io::Result<Vec<u8>> {
 #[path = "source_tests.rs"]
 mod tests;
 
-fn hash_file(path: &Path) -> std::io::Result<[u8; 32]> {
+fn hash_file(path: &Path) -> std::io::Result<u128> {
     const CHUNK_BYTES: usize = 64 * 1024;
     let mut file = std::fs::File::open(path)?;
     let mut buffer = vec![0; CHUNK_BYTES];
-    let mut hash = Sha256::new();
+    let mut hash = XxHash3_128::new();
     loop {
         let read = file.read(&mut buffer)?;
         if read == 0 {
-            return Ok(hash.finalize().into());
+            return Ok(hash.finish_128());
         }
-        hash.update(&buffer[..read]);
+        hash.write(&buffer[..read]);
     }
 }
 

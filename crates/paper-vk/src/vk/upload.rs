@@ -53,6 +53,7 @@ pub struct FrameStream {
     memory: vk::DeviceMemory,
     pub view: vk::ImageView,
     pub extent: vk::Extent2D,
+    bytes: usize,
 }
 
 const RGBA_BYTES: u64 = 4;
@@ -232,12 +233,19 @@ impl Renderer {
         }
     }
 
-    pub fn create_frame_stream(&self, width: u32, height: u32) -> Result<FrameStream> {
+    pub fn create_frame_stream(
+        &self,
+        width: u32,
+        height: u32,
+        format: paper_scene::tex::PixelFormat,
+    ) -> Result<FrameStream> {
+        let bytes = format
+            .level_bytes(width, height)
+            .ok_or_else(|| anyhow!("frame stream size invalid"))?;
         unsafe {
             let (image, memory, view) =
-                self.upload_image(vk::Format::R8G8B8A8_UNORM, width, height)?;
-            let (staging, staging_mem, staging_ptr) =
-                self.upload_staging(u64::from(width) * u64::from(height) * RGBA_BYTES)?;
+                self.upload_image(Self::texture_format(format), width, height)?;
+            let (staging, staging_mem, staging_ptr) = self.upload_staging(bytes as u64)?;
             #[cfg(test)]
             LIVE_STREAMS.set(LIVE_STREAMS.get() + 1);
             Ok(FrameStream {
@@ -249,18 +257,18 @@ impl Renderer {
                 memory,
                 view,
                 extent: vk::Extent2D { width, height },
+                bytes,
             })
         }
     }
 
-    pub fn upload_frame(&self, stream: &FrameStream, rgba: &[u8]) -> Result<()> {
+    pub fn upload_frame(&self, stream: &FrameStream, pixels: &[u8]) -> Result<()> {
         let vk::Extent2D { width, height } = stream.extent;
-        let size = u64::from(width) * u64::from(height) * RGBA_BYTES;
-        if rgba.len() as u64 != size {
-            return Err(anyhow!("frame holds {} of {size} bytes", rgba.len()));
+        if pixels.len() != stream.bytes {
+            return Err(anyhow!("frame holds {} of {} bytes", pixels.len(), stream.bytes));
         }
         unsafe {
-            std::ptr::copy_nonoverlapping(rgba.as_ptr(), stream.staging_ptr, rgba.len());
+            std::ptr::copy_nonoverlapping(pixels.as_ptr(), stream.staging_ptr, pixels.len());
             self.submit_copies(
                 stream.staging,
                 &[(stream.image, 0, vk::Extent3D { width, height, depth: 1 })],
@@ -401,8 +409,9 @@ impl Renderer {
         chroma_view: vk::ImageView,
         uv: [f32; 4],
         pre_barrier: bool,
+        picture: crate::decode::picture::Picture,
     ) -> Result<()> {
-        let views = FrameViews { luma_view, chroma_view, pre_barrier };
+        let views = FrameViews { luma_view, chroma_view, pre_barrier, picture };
         self.draw_inner(&views, uv)
     }
 

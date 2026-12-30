@@ -11,8 +11,8 @@ pub use puppet::{
 pub use texture_channels::Channels;
 
 use super::{
-    Assets, CONSTANT_SHADER_VALUES as CONSTANTS, EffectPass, PassBlend, build_material, combos_of,
-    texture_shipped, texture_slot,
+    Assets, CONSTANT_SHADER_VALUES as CONSTANTS, EffectPass, PassBlend, PropertySource,
+    build_material, combos_of, texture_shipped, texture_slot,
 };
 use crate::{model::Texture, pkg::Package};
 use serde_json::Value;
@@ -72,6 +72,7 @@ pub struct Material {
     pub prelit: Option<Prelit>,
     pub state: ImageState,
     pub texture_copy: bool,
+    pub fog: bool,
 }
 
 impl Material {
@@ -124,6 +125,10 @@ impl ImageState {
 
     fn has_write(self) -> bool {
         self.write == DepthMode::Enabled
+    }
+
+    pub fn writes(self, blend: PassBlend) -> bool {
+        self.has_write() && blend.writes_depth()
     }
 }
 
@@ -202,9 +207,10 @@ pub(crate) fn load_mesh(
     };
     let blend = PassBlend::parse(authored[BLENDING].as_str())
         .ok_or_else(|| format!("mesh material {path} blending unsupported"))?;
-    let mut pass = build_material(pkg, assets, &material, None, None, None, None)
+    let source = PropertySource::Material(path.to_owned());
+    let mut pass = build_material(pkg, assets, &material, None, None, Some(&source), None)
         .and_then(|mut passes| passes.pop())
-        .ok_or_else(|| format!("mesh material {path} shader unavailable"))?;
+        .ok_or_else(|| assets.skip_reason(format!("mesh material {path} shader unavailable")))?;
     if let Some(name) = authored[TEXTURES]
         .as_array()
         .and_then(|slots| slots.first())
@@ -215,6 +221,7 @@ pub(crate) fn load_mesh(
         pass.binds.push((0, super::EffectBind::parse(name, None)));
     }
     pass.filter_binds();
+    pass.bind_fallback(|bind| matches!(bind, super::EffectBind::Named(_)));
     if pass.binds.iter().any(|(_, bind)| !engine_input(bind)) {
         return Err(format!("mesh material {path} render target inputs unsupported"));
     }
@@ -293,6 +300,11 @@ fn cpu_skinned(mesh: &crate::puppet::Mesh) -> bool {
 }
 
 fn simple(pkg: &Package, model: &Value, pass: &Value, idle_lighting: bool) -> bool {
+    shaded_plainly(pkg, model, pass, idle_lighting)
+        && pass.get(BLENDING).and_then(Value::as_str).is_none_or(|blend| blend == TRANSLUCENT)
+}
+
+fn shaded_plainly(pkg: &Package, model: &Value, pass: &Value, idle_lighting: bool) -> bool {
     let shader = pass.get(SHADER).map_or(Some(GENERIC4), Value::as_str);
     let Some(shader) = shader else { return false };
     let composition =
@@ -315,7 +327,6 @@ fn simple(pkg: &Package, model: &Value, pass: &Value, idle_lighting: bool) -> bo
         SIMPLE_COMBOS.contains(&key.as_str())
             || (idle_lighting && *value == 0 && IDLE_COMBOS.contains(&key.as_str()))
     }) && pass.get(TEXTURES).and_then(Value::as_array).is_none_or(|slots| slots.len() <= 1)
-        && pass.get(BLENDING).and_then(Value::as_str).is_none_or(|blend| blend == TRANSLUCENT)
         && constants.is_none_or(|values| {
             values.iter().all(|(key, value)| {
                 legacy && LEGACY_CONSTANTS.contains(&key.as_str()) && value.is_number()
@@ -358,13 +369,17 @@ pub(crate) fn load(
         .map(|name| super::EffectBind::parse(name, own_id.as_deref()));
     let plain = !scene_input.as_ref().is_some_and(bound_input)
         || model[PASSTHROUGH].as_bool() == Some(true);
-    let generic = simple(pkg, &model, first, true);
-    let texture_copy = generic && first[SHADER].as_str() != Some(FLAT);
+    let fog = first.get(SHADER).map_or(Some(GENERIC4), Value::as_str) == Some(GENERIC4)
+        && assets.context.fog.shades(&combos_of(first.get(super::COMBOS_FIELD)));
+    let generic = !fog && simple(pkg, &model, first, true);
+    let texture_copy =
+        !fog && shaded_plainly(pkg, &model, first, true) && first[SHADER].as_str() != Some(FLAT);
     if let Some(puppet) = puppet.as_deref_mut() {
         puppet.cpu = plain && cpu_skinned(&puppet.mesh) && generic && !state.has_depth();
         puppet.cull = state.cull == CullMode::Normal;
     }
     if plain
+        && !fog
         && puppet.as_ref().is_none_or(|puppet| {
             !puppet.mesh.alpha
                 && puppet.mesh.morph.is_none()
@@ -420,9 +435,9 @@ pub(crate) fn load(
     if baked {
         let mut lit = combos.clone();
         lit.insert(PRELIGHTING.into(), 1);
-        if let (Some(frame), Some(puppet)) = (&frame, puppet.as_deref()) {
+        if let Some(puppet) = puppet.as_deref() {
             let pass = build.pass(&first, lit)?;
-            puppet::validate(&pass, texture, frame.bones.len())?;
+            puppet::validate(&pass, texture, &puppet.mesh)?;
             prelit = Some(Prelit {
                 pass,
                 projection: puppet::prelit_projection(&puppet.mesh.vertices)?,
@@ -437,8 +452,8 @@ pub(crate) fn load(
         combos.insert(crate::puppet::alpha::COMBO.into(), 1);
     }
     let pass = build.pass(&first, combos)?;
-    if let Some(frame) = &frame {
-        puppet::validate(&pass, texture, frame.bones.len())?;
+    if let Some(puppet) = puppet.as_deref() {
+        puppet::validate(&pass, texture, &puppet.mesh)?;
     }
     let skin = match (puppet, frame) {
         (Some(puppet), Some(frame)) => {
@@ -449,7 +464,7 @@ pub(crate) fn load(
         }
         _ => None,
     };
-    Ok(Some(Material { pass, blend, skin, prelit, state, texture_copy }))
+    Ok(Some(Material { pass, blend, skin, prelit, state, texture_copy, fog }))
 }
 
 pub(crate) fn depth_tested(pkg: &Package, assets: &Assets, object: &Value) -> bool {
@@ -495,14 +510,16 @@ impl PassBuild<'_> {
             &material,
             None,
             None,
-            None,
+            Some(&PropertySource::Material(path.to_owned())),
             Some(super::MaterialInput {
                 bones: self.bones,
                 component_mask: self.texture.component_mask,
             }),
         )
         .and_then(|mut passes| passes.pop())
-        .ok_or_else(|| format!("base material {path} shader unavailable"))?;
+        .ok_or_else(|| {
+            self.assets.skip_reason(format!("base material {path} shader unavailable"))
+        })?;
         if let Some(morph) = self.morph {
             pass.textures.resize_with(crate::puppet::morph::TEXTURE_SLOT + 1, || None);
             pass.textures[crate::puppet::morph::TEXTURE_SLOT] =
@@ -513,6 +530,7 @@ impl PassBuild<'_> {
             pass.binds.push((0, input.clone()));
         }
         pass.filter_binds();
+        pass.bind_fallback(|binding| matches!(binding, super::EffectBind::Named(_)));
         if pass.binds.iter().any(|(_, binding)| match binding {
             super::EffectBind::SceneHistory
             | super::EffectBind::Reflection

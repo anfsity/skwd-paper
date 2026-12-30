@@ -56,6 +56,54 @@ fn first_frame_scripted() {
 }
 
 #[test]
+#[ignore = "requires Vulkan"]
+fn script_fov_updates() {
+    use super::super::{FillMode, build_group};
+    let red = |script: &str| {
+        let scene = json!({"camera":{"eye":"0 0 10","center":"0 0 0","up":"0 1 0"},"general":{"fov":50,"nearz":0.01,"farz":1000,"clearcolor":"0 0 0"},"objects":[{"id":1,"image":"models/flat.json","color":"1 0 0","size":"100 100","scale":"0.01 0.01 0.01","alpha":{"value":1,"script":script}}]}).to_string();
+        let mut model = super::super::effect_lifetime_tests::model_files(&[
+            ("scene.json", scene.as_bytes()),
+            ("models/flat.json", br#"{"material":"materials/flat.json"}"#),
+            ("materials/flat.json", br#"{"passes":[{"shader":"flat"}]}"#),
+        ]);
+        let shared = crate::shared::test_device();
+        let mut group =
+            build_group(&shared, &mut model, true, &[(128, 72)], FillMode::Fill).unwrap();
+        group.compose(0.1, 0.1).unwrap();
+        let pixels = group.read_canvas().unwrap().2;
+        let fovs = [group.camera, group.camera_rest].map(|camera| camera.unwrap().fov);
+        group.destroy();
+        (fovs, pixels.chunks_exact(4).filter(|pixel| pixel[0] > 128).count())
+    };
+    let (still, base) = red("export function update(value){return value;}");
+    let (wide, zoomed) = red("export function update(value){thisScene.fov = 40.0; return value;}");
+    assert_eq!([still, wide], [[50.0; 2], [40.0; 2]]);
+    assert!(zoomed > base, "{base} {zoomed}");
+}
+
+#[test]
+#[ignore = "requires Vulkan"]
+fn alpha_writer_draws() {
+    use super::super::{FillMode, build_group};
+    let mut model = super::super::effect_lifetime_tests::model_files(&[
+        ("scene.json", br#"{"general":{"orthogonalprojection":{"width":64,"height":64},"clearcolor":"0 0 0"},"objects":[{"id":1,"image":"models/flat.json","origin":"16 32 0","size":"16 16","alpha":{"value":1,"script":"export function update(){return 0;}"},"effects":[{"file":"effects/write.json","passes":[{"combos":{"WRITEALPHA":1}}]}]},{"id":2,"image":"models/flat.json","origin":"48 32 0","size":"16 16","alpha":{"value":1,"script":"export function update(){return 0;}"},"effects":[{"file":"effects/write.json"}]}]}"#),
+        ("models/flat.json", br#"{"material":"materials/flat.json"}"#),
+        ("materials/flat.json", br#"{"passes":[{"shader":"flat"}]}"#),
+        ("effects/write.json", br#"{"passes":[{"material":"materials/write.json"}]}"#),
+        ("materials/write.json", br#"{"passes":[{"shader":"write","blending":"normal"}]}"#),
+        ("shaders/write.vert", b"uniform mat4 g_ModelViewProjectionMatrix;\nattribute vec3 a_Position;\nattribute vec2 a_TexCoord;\nvarying vec2 v_TexCoord;\nvoid main(){gl_Position=mul(vec4(a_Position,1.0),g_ModelViewProjectionMatrix);v_TexCoord=a_TexCoord;}"),
+        ("shaders/write.frag", b"// [COMBO] {\"material\":\"write\",\"combo\":\"WRITEALPHA\",\"type\":\"options\",\"default\":0}\nuniform sampler2D g_Texture0;\nvarying vec2 v_TexCoord;\nvoid main(){vec4 albedo=texSample2D(g_Texture0,v_TexCoord);\n#if WRITEALPHA\nalbedo.a=1.0;\n#endif\ngl_FragColor=albedo;}"),
+    ]);
+    let shared = crate::shared::test_device();
+    let mut group = build_group(&shared, &mut model, true, &[(64, 64)], FillMode::Fit).unwrap();
+    group.compose(0.1, 0.1).unwrap();
+    let pixels = group.read_canvas().unwrap().2;
+    group.destroy();
+    let lit = [16, 48].map(|x| pixels[(32 * 64 + x) * 4]);
+    assert_eq!(lit, [255, 0]);
+}
+
+#[test]
 fn backdrop_tracks_text_frame() {
     let mut quad = crate::vk::SceneQuad {
         uv_axes: None,
@@ -169,7 +217,7 @@ fn hidden_alpha_geometry_hits() {
         text: false,
         hidden_without_fx: false,
         puppet: false,
-        fullscreen: false,
+        fullscreen: None,
     };
     let hidden = super::super::layer_quad(&layer, 0, canvas);
     assert_eq!(hidden.tint[3], 0.0);
@@ -185,7 +233,7 @@ fn hidden_alpha_geometry_hits() {
         text: false,
         hidden_without_fx: false,
         puppet: false,
-        fullscreen: false,
+        fullscreen: None,
     };
     assert_eq!(
         super::script_hits(&[layout], std::slice::from_ref(&alpha_zero), [400.0, 300.0], canvas),
@@ -211,6 +259,7 @@ pub(in crate::app::scene) enum Fault {
     Model,
     Particle,
     Targets,
+    Text,
 }
 
 pub(in crate::app::scene) fn set_fault(kind: Fault) {
@@ -311,7 +360,7 @@ fn failed_raster_waits() {
     let scene = json!({"general":{"orthogonalprojection":{"width":64,"height":64},"clearcolor":"0 0 0"},
         "objects":[{"id":1,"origin":"32 32 0","font":"fonts/Latin.ttf","effects":[{"file":"effects/text.json"}],
         "pointsize":8,
-        "text":{"value":"A","script":"export function update(){return engine.runtime<1?'A':engine.runtime<3?'W'.repeat(400):'BB';}"}},
+        "text":{"value":"A","script":"export function update(){return engine.runtime<1?'A':engine.runtime<3?'W':'BB';}"}},
         {"id":2,"alpha":{"value":1,"script":"export function update(){return engine.runtime;}"}}]});
     let mut model = super::super::effect_lifetime_tests::text_effect_model(&scene.to_string());
     let shared = crate::shared::test_device();
@@ -322,6 +371,7 @@ fn failed_raster_waits() {
     let attempts = TEXT_RASTERS.get();
     let bounds = group.scripts.as_ref().unwrap().text[0].2.bounds;
     let backdrop = group.scripts.as_ref().unwrap().backdrops[0].bounds;
+    set_fault(Fault::Text);
     for time in [1.0, 1.25, 1.5, 2.0, 2.5] {
         group.compose(time, 0.25).unwrap();
         assert_eq!(TEXT_RASTERS.get(), attempts + 1);
@@ -482,9 +532,9 @@ fn orthographic_camera_keeps_images() {
     const FIXTURE: &str = "SKWD_C11_SCENE_PACKAGE";
     let path = std::env::var(FIXTURE).expect("C11 scene package");
     let package = paper_scene::pkg::Package::open(std::path::Path::new(&path)).unwrap();
-    let mut model =
-        paper_scene::model::load_with(&package, &paper_scene::effects::Assets::discover(None))
-            .unwrap();
+    let configured = std::env::var(paper_control::we_project::WE_ASSETS_ENV).ok();
+    let assets = paper_scene::effects::Assets::discover(configured.as_deref(), None);
+    let mut model = paper_scene::model::load_with(&package, &assets).unwrap();
     assert_eq!(model.projection, paper_scene::model::ProjectionMode::Orthographic);
     assert!(model.scripts.is_some());
     assert!(model.layers.iter().all(|layer| layer.material.is_none()));
@@ -654,4 +704,181 @@ fn passthrough_ignores_tint() {
     }
     let plain = super::chain_tints(&frame, false, false, None);
     assert_eq!((plain.base, plain.alpha), (frame.source_tint, 0.0));
+}
+
+fn created_canvas(created: &str) -> Vec<u8> {
+    use super::super::tests::{depth_probe_canvas, probe_layer};
+    let script = format!(
+        "let done=false;export function update(value){{if(!done){{done=true;thisScene.createLayer({created});}}return value;}}"
+    );
+    let objects =
+        json!([probe_layer(1, 0.5, "1 0 0"), {"id":3,"alpha":{"value":1,"script":script}}]);
+    depth_probe_canvas(&objects, ["normal", "normal"])
+}
+
+#[test]
+#[ignore = "requires Vulkan"]
+fn created_material_depth() {
+    use super::super::tests::probe_pixel;
+    let rgba = created_canvas(
+        "{image:'models/probe2.json',origin:'0 0 0',size:'300 300',scale:'0.006 0.006 0.006',color:'0 0 1'}",
+    );
+    assert_eq!(probe_pixel(&rgba, 32, 32), [255, 0, 0]);
+    assert_eq!(probe_pixel(&rgba, 4, 32), [0, 0, 255]);
+}
+
+#[test]
+#[ignore = "requires Vulkan"]
+fn created_effect_draws() {
+    use super::super::tests::probe_pixel;
+    let rgba = created_canvas(
+        "{image:'models/plain.json',origin:'0 0 0',size:'300 300',scale:'0.006 0.006 0.006',effects:[{file:'effects/green.json'}]}",
+    );
+    assert_eq!(probe_pixel(&rgba, 4, 32), [0, 255, 0]);
+}
+
+#[test]
+#[ignore = "requires Vulkan"]
+fn created_render_retires() {
+    use super::super::{FillMode, build_group, tests::depth_probe_model, tests::probe_layer};
+    let created = "{image:'models/probe2.json',origin:'0 0 0',size:'300 300',effects:[{file:'effects/green.json'}]}";
+    let script = format!(
+        "let layer;export function update(value){{if(engine.runtime>=1&&engine.runtime<2&&!layer)layer=thisScene.createLayer({created});if(engine.runtime>=2&&layer){{thisScene.destroyLayer(layer);layer=null;}}return value;}}"
+    );
+    let objects =
+        json!([probe_layer(1, 0.5, "1 0 0"), {"id":3,"alpha":{"value":1,"script":script}}]);
+    let mut model = depth_probe_model(&objects, ["normal", "normal"]);
+    let shared = crate::shared::test_device();
+    let mut group = build_group(&shared, &mut model, true, &[(64, 64)], FillMode::Fill).unwrap();
+    let live = || {
+        (
+            crate::vk::Renderer::effect_live_allocations(),
+            crate::vk::Renderer::scene_texture_live_allocations(),
+        )
+    };
+    group.compose(0.5, 0.5).unwrap();
+    let before = live();
+    for time in [1.0, 1.5] {
+        group.compose(time, 0.5).unwrap();
+    }
+    assert_ne!(live(), before);
+    assert_eq!(group.fx.len(), 1);
+    for time in [2.0, 2.5] {
+        group.compose(time, 0.5).unwrap();
+    }
+    assert!(group.fx.is_empty() && group.materials.len() == 1);
+    assert_eq!(live(), before);
+    group.destroy();
+}
+
+#[test]
+#[ignore = "requires Vulkan"]
+fn created_sound_routes() {
+    use super::super::{FillMode, build_group, tests::sound_package};
+    let script = "let sound;export function update(value){if(engine.runtime>=1&&engine.runtime<2&&!sound){sound=thisScene.createLayer('sounds/rain.ogg');sound.play();}if(engine.runtime>=2&&sound){thisScene.destroyLayer(sound);sound=null;}return value;}";
+    let scene = json!({"objects":[{"id":3,"alpha":{"value":1,"script":script}}]}).to_string();
+    let package = sound_package(&[("scene.json", scene.as_bytes()), ("sounds/rain.ogg", b"OggS")]);
+    let mut model =
+        paper_scene::model::load_with(&package, &paper_scene::effects::Assets::new(None)).unwrap();
+    let shared = crate::shared::test_device();
+    let mut group = build_group(&shared, &mut model, true, &[(64, 64)], FillMode::Fill).unwrap();
+    let mut ctl = crate::ctl::Ctl::start_opts("", true, 100, false, false);
+    for time in [0.5, 1.0] {
+        group.compose(time, 0.5).unwrap();
+    }
+    group.apply_script_sounds(&mut ctl);
+    let states = ctl.scene_voice_states();
+    assert!(matches!(states.as_slice(), [(_, true)]), "{states:?}");
+    group.compose(2.0, 0.5).unwrap();
+    group.apply_script_sounds(&mut ctl);
+    assert!(ctl.scene_voice_states().is_empty());
+    group.destroy();
+}
+
+#[test]
+#[ignore = "requires Vulkan"]
+fn created_slots_bounded() {
+    use super::super::{FillMode, build_group, tests::depth_probe_model, tests::probe_layer};
+    let created = "{image:'models/probe2.json',origin:'0 0 0',size:'300 300',effects:[{file:'effects/green.json'}]}";
+    let alone = format!(
+        "let layer;export function update(value){{const odd=Math.floor(engine.runtime)%2===1;if(odd&&!layer)layer=thisScene.createLayer({created});if(!odd&&layer){{thisScene.destroyLayer(layer);layer=null;}}return value;}}"
+    );
+    let interleaved = format!(
+        "let short;export function update(value){{const odd=Math.floor(engine.runtime)%2===1;if(odd&&!short){{short=thisScene.createLayer({created});thisScene.createLayer({created});}}if(!odd&&short){{thisScene.destroyLayer(short);short=null;}}return value;}}"
+    );
+    for (script, fixed_length) in [(alone, true), (interleaved, false)] {
+        let objects =
+            json!([probe_layer(1, 0.5, "1 0 0"), {"id":3,"alpha":{"value":1,"script":script}}]);
+        let mut model = depth_probe_model(&objects, ["normal", "normal"]);
+        let shared = crate::shared::test_device();
+        let mut group =
+            build_group(&shared, &mut model, true, &[(64, 64)], FillMode::Fill).unwrap();
+        let mut cycles = Vec::new();
+        for cycle in 0..4_u8 {
+            let base = f32::from(cycle * 2);
+            group.compose(base + 1.0, 0.5).unwrap();
+            group.compose(base + 1.5, 0.5).unwrap();
+            let live = if fixed_length { 1 } else { usize::from(cycle) + 2 };
+            assert_eq!(group.fx.len(), live);
+            group.compose(base + 2.0, 0.5).unwrap();
+            group.compose(base + 2.5, 0.5).unwrap();
+            cycles.push((group.textures.vacant(), fixed_length.then_some(group.textures.len())));
+        }
+        assert!(cycles.windows(2).all(|pair| pair[0] == pair[1]), "{cycles:?}");
+        group.destroy();
+    }
+}
+
+#[test]
+#[ignore = "requires Vulkan"]
+fn created_chain_ordered() {
+    use super::super::{FillMode, build_group, tests::depth_probe_model, tests::probe_layer};
+    let created = "{image:'models/probe2.json',origin:'0 0 0',size:'300 300',effects:[{file:'effects/green.json'}]}";
+    let script = format!(
+        "let layer;export function update(value){{if(engine.runtime>=1&&!layer)layer=thisScene.createLayer({created});return value;}}"
+    );
+    let mut authored = probe_layer(1, 0.5, "1 0 0");
+    authored["effects"] = json!([{"file":"effects/green.json"}]);
+    let objects = json!([{"id":3,"alpha":{"value":1,"script":script}}, authored]);
+    let mut model = depth_probe_model(&objects, ["normal", "normal"]);
+    model.layers[0].id = "@tail".into();
+    let shared = crate::shared::test_device();
+    let mut group = build_group(&shared, &mut model, true, &[(64, 64)], FillMode::Fill).unwrap();
+    for time in [0.5, 1.0, 1.5] {
+        group.compose(time, 0.5).unwrap();
+    }
+    let orders: Vec<_> = group.fx.iter().map(|fx| fx.scene_order).collect();
+    assert_eq!(orders.len(), 2);
+    assert!(orders.is_sorted(), "{orders:?}");
+    let scripts = group.scripts.as_ref().unwrap();
+    let &(quad, _) = scripts.images.values().next().unwrap();
+    let created = group.fx.iter().find(|fx| fx.quad == quad).unwrap();
+    assert_eq!(created.scene_order, group.quad_scene_order[quad]);
+    group.destroy();
+}
+
+#[test]
+#[ignore = "requires Vulkan"]
+fn created_index_order() {
+    use super::super::{FillMode, build_group, tests::depth_probe_model, tests::probe_layer};
+    let created = "{image:'models/probe2.json',origin:'0 0 0',size:'300 300'}";
+    let script = format!(
+        "let layer;export function update(value){{if(engine.runtime>=1&&!layer)layer=thisScene.createLayer({created},0);return value;}}"
+    );
+    let objects =
+        json!([probe_layer(1, 0.5, "1 0 0"), {"id":3,"alpha":{"value":1,"script":script}}]);
+    let mut model = depth_probe_model(&objects, ["normal", "normal"]);
+    let shared = crate::shared::test_device();
+    let mut group = build_group(&shared, &mut model, true, &[(64, 64)], FillMode::Fill).unwrap();
+    for time in [0.5, 1.0, 1.5] {
+        group.compose(time, 0.5).unwrap();
+    }
+    let scripts = group.scripts.as_ref().unwrap();
+    let &(created, _) = scripts.images.values().next().unwrap();
+    assert!(
+        group.quad_scene_order[created] < group.quad_scene_order[0],
+        "{:?}",
+        group.quad_scene_order
+    );
+    group.destroy();
 }

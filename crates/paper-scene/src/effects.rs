@@ -1,8 +1,13 @@
 pub mod customshader;
 pub mod material;
+mod translation;
+mod we_assets;
 
+pub(crate) use paper_control::we_assets::{ASSETS_MISSING, steamapps_of};
+
+use crate::model::{Properties, Property};
 use crate::pkg::Package;
-use crate::shader::{self, Stage, Translated};
+use crate::shader::{self, Translated};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
@@ -12,11 +17,19 @@ const SCENE_TEXTURE_KIND: &str = "scenetexture";
 const PRESET_FIELD: &str = "preset";
 const SCENE_TEXTURE_TYPE_FIELD: &str = "type";
 const SCENE_TEXTURE_VALUE_FIELD: &str = "value";
+const VALUE_FIELD: &str = "value";
+const INFINITY_PREFIX: &str = "inf";
+const NAN_PREFIX: &str = "nan";
 const GENERAL_FIELD: &str = "general";
 const PROPERTIES_FIELD: &str = "properties";
+const COMBO_PROPERTY: &str = "combo";
+const TEXT_PROPERTIES: [&str; 3] = ["textinput", SCENE_TEXTURE_KIND, "usershortcut"];
+const PROPERTIES_PATH: &str = "/general/properties";
 pub(crate) const USER_SHADER_VALUES: &str = "usershadervalues";
 pub(crate) const CONSTANT_SHADER_VALUES: &str = "constantshadervalues";
 pub(crate) const EFFECTS_FIELD: &str = "effects";
+pub(crate) const MATERIALS_FIELD: &str = "materials";
+pub(crate) const PASSES_FIELD: &str = "passes";
 const VISIBLE_FIELD: &str = "visible";
 const FUNCTIONS_FIELD: &str = "functions";
 const FUNCTION_ACTION_FIELD: &str = "action";
@@ -27,15 +40,19 @@ const MAX_EFFECT_FUNCTIONS: usize = 64;
 const MAX_FUNCTION_TARGETS: usize = 32;
 pub(crate) const MAX_EFFECT_FUNCTION_NAME_BYTES: usize = 128;
 pub(crate) const SPRITESHEET_COMBO: &str = "SPRITESHEET";
+pub(crate) const VERSION_COMBO: &str = "VERSION";
 pub(crate) const COMBOS_FIELD: &str = "combos";
 const GEOMETRY_COMBO: &str = "GS_ENABLED";
+const WRITE_ALPHA_COMBO: &str = "WRITEALPHA";
 pub const MAX_TEXTURE_SLOTS: u32 = 16;
 const TEXTURE_UNIFORM_PREFIX: &str = "g_Texture";
 const TEXTURE_RESOLUTION: &str = "Resolution";
+const TEXTURE_MIP_INFO: &str = "MipMapInfo";
 const TEXTURE_ROTATION: &str = "Rotation";
 const TEXTURE_TRANSLATION: &str = "Translation";
 const IDENTITY_ROTATION: [f32; 4] = [1.0, 0.0, 0.0, 1.0];
 const ZERO_TRANSLATION: [f32; 2] = [0.0; 2];
+const HOME_ENV: &str = "HOME";
 
 fn texture_uniform(name: &str) -> Option<(usize, &str)> {
     let text = name.strip_prefix(TEXTURE_UNIFORM_PREFIX)?;
@@ -76,18 +93,25 @@ fn read_bounded(path: &Path, max: usize) -> Option<Vec<u8>> {
     (bytes.len() <= max).then_some(bytes)
 }
 
+#[derive(Default)]
+struct LoadCache {
+    textures: std::sync::Mutex<crate::model::texture_cache::TextureCache>,
+    translations: translation::Translations,
+}
+
 pub struct Assets {
     root: Option<PathBuf>,
+    diagnosis: Option<std::sync::Arc<str>>,
     effect_root: Option<PathBuf>,
     scene_textures: BTreeMap<String, (PathBuf, String)>,
     custom_shaders: BTreeMap<String, String>,
-    pub(crate) system_fonts: std::sync::Mutex<crate::text::system_font::Cache>,
-    pub properties: BTreeMap<String, Vec<f32>>,
+    fonts: std::sync::Arc<std::sync::Mutex<crate::text::system_font::Cache>>,
+    pub properties: Properties,
     property_dependencies:
         std::sync::Arc<std::sync::Mutex<Option<std::collections::BTreeSet<String>>>>,
-    texture_cache:
-        Option<std::sync::Arc<std::sync::Mutex<crate::model::texture_cache::TextureCache>>>,
+    load_cache: Option<std::sync::Arc<LoadCache>>,
     context: SceneContext,
+    hlsl: fn() -> bool,
 }
 
 #[derive(Clone, Default)]
@@ -95,6 +119,14 @@ pub(crate) struct SceneContext {
     pub projection: Option<crate::model::ProjectionMode>,
     pub lighting: crate::model::lighting::Config,
     pub fog: crate::model::fog::Config,
+    pub objects: Option<std::sync::Arc<std::collections::BTreeSet<String>>>,
+}
+
+impl SceneContext {
+    fn lacks_layer(&self, bind: &EffectBind) -> bool {
+        let EffectBind::LayerComposite { layer, .. } = bind else { return false };
+        self.objects.as_ref().is_some_and(|objects| !objects.contains(layer))
+    }
 }
 
 pub(crate) fn property_dependencies(value: &Value) -> std::collections::BTreeSet<String> {
@@ -124,7 +156,7 @@ pub(crate) fn property_dependencies(value: &Value) -> std::collections::BTreeSet
 }
 
 #[must_use]
-pub fn parse_properties(project: &Value) -> BTreeMap<String, Vec<f32>> {
+pub fn parse_properties(project: &Value) -> Properties {
     let mut out = BTreeMap::new();
     let Some(props) =
         project.get("general").and_then(|top| top.get("properties")).and_then(Value::as_object)
@@ -136,41 +168,95 @@ pub fn parse_properties(project: &Value) -> BTreeMap<String, Vec<f32>> {
         if matches!(kind, "group" | "text" | "Text" | "textinput" | "usershortcut") {
             continue;
         }
-        let Some(values) = entry.get("value").and_then(json_numbers) else {
+        let Some(property) = entry.get("value").and_then(|value| declared(kind, value)) else {
             continue;
         };
-        if !values.is_empty() {
-            out.insert(name.to_ascii_lowercase(), values);
+        if kind == COMBO_PROPERTY || property.numbers().is_some() {
+            out.insert(name.to_ascii_lowercase(), property);
         }
     }
     out
 }
 
 #[must_use]
-pub fn parse_property_overrides(
-    raw: &serde_json::Map<String, Value>,
-) -> BTreeMap<String, Vec<f32>> {
-    let mut out = BTreeMap::new();
-    for (name, entry) in raw {
-        if let Some(values) = json_numbers(entry).filter(|values| !values.is_empty()) {
-            out.insert(name.to_ascii_lowercase(), values);
-        }
+pub fn parse_property_overrides(raw: &serde_json::Map<String, Value>) -> Properties {
+    raw.iter()
+        .filter_map(|(name, entry)| Some((name.to_ascii_lowercase(), property_of(entry)?)))
+        .collect()
+}
+
+#[must_use]
+pub fn declarations_of(project: &Value) -> Option<&serde_json::Map<String, Value>> {
+    project.pointer(PROPERTIES_PATH).and_then(Value::as_object)
+}
+
+#[must_use]
+pub fn typed_overrides(
+    declarations: Option<&serde_json::Map<String, Value>>,
+    overrides: &Properties,
+) -> Properties {
+    overrides
+        .iter()
+        .map(|(name, property)| {
+            let Property::Text(text) = property else {
+                return (name.clone(), property.clone());
+            };
+            let kind = declarations
+                .and_then(|all| all.iter().find(|(key, _)| key.eq_ignore_ascii_case(name)))
+                .and_then(|(_, entry)| entry.get(SCENE_TEXTURE_TYPE_FIELD))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let typed = declared(kind, &Value::String(text.clone()));
+            (name.clone(), typed.unwrap_or_else(|| property.clone()))
+        })
+        .collect()
+}
+
+fn property_of(value: &Value) -> Option<Property> {
+    if let Value::String(text) = value {
+        return Some(Property::Text(text.clone()));
     }
-    out
+    json_numbers(value).filter(|values| !values.is_empty()).map(Property::Numbers)
+}
+
+fn declared(kind: &str, value: &Value) -> Option<Property> {
+    let property = property_of(value)?;
+    let Property::Text(text) = &property else { return Some(property) };
+    let kind = kind.to_ascii_lowercase();
+    let numeric = if TEXT_PROPERTIES.contains(&kind.as_str()) {
+        false
+    } else if kind.is_empty() || kind == COMBO_PROPERTY {
+        strictly_numeric(text)
+    } else {
+        true
+    };
+    if !numeric {
+        return Some(property);
+    }
+    Some(
+        json_numbers(value).filter(|values| !values.is_empty()).map_or(property, Property::Numbers),
+    )
+}
+
+fn strictly_numeric(text: &str) -> bool {
+    let mut tokens = text.split_whitespace().peekable();
+    tokens.peek().is_some() && tokens.all(|token| token.parse::<f32>().is_ok())
 }
 
 impl Assets {
     pub(crate) fn snapshot(&self) -> Self {
         Self {
             root: self.root.clone(),
+            diagnosis: self.diagnosis.clone(),
             effect_root: self.effect_root.clone(),
             scene_textures: self.scene_textures.clone(),
             custom_shaders: self.custom_shaders.clone(),
-            system_fonts: std::sync::Mutex::default(),
+            fonts: self.fonts.clone(),
             properties: self.properties.clone(),
             property_dependencies: std::sync::Arc::default(),
-            texture_cache: None,
+            load_cache: None,
             context: self.context.clone(),
+            hlsl: self.hlsl,
         }
     }
 
@@ -178,53 +264,62 @@ impl Assets {
         let mut assets = self.snapshot();
         assets.context = context;
         assets.property_dependencies = self.property_dependencies.clone();
-        assets.texture_cache.clone_from(&self.texture_cache);
+        assets.load_cache.clone_from(&self.load_cache);
         assets
     }
 
-    pub fn discover(configured: Option<&str>) -> Self {
-        let mut candidates: Vec<PathBuf> = Vec::new();
-        if let Some(path) = configured.filter(|text| !text.is_empty()) {
-            candidates.push(PathBuf::from(path));
+    pub fn discover(configured: Option<&str>, scene: Option<&Path>) -> Self {
+        let home = std::env::var_os(HOME_ENV).map(PathBuf::from);
+        Self::located(paper_control::we_assets::locate(configured, home.as_deref(), scene))
+    }
+
+    fn located(located: paper_control::we_assets::Located) -> Self {
+        for message in &located.unreadable {
+            we_assets::report(message);
         }
-        if let Ok(home) = std::env::var("HOME") {
-            candidates.push(
-                Path::new(&home)
-                    .join(".local/share/Steam/steamapps/common/wallpaper_engine/assets"),
-            );
-            candidates.push(
-                Path::new(&home).join(".steam/steam/steamapps/common/wallpaper_engine/assets"),
-            );
-        }
-        let root = candidates
-            .into_iter()
-            .find(|path| path.join("shaders").is_dir())
-            .and_then(|path| std::fs::canonicalize(path).ok());
+        let mut assets = Self::new(located.root);
+        assets.diagnosis = located.diagnosis.map(std::sync::Arc::from);
+        assets
+    }
+
+    pub fn new(root: Option<PathBuf>) -> Self {
         Self {
             root,
+            diagnosis: None,
             effect_root: None,
             scene_textures: BTreeMap::new(),
             custom_shaders: BTreeMap::new(),
-            system_fonts: std::sync::Mutex::default(),
+            fonts: std::sync::Arc::default(),
             properties: BTreeMap::new(),
             property_dependencies: std::sync::Arc::new(std::sync::Mutex::new(Some(
                 std::collections::BTreeSet::new(),
             ))),
-            texture_cache: None,
+            load_cache: None,
             context: SceneContext::default(),
+            hlsl: crate::hlsl::available,
         }
     }
 
     #[must_use]
-    pub fn with_properties(mut self, properties: BTreeMap<String, Vec<f32>>) -> Self {
+    pub fn with_properties(mut self, properties: Properties) -> Self {
         self.properties = properties;
         self
     }
 
     #[must_use]
-    pub fn with_overrides(mut self, overrides: BTreeMap<String, Vec<f32>>) -> Self {
+    pub fn with_overrides(mut self, overrides: Properties) -> Self {
         self.properties.extend(overrides);
         self
+    }
+
+    #[must_use]
+    pub fn with_hlsl(mut self, available: fn() -> bool) -> Self {
+        self.hlsl = available;
+        self
+    }
+
+    pub(crate) fn hlsl(&self) -> bool {
+        (self.hlsl)()
     }
 
     pub(crate) fn with_scene_textures(
@@ -232,6 +327,7 @@ impl Assets {
         document: &Value,
         source: &Path,
         directories: &[PathBuf],
+        overrides: &Properties,
     ) -> std::io::Result<Self> {
         let Some(declarations) = document
             .get(GENERAL_FIELD)
@@ -260,13 +356,23 @@ impl Assets {
             })
             .collect::<std::io::Result<Vec<_>>>()?;
         for (name, entry) in declarations {
-            let Some(path) = entry
-                .get(SCENE_TEXTURE_VALUE_FIELD)
-                .and_then(Value::as_str)
-                .filter(|path| !path.is_empty())
-            else {
+            let chosen = match overrides.get(&name.to_ascii_lowercase()) {
+                Some(Property::Text(path)) => Some(path.as_str()),
+                _ => entry.get(SCENE_TEXTURE_VALUE_FIELD).and_then(Value::as_str),
+            };
+            let Some(path) = chosen.filter(|path| !path.is_empty()) else {
                 continue;
             };
+            let picked = Path::new(path);
+            if picked.is_absolute() {
+                if let (Some(folder), Some(file)) =
+                    (picked.parent(), picked.file_name().and_then(|file| file.to_str()))
+                {
+                    self.scene_textures
+                        .insert(name.to_ascii_lowercase(), (folder.to_path_buf(), file.to_owned()));
+                }
+                continue;
+            }
             let root = documents
                 .iter()
                 .find(|(_, document)| {
@@ -292,6 +398,28 @@ impl Assets {
         self.root.is_some()
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_diagnosis(mut self, diagnosis: &str) -> Self {
+        self.diagnosis = Some(diagnosis.into());
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn first_report(diagnosis: &str) -> bool {
+        we_assets::report(diagnosis)
+    }
+
+    pub(crate) fn report_lookup_failure(&self) {
+        if let Some(diagnosis) = &self.diagnosis {
+            we_assets::report(diagnosis);
+        }
+    }
+
+    pub(crate) fn skip_reason(&self, reason: String) -> String {
+        self.report_lookup_failure();
+        if self.available() { reason } else { format!("{reason} ({ASSETS_MISSING})") }
+    }
+
     pub fn read(&self, relative: &str) -> Option<String> {
         let text =
             String::from_utf8(self.read_scoped_bytes(relative, crate::json::MAX_JSON_BYTES)?)
@@ -314,7 +442,7 @@ impl Assets {
     pub(crate) fn with_effect(&self, file: &str) -> Self {
         let mut scoped = self.snapshot();
         scoped.property_dependencies = self.property_dependencies.clone();
-        scoped.texture_cache.clone_from(&self.texture_cache);
+        scoped.load_cache.clone_from(&self.load_cache);
         scoped.effect_root = self
             .root
             .as_deref()
@@ -330,9 +458,20 @@ impl Assets {
             .or_else(|| read_confined_bytes(self.root.as_deref()?, relative, max))
     }
 
-    pub(crate) fn with_texture_cache(mut self) -> Self {
-        self.texture_cache = Some(std::sync::Arc::default());
+    pub(crate) fn with_load_cache(mut self) -> Self {
+        self.load_cache = Some(std::sync::Arc::default());
         self
+    }
+
+    pub(crate) fn fonts(&self) -> std::sync::MutexGuard<'_, crate::text::system_font::Cache> {
+        self.fonts.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn stages(&self, sources: translation::Sources) -> std::sync::Arc<translation::Stages> {
+        match &self.load_cache {
+            Some(cache) => cache.translations.stages(sources),
+            None => std::sync::Arc::new(translation::Stages::new(&sources)),
+        }
     }
 
     pub(crate) fn read_asset(&self, path: &Path) -> Option<Vec<u8>> {
@@ -356,10 +495,10 @@ impl Assets {
         key: crate::model::texture_cache::Key,
         load: impl FnOnce() -> Option<crate::model::Texture>,
     ) -> Option<crate::model::Texture> {
-        let Some(cache) = &self.texture_cache else {
+        let Some(cache) = &self.load_cache else {
             return load();
         };
-        let mut cache = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut cache = cache.textures.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(texture) = cache.get(&key) {
             return Some(texture);
         }
@@ -369,9 +508,13 @@ impl Assets {
     }
 
     pub(crate) fn texture_charge(&self, texture: &crate::model::Texture) -> usize {
-        self.texture_cache.as_ref().map_or_else(
+        self.load_cache.as_ref().map_or_else(
             || texture.payload_bytes(),
-            |cache| cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).charge(texture),
+            |cache| {
+                let mut textures =
+                    cache.textures.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                textures.charge(texture)
+            },
         )
     }
 
@@ -397,6 +540,7 @@ pub(crate) const SHADER_VERSION: i64 = 69;
 const BLEND_ALPHA: &str = "translucent";
 const BLEND_ADD: &str = "additive";
 const BLEND_SCREEN: &str = "screen";
+const BLEND_MULTIPLY: &str = "multiply";
 pub(crate) const USER_TEXTURES_FIELD: &str = "usertextures";
 pub(crate) const TEXTURES_FIELD: &str = "textures";
 const TEXTURE_NAME_FIELD: &str = "name";
@@ -425,6 +569,7 @@ pub enum PassBlend {
     Alpha,
     Add,
     Screen,
+    Multiply,
 }
 
 impl PassBlend {
@@ -435,14 +580,25 @@ impl PassBlend {
             Some(BLEND_ALPHA) => Some(Self::Alpha),
             Some(BLEND_ADD) => Some(Self::Add),
             Some(BLEND_SCREEN) => Some(Self::Screen),
+            Some(BLEND_MULTIPLY) => Some(Self::Multiply),
             Some(_) => None,
         }
     }
+
+    pub fn writes_depth(self) -> bool {
+        matches!(self, Self::Copy | Self::AlphaCoverage)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PropertySource {
+    Effect(usize, usize),
+    Material(String),
 }
 
 pub struct EffectPass {
     pub blend: PassBlend,
-    pub property_source: Option<(usize, usize)>,
+    pub property_source: Option<PropertySource>,
     pub user_uniforms: BTreeSet<String>,
     pub name: String,
     pub vertex: Translated,
@@ -453,6 +609,7 @@ pub struct EffectPass {
     pub values: BTreeMap<String, Vec<f32>>,
     pub target: Option<String>,
     pub binds: Vec<(usize, EffectBind)>,
+    pub writes_alpha: bool,
 }
 
 const TIME_UNIFORM: &str = "g_Time";
@@ -506,16 +663,21 @@ impl EffectPass {
             .any(|uniform| frame_input(&uniform.name).is_some())
     }
 
-    pub fn bind_texture(&mut self, bind: &EffectBind, texture: fn() -> crate::model::Texture) {
-        let slots: Vec<usize> =
-            self.binds.iter().filter(|(_, bound)| bound == bind).map(|(slot, _)| *slot).collect();
-        for slot in slots {
+    pub fn bind_fallback(&mut self, unbound: impl Fn(&EffectBind) -> bool) {
+        let unresolved: Vec<(usize, EffectBind)> =
+            self.binds.iter().filter(|(_, bound)| unbound(bound)).cloned().collect();
+        for (slot, bind) in unresolved {
+            tracing::debug!(shader = %self.name, slot, ?bind, "scene: fallback texture bound");
             if slot >= self.textures.len() {
                 self.textures.resize_with(slot + 1, || None);
             }
-            self.textures[slot] = Some(texture());
+            self.textures[slot] = Some(crate::model::fallback_texture());
+            self.values.insert(
+                format!("{TEXTURE_UNIFORM_PREFIX}{slot}{TEXTURE_MIP_INFO}"),
+                vec![crate::model::FALLBACK_MIP_LEVELS],
+            );
         }
-        self.binds.retain(|(_, bound)| bound != bind);
+        self.binds.retain(|(_, bound)| !unbound(bound));
     }
 
     pub fn samples_reflection(&self) -> bool {
@@ -557,6 +719,7 @@ pub enum CompositeBuffer {
 pub const REFLECTION_BUFFER: &str = "_rt_Reflection";
 const RENDER_TARGET_PREFIX: &str = "_rt_";
 pub const COOKIE_BUFFER: &str = "_alias_lightCookie";
+const ALIAS_PREFIX: &str = "_alias_";
 const SHADOW_BUFFER: &str = "_rt_shadowAtlas";
 
 pub const MIP_FRAME_BUFFER: &str = "_rt_MipMappedFrameBuffer";
@@ -730,7 +893,7 @@ impl Default for EffectState {
 }
 
 impl EffectState {
-    pub fn apply_object(&mut self, object: &Value, properties: &BTreeMap<String, Vec<f32>>) {
+    pub fn apply_object(&mut self, object: &Value, properties: &Properties) {
         if let Some(index) = self.source
             && let Some(effect) = object.get(EFFECTS_FIELD).and_then(|effects| effects.get(index))
         {
@@ -749,6 +912,15 @@ pub struct Effect {
 }
 
 impl Effect {
+    pub fn provides(&self) -> bool {
+        self.name == COMPOSITE_SHADER
+    }
+
+    pub fn blends(&self) -> bool {
+        [COLOR_BLEND_EFFECT, COLOR_BLEND_MESH_EFFECT, COLOR_BLEND_SCREEN_EFFECT]
+            .contains(&self.name.as_str())
+    }
+
     #[must_use]
     pub fn scene_capture(&self) -> bool {
         let [pass] = self.passes.as_slice() else {
@@ -882,19 +1054,66 @@ pub(crate) fn instance_combos(
     combos
 }
 
+pub fn numeric_prefix(token: &str) -> Option<f32> {
+    let bytes = token.as_bytes();
+    let digits =
+        |from: usize| bytes[from..].iter().take_while(|byte| byte.is_ascii_digit()).count();
+    let mut end = usize::from(matches!(bytes.first(), Some(b'+' | b'-')));
+    let whole = digits(end);
+    end += whole;
+    let mut fraction = 0;
+    if bytes.get(end) == Some(&b'.') {
+        fraction = digits(end + 1);
+        if whole + fraction > 0 {
+            end += 1 + fraction;
+        }
+    }
+    if whole + fraction == 0 {
+        let rest = token[end..].to_ascii_lowercase();
+        let sign = if bytes.first() == Some(&b'-') { -1.0 } else { 1.0 };
+        return if rest.starts_with(INFINITY_PREFIX) {
+            Some(sign * f32::INFINITY)
+        } else {
+            rest.starts_with(NAN_PREFIX).then_some(f32::NAN)
+        };
+    }
+    if matches!(bytes.get(end), Some(b'e' | b'E')) {
+        let sign = usize::from(matches!(bytes.get(end + 1), Some(b'+' | b'-')));
+        let exponent = digits(end + 1 + sign);
+        if exponent > 0 {
+            end += 1 + sign + exponent;
+        }
+    }
+    token[..end].parse().ok()
+}
+
 pub fn json_numbers(value: &Value) -> Option<Vec<f32>> {
     match value {
         Value::Number(num) => Some(vec![num.as_f64()? as f32]),
         Value::Bool(flag) => Some(vec![f32::from(u8::from(*flag))]),
         Value::String(text) => {
-            let parts: Vec<f32> =
-                text.split_whitespace().filter_map(|part| part.parse().ok()).collect();
-            (!parts.is_empty()).then_some(parts)
+            let mut tokens = text.split_whitespace();
+            let first = numeric_prefix(tokens.next()?)?;
+            Some(
+                std::iter::once(first)
+                    .chain(tokens.map(|token| numeric_prefix(token).unwrap_or(0.0)))
+                    .collect(),
+            )
         }
         Value::Array(values) => {
             values.iter().map(|value| value.as_f64().map(|number| number as f32)).collect()
         }
-        Value::Object(obj) => obj.get("value").and_then(json_numbers),
+        Value::Object(obj) => {
+            if let Some(value) = obj.get("value") {
+                return json_numbers(value);
+            }
+            let lanes: Vec<f32> = crate::shader::SCALAR_LANES
+                .iter()
+                .map_while(|lane| obj.get(*lane).and_then(Value::as_f64))
+                .map(|number| number as f32)
+                .collect();
+            (!lanes.is_empty()).then_some(lanes)
+        }
         Value::Null => None,
     }
 }
@@ -917,35 +1136,41 @@ pub(crate) fn combos_of(value: Option<&Value>) -> BTreeMap<String, i64> {
     out
 }
 
-pub(crate) fn bound_value(
-    raw: &Value,
-    properties: &BTreeMap<String, Vec<f32>>,
-) -> Option<Vec<f32>> {
+pub(crate) fn bound_value(raw: &Value, properties: &Properties) -> Option<Vec<f32>> {
     let Value::Object(obj) = raw else {
         return json_numbers(raw);
     };
+    let authored = || obj.get("value").and_then(json_numbers);
     match obj.get("user") {
         Some(Value::String(key)) => properties
             .get(&key.to_ascii_lowercase())
-            .cloned()
-            .or_else(|| obj.get("value").and_then(json_numbers)),
+            .and_then(Property::numbers)
+            .map(std::borrow::Cow::into_owned)
+            .or_else(authored),
         Some(Value::Object(binding)) => {
             let name = binding.get("name").and_then(Value::as_str)?.to_ascii_lowercase();
             let condition = binding.get("condition").and_then(Value::as_str)?;
-            let wanted: f32 = condition.parse().ok()?;
             properties
                 .get(&name)
-                .and_then(|values| values.first())
-                .map(|selected| {
-                    vec![f32::from(u8::from((*selected - wanted).abs() < f32::EPSILON))]
-                })
-                .or_else(|| obj.get("value").and_then(json_numbers))
+                .and_then(|property| condition_holds(property, condition))
+                .map(|held| vec![f32::from(u8::from(held))])
+                .or_else(authored)
         }
         _ => json_numbers(raw),
     }
 }
 
-fn is_visible(value: Option<&Value>, properties: &BTreeMap<String, Vec<f32>>) -> bool {
+fn condition_holds(property: &Property, condition: &str) -> Option<bool> {
+    match property {
+        Property::Text(text) => Some(text == condition),
+        Property::Numbers(values) => {
+            let wanted: f32 = condition.parse().ok()?;
+            values.first().map(|selected| (selected - wanted).abs() < f32::EPSILON)
+        }
+    }
+}
+
+fn is_visible(value: Option<&Value>, properties: &Properties) -> bool {
     let Some(value) = value else {
         return true;
     };
@@ -958,19 +1183,27 @@ fn is_visible(value: Option<&Value>, properties: &BTreeMap<String, Vec<f32>>) ->
         .is_none_or(|value| value != 0.0)
 }
 
-fn constants_of(
-    value: Option<&Value>,
-    properties: &BTreeMap<String, Vec<f32>>,
-) -> BTreeMap<String, Vec<f32>> {
+fn constants_of(value: Option<&Value>, properties: &Properties) -> BTreeMap<String, Vec<f32>> {
     let mut out = BTreeMap::new();
     if let Some(Value::Object(obj)) = value {
         for (key, raw) in obj {
-            if let Some(values) = bound_value(raw, properties) {
+            if let Some(mut values) = bound_value(raw, properties) {
+                if values.len() == 1 && textual(raw) {
+                    values.resize(crate::shader::SPLAT_LANES, 0.0);
+                }
                 out.insert(key.clone(), values);
             }
         }
     }
     out
+}
+
+fn textual(raw: &Value) -> bool {
+    match raw {
+        Value::String(_) => true,
+        Value::Object(obj) => obj.get(VALUE_FIELD).is_some_and(textual),
+        _ => false,
+    }
 }
 
 fn shader_values(value: Option<&Value>) -> Option<&Value> {
@@ -994,7 +1227,7 @@ pub(crate) fn material_values<'a>(
 fn user_values<'a>(
     pass: &Value,
     overrides: Option<&Value>,
-    properties: &BTreeMap<String, Vec<f32>>,
+    properties: &Properties,
     uniforms: &(impl Iterator<Item = (&'a str, Option<&'a str>)> + Clone),
 ) -> BTreeMap<String, Vec<f32>> {
     let mut values = BTreeMap::new();
@@ -1005,10 +1238,11 @@ fn user_values<'a>(
         .collect();
     for (property, uniform) in bindings {
         if let Some(uniform) = uniform.as_str()
-            && let Some(value) = properties.get(&property.to_ascii_lowercase())
+            && let Some(value) =
+                properties.get(&property.to_ascii_lowercase()).and_then(Property::numbers)
             && let Some((name, _)) = uniforms.clone().find(|(_, alias)| *alias == Some(uniform))
         {
-            values.insert(name.to_owned(), value.clone());
+            values.insert(name.to_owned(), value.to_vec());
         }
     }
     values
@@ -1031,6 +1265,8 @@ pub const COLOR_BLEND_EFFECT: &str = "colorblend";
 pub const COLOR_BLEND_SHADER: &str = "skwd/colorblend";
 pub const COLOR_BLEND_MESH_EFFECT: &str = "colorblend-mesh";
 pub const COLOR_BLEND_MESH_SHADER: &str = "skwd/colorblend-mesh";
+pub const COLOR_BLEND_SCREEN_EFFECT: &str = "colorblend-screen";
+pub const COLOR_BLEND_SCREEN_SHADER: &str = "skwd/colorblend-screen";
 pub const COLOR_BLEND_BACKDROP_SLOT: usize = 4;
 
 const COLOR_BLEND_VERT: &str = "uniform mat4 g_ModelViewProjectionMatrix;
@@ -1086,6 +1322,35 @@ void main() {
 }
 ";
 
+const COLOR_BLEND_SCREEN_FRAG: &str = "#include \"common_blending.h\"
+uniform sampler2D g_Texture0;
+uniform sampler2D g_Texture4;
+uniform vec4 g_Texture4Resolution;
+uniform vec4 g_Color4;
+varying vec2 v_TexCoord;
+void main() {
+	vec4 layer = texSample2D(g_Texture0, v_TexCoord) * g_Color4;
+	vec4 screen = texSample2D(g_Texture4, gl_FragCoord.xy / g_Texture4Resolution.xy);
+	gl_FragColor = vec4(ApplyBlending(BLENDMODE, screen.rgb, layer.rgb, layer.a), screen.a);
+}
+";
+
+pub const COMPOSITE_SHADER: &str = "skwd/composite";
+
+const COMPOSITE_FRAG: &str = "uniform sampler2D g_Texture0;
+varying vec2 v_TexCoord;
+void main() {
+	gl_FragColor = texSample2D(g_Texture0, v_TexCoord);
+}
+";
+
+const BUILTIN_SHADERS: [(&str, &str, &str); 4] = [
+    (COLOR_BLEND_SHADER, COLOR_BLEND_VERT, COLOR_BLEND_FRAG),
+    (COLOR_BLEND_MESH_SHADER, COLOR_BLEND_MESH_VERT, COLOR_BLEND_MESH_FRAG),
+    (COLOR_BLEND_SCREEN_SHADER, COLOR_BLEND_VERT, COLOR_BLEND_SCREEN_FRAG),
+    (COMPOSITE_SHADER, COLOR_BLEND_VERT, COMPOSITE_FRAG),
+];
+
 pub const ADDITIVE_COLOR_BLEND: u32 = 31;
 const PASSTHROUGH_TRANSFORM: &str = "TRANSFORM";
 const WHITE_SOURCE_COLOR: [f32; 4] = [1.0; 4];
@@ -1095,17 +1360,24 @@ pub fn shader_blend(mode: u32) -> bool {
     !matches!(mode, 0 | ADDITIVE_COLOR_BLEND)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlendRoute {
+    Chain,
+    Mesh,
+    Screen,
+}
+
 pub fn color_blend_effect(
     pkg: &Package,
     assets: &Assets,
     mode: u32,
     own_id: Option<&str>,
-    mesh: bool,
+    route: BlendRoute,
 ) -> Option<Effect> {
-    let (name, shader) = if mesh {
-        (COLOR_BLEND_MESH_EFFECT, COLOR_BLEND_MESH_SHADER)
-    } else {
-        (COLOR_BLEND_EFFECT, COLOR_BLEND_SHADER)
+    let (name, shader) = match route {
+        BlendRoute::Chain => (COLOR_BLEND_EFFECT, COLOR_BLEND_SHADER),
+        BlendRoute::Mesh => (COLOR_BLEND_MESH_EFFECT, COLOR_BLEND_MESH_SHADER),
+        BlendRoute::Screen => (COLOR_BLEND_SCREEN_EFFECT, COLOR_BLEND_SCREEN_SHADER),
     };
     let material = serde_json::json!({
         "passes": [{"shader": shader, "combos": {"BLENDMODE": mode}}]
@@ -1113,16 +1385,33 @@ pub fn color_blend_effect(
     let mut passes = build_material(pkg, assets, &material, None, own_id, None, None)?;
     let pass = passes.last_mut()?;
     pass.binds.retain(|(slot, _)| *slot != COLOR_BLEND_BACKDROP_SLOT);
-    if mesh {
-        pass.hlsl = None;
-    } else {
+    if route == BlendRoute::Chain {
         pass.binds.push((COLOR_BLEND_BACKDROP_SLOT, EffectBind::SceneUnderLayer));
+    } else {
+        pass.hlsl = None;
     }
     pass.values.insert(SOURCE_COLOR_UNIFORM.into(), WHITE_SOURCE_COLOR.to_vec());
     Some(Effect {
         state: EffectState::default(),
         name: name.into(),
         passes,
+        fbos: Vec::new(),
+        swaps: Vec::new(),
+        clear_functions: BTreeMap::new(),
+    })
+}
+
+pub fn composite_pass(pkg: &Package, assets: &Assets) -> Option<EffectPass> {
+    let material =
+        serde_json::json!({(material::PASSES): [{(material::SHADER): COMPOSITE_SHADER}]});
+    build_material(pkg, assets, &material, None, None, None, None)?.pop()
+}
+
+pub fn provider_effect(pkg: &Package, assets: &Assets) -> Option<Effect> {
+    Some(Effect {
+        state: EffectState::default(),
+        name: COMPOSITE_SHADER.into(),
+        passes: vec![composite_pass(pkg, assets)?],
         fbos: Vec::new(),
         swaps: Vec::new(),
         clear_functions: BTreeMap::new(),
@@ -1160,17 +1449,12 @@ const FRAGMENT_SHADER_EXT: &str = "frag";
 
 pub(crate) fn load_shader(pkg: &Package, assets: &Assets, name: &str, ext: &str) -> Option<String> {
     const MAX_SHADER_BYTES: usize = 4 * 1024 * 1024;
-    if name == COLOR_BLEND_SHADER {
+    if let Some((_, vertex, fragment)) =
+        BUILTIN_SHADERS.iter().find(|(builtin, _, _)| *builtin == name)
+    {
         return match ext {
-            VERTEX_SHADER_EXT => Some(COLOR_BLEND_VERT.to_string()),
-            FRAGMENT_SHADER_EXT => Some(COLOR_BLEND_FRAG.to_string()),
-            _ => None,
-        };
-    }
-    if name == COLOR_BLEND_MESH_SHADER {
-        return match ext {
-            VERTEX_SHADER_EXT => Some(COLOR_BLEND_MESH_VERT.to_string()),
-            FRAGMENT_SHADER_EXT => Some(COLOR_BLEND_MESH_FRAG.to_string()),
+            VERTEX_SHADER_EXT => Some((*vertex).to_string()),
+            FRAGMENT_SHADER_EXT => Some((*fragment).to_string()),
             _ => None,
         };
     }
@@ -1193,9 +1477,16 @@ fn texture_slot(
     assets: &Assets,
     raw: Option<&str>,
 ) -> Option<crate::model::Texture> {
-    let name = raw.filter(|text| !text.is_empty())?;
-    crate::model::load_texture_or_asset(pkg, assets, name)
-        .filter(|texture| texture.stream.is_none())
+    let name = raw.filter(|text| {
+        !text.is_empty()
+            && !text.starts_with(RENDER_TARGET_PREFIX)
+            && !text.starts_with(ALIAS_PREFIX)
+    })?;
+    let Some(texture) = crate::model::load_texture_or_asset(pkg, assets, name) else {
+        tracing::debug!(texture = name, "scene: fallback texture bound");
+        return Some(crate::model::fallback_texture());
+    };
+    texture.stream.is_none().then_some(texture)
 }
 
 fn texture_shipped(pkg: &Package, assets: &Assets, name: &str) -> bool {
@@ -1240,7 +1531,15 @@ fn build_pass(
     let material = pkg.find_json(material_path).ok().flatten().or_else(|| {
         assets.read(material_path).and_then(|text| crate::json::parse(text.as_bytes()).ok())
     })?;
-    build_material(pkg, assets, &material, overrides, own_id, Some(property_source), None)
+    build_material(
+        pkg,
+        assets,
+        &material,
+        overrides,
+        own_id,
+        Some(&PropertySource::Effect(property_source.0, property_source.1)),
+        None,
+    )
 }
 
 fn passthrough_passes(
@@ -1278,15 +1577,6 @@ fn build_copy_pass(
 
 const SCENE_ORTHO: &str = "SCENE_ORTHO";
 
-fn dialect(combos: &BTreeMap<String, i64>, name: &str) -> BTreeMap<String, i64> {
-    let mut out = combos.clone();
-    out.insert(name.to_string(), 1);
-    if name == "HLSL" {
-        out.insert("HLSL_SM40".to_string(), 1);
-    }
-    out
-}
-
 #[derive(Clone, Copy)]
 struct MaterialInput {
     bones: Option<usize>,
@@ -1299,7 +1589,7 @@ fn build_material(
     material: &Value,
     overrides: Option<&Value>,
     own_id: Option<&str>,
-    property_source: Option<(usize, usize)>,
+    property_source: Option<&PropertySource>,
     input: Option<MaterialInput>,
 ) -> Option<Vec<EffectPass>> {
     let passes = material.get("passes")?.as_array()?;
@@ -1346,28 +1636,23 @@ fn build_material(
                 .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
                 .or_else(|| assets.read(&format!("shaders/{name}")))
         };
-        let vert = shader::relax_portability(
-            &assets.context.lighting.source(&shader::resolve_includes(&vert_src, &loader, 0).ok()?),
-        );
-        let frag = shader::relax_portability(
-            &assets.context.lighting.source(&shader::resolve_includes(&frag_src, &loader, 0).ok()?),
-        );
-        let geom = if let Some(source) = geom_src {
-            Some(shader::relax_portability(
-                &assets
-                    .context
-                    .lighting
-                    .source(&shader::resolve_includes(&source, &loader, 0).ok()?),
-            ))
-        } else {
-            None
+        let lit = |source: &str| {
+            let resolved = shader::resolve_includes(source, &loader, 0).ok()?;
+            if !assets.available() && resolved.contains(shader::MISSING_INCLUDE) {
+                assets.report_lookup_failure();
+                return None;
+            }
+            Some(assets.context.lighting.source(&resolved))
         };
-        for (name, value) in shader::combo_defaults(&vert)
-            .into_iter()
-            .chain(geom.iter().flat_map(|source| shader::combo_defaults(source)))
-            .chain(shader::combo_defaults(&frag))
-        {
-            combos.entry(name).or_insert(value);
+        let vertex = lit(&vert_src)?;
+        let fragment = lit(&frag_src)?;
+        let geometry = match geom_src {
+            Some(source) => Some(lit(&source)?),
+            None => None,
+        };
+        let stages = assets.stages(translation::Sources { vertex, geometry, fragment });
+        for (name, value) in &stages.defaults {
+            combos.entry(name.clone()).or_insert(*value);
         }
         assets.context.fog.combos(&mut combos);
         let base = pass.get(TEXTURES_FIELD).and_then(Value::as_array);
@@ -1382,8 +1667,7 @@ fn build_material(
         );
         let mut names: Vec<Option<String>> =
             texture_slots.iter().map(|entry| texture_name(entry).map(str::to_owned)).collect();
-        let mut probe = shader::translate(&frag, Stage::Fragment, &combos);
-        probe.samplers.extend(shader::translate(&vert, Stage::Vertex, &combos).samplers);
+        let probe = stages.probe(&combos);
         for sampler in &probe.samplers {
             let Some(combo) = sampler.combo.as_deref() else {
                 continue;
@@ -1425,9 +1709,7 @@ fn build_material(
             let slot = sampler.index as usize;
             if slot == 0
                 || self_binds.iter().any(|(bound, _)| *bound == slot)
-                || (sampler.combo.is_some()
-                    && !shader::reads_sampler(&frag, &combos, &sampler.name)
-                    && !shader::reads_sampler(&vert, &combos, &sampler.name))
+                || (sampler.combo.is_some() && !stages.reads(&combos, &sampler.name))
             {
                 continue;
             }
@@ -1469,12 +1751,15 @@ fn build_material(
                 if slot == 0 {
                     return None;
                 }
-                usertextures
+                let authored = texture_slot(pkg, assets, name.as_deref());
+                match usertextures
                     .as_ref()
                     .and_then(|slots| slots.get(slot))
                     .and_then(crate::model::MediaTexture::of)
-                    .map(crate::model::MediaTexture::texture)
-                    .or_else(|| texture_slot(pkg, assets, name.as_deref()))
+                {
+                    Some(kind) => Some(kind.placeholder(authored)),
+                    None => authored,
+                }
             })
             .collect();
         for (slot, texture) in textures.iter().enumerate() {
@@ -1521,63 +1806,14 @@ fn build_material(
                 )
             )),
         );
-        let hlsl_symbols = dialect(&combos, "HLSL");
-        let glsl_symbols = dialect(&combos, "GLSL");
-        let vert_hlsl = shader::preprocess(&vert, &hlsl_symbols);
-        let frag_hlsl = shader::preprocess(&frag, &hlsl_symbols);
-        let vert = shader::preprocess(&vert, &glsl_symbols);
-        let geom = geom.map(|source| shader::preprocess(&source, &glsl_symbols));
-        let frag = shader::preprocess(&frag, &glsl_symbols);
-        let (inputs, outputs) = geom
-            .as_deref()
-            .map_or_else(|| (String::new(), String::new()), shader::geometry_interfaces);
-        let vertex_varyings =
-            shader::varying_map(&vert, if geom.is_some() { &inputs } else { &frag }, &combos);
-        let fragment_varyings =
-            shader::varying_map(if geom.is_some() { &outputs } else { &vert }, &frag, &combos);
-        let mut vertex =
-            shader::translate_with(&vert, Stage::Vertex, &combos, Some(&vertex_varyings));
-        let mut geometry = geom
-            .as_deref()
-            .map(|source| {
-                shader::translate_geometry(source, &combos, &vertex_varyings, &fragment_varyings)
-            })
-            .transpose()
-            .ok()?;
-        let mut fragment =
-            shader::translate_with(&frag, Stage::Fragment, &combos, Some(&fragment_varyings));
-        let hlsl_available = geometry.is_none()
-            && !crate::hlsl::fragment_indexes_varying_arrays_dynamically(&frag_hlsl, &combos)
-            && crate::hlsl::varying_slots(&vert_hlsl, &frag_hlsl, &combos)
-                <= crate::hlsl::MAX_VARYING_SLOTS;
-        let present = textures.iter().map(Option::is_some).collect::<Vec<_>>();
-        shader::omit_unused_samplers(
-            &mut vertex,
-            &combos,
-            &present,
-            hlsl_available.then_some(vert_hlsl.as_str()),
-        );
-        shader::omit_unused_samplers(
-            &mut fragment,
-            &combos,
-            &present,
-            hlsl_available.then_some(frag_hlsl.as_str()),
-        );
-        if let Some(stage) = geometry.as_mut() {
-            shader::omit_unused_samplers(stage, &combos, &present, None);
-            shader::unify_uniform_stages(&mut [&mut vertex, stage, &mut fragment]);
-        } else {
-            shader::unify_uniforms(&mut vertex, &mut fragment);
-        }
-        let mut sampler_union = vertex.samplers.clone();
-        for sampler in geometry.iter().flat_map(|stage| &stage.samplers).chain(&fragment.samplers) {
-            if !sampler_union.iter().any(|known| known.name == sampler.name) {
-                sampler_union.push(sampler.clone());
-            }
-        }
-        let hlsl = hlsl_available.then(|| {
-            crate::hlsl::rewrite(&vert_hlsl, &frag_hlsl, &combos, &vertex.uniforms, &sampler_union)
-        });
+        let writes_alpha = combos.get(WRITE_ALPHA_COMBO).is_some_and(|value| *value != 0)
+            || !probe
+                .samplers
+                .iter()
+                .any(|sampler| sampler.index == 0 && stages.reads(&combos, &sampler.name));
+        let present = textures.iter().map(Option::is_some).collect();
+        let translation::Program { vertex, geometry, fragment, hlsl } =
+            stages.program(&combos, present)?;
         let uniforms = fragment
             .uniforms
             .iter()
@@ -1606,7 +1842,7 @@ fn build_material(
         }
         out.push(EffectPass {
             blend: PassBlend::parse(pass.get(BLENDING_FIELD).and_then(Value::as_str))?,
-            property_source: property_source.filter(|_| index == 0),
+            property_source: property_source.filter(|_| index == 0).cloned(),
             user_uniforms,
             name: shader_name.to_string(),
             vertex,
@@ -1617,7 +1853,11 @@ fn build_material(
             values,
             target: None,
             binds: self_binds.clone(),
+            writes_alpha,
         });
+        if let Some(pass) = out.last_mut() {
+            pass.bind_fallback(|bind| assets.context.lacks_layer(bind));
+        }
     }
     (!out.is_empty()).then_some(out)
 }
@@ -1699,6 +1939,7 @@ struct FrameUniforms<'a> {
     view_projection: [f32; MAT4_LANES],
     resolution: [f32; 4],
     slots: [[f32; 4]; MAX_TEXTURE_SLOTS as usize],
+    mips: [f32; MAX_TEXTURE_SLOTS as usize],
 }
 
 impl<'a> FrameUniforms<'a> {
@@ -1781,6 +2022,9 @@ impl<'a> FrameUniforms<'a> {
                     .or_else(|| meta.resolutions.get(slot).copied().flatten())
                     .unwrap_or([w, h, w, h])
             }),
+            mips: std::array::from_fn(|slot| {
+                meta.mips.get(slot).copied().flatten().unwrap_or(crate::model::FALLBACK_MIP_LEVELS)
+            }),
         }
     }
 
@@ -1794,6 +2038,9 @@ impl<'a> FrameUniforms<'a> {
         }
         match texture_uniform(key) {
             Some((slot, TEXTURE_RESOLUTION)) => Some(&self.slots[slot]),
+            Some((slot, TEXTURE_MIP_INFO)) => {
+                Some(self.meta.constants.get(key).map_or(&self.mips[slot..=slot], Vec::as_slice))
+            }
             Some((_, TEXTURE_ROTATION)) => Some(self.derived(key).unwrap_or(&IDENTITY_ROTATION)),
             Some((_, TEXTURE_TRANSLATION)) => Some(self.derived(key).unwrap_or(&ZERO_TRANSLATION)),
             _ => self.derived(key),
@@ -1844,47 +2091,60 @@ impl<'a> FrameUniforms<'a> {
 }
 
 pub struct PassMeta {
-    property_source: Option<(usize, usize)>,
+    property_source: Option<PropertySource>,
     user_uniforms: BTreeSet<String>,
     pub name: String,
     uniforms: Vec<crate::shader::Uniform>,
     constants: BTreeMap<String, Vec<f32>>,
     resolutions: Vec<Option<[f32; 4]>>,
+    mips: Vec<Option<f32>>,
     ndc: bool,
+    writes_alpha: bool,
 }
 
 impl PassMeta {
     pub fn source(&self) -> Option<(usize, usize)> {
-        self.property_source
+        match self.property_source {
+            Some(PropertySource::Effect(effect, pass)) => Some((effect, pass)),
+            _ => None,
+        }
     }
 
-    pub fn apply_object_values(&mut self, object: &Value, props: &BTreeMap<String, Vec<f32>>) {
-        if let Some((effect, pass)) = self.property_source
-            && let Some(values) = object
-                .get("effects")
-                .and_then(|effects| effects.get(effect))
-                .and_then(|effect| effect.get("passes"))
-                .and_then(|passes| passes.get(pass))
-                .and_then(|pass| pass.get(CONSTANT_SHADER_VALUES))
-        {
-            let values = constants_of(Some(values), props);
-            self.constants.extend(
-                resolve_material_names(
-                    &values,
-                    self.uniforms
-                        .iter()
-                        .map(|uniform| (uniform.name.as_str(), uniform.material.as_deref())),
-                )
-                .into_iter()
-                .filter(|(name, _)| !self.user_uniforms.contains(name)),
-            );
-        }
+    fn object_constants<'a>(&self, object: &'a Value) -> Option<&'a Value> {
+        let pass = match self.property_source.as_ref()? {
+            PropertySource::Effect(effect, pass) => {
+                object.get(EFFECTS_FIELD)?.get(effect)?.get(PASSES_FIELD)?.get(pass)?
+            }
+            PropertySource::Material(path) => object.get(MATERIALS_FIELD)?.get(path)?,
+        };
+        pass.get(CONSTANT_SHADER_VALUES)
+    }
+
+    #[must_use]
+    pub fn object_values(&self, object: &Value, props: &Properties) -> BTreeMap<String, Vec<f32>> {
+        let Some(values) = self.object_constants(object) else {
+            return BTreeMap::new();
+        };
+        resolve_material_names(
+            &constants_of(Some(values), props),
+            self.uniforms
+                .iter()
+                .map(|uniform| (uniform.name.as_str(), uniform.material.as_deref())),
+        )
+        .into_iter()
+        .filter(|(name, _)| !self.user_uniforms.contains(name))
+        .collect()
+    }
+
+    pub fn apply_object_values(&mut self, object: &Value, props: &Properties) {
+        let values = self.object_values(object, props);
+        self.constants.extend(values);
     }
 
     pub fn apply_script_values(
         &mut self,
         values: &Value,
-        props: &BTreeMap<String, Vec<f32>>,
+        props: &Properties,
     ) -> BTreeMap<String, Vec<f32>> {
         let values = constants_of(Some(values), props);
         let mut resolved = values.clone();
@@ -1922,15 +2182,34 @@ impl PassMeta {
                 })
             })
             .collect();
+        let mips = pass
+            .textures
+            .iter()
+            .map(|slot| slot.as_ref().map(|tex| tex.pixels.levels.len().max(1) as f32))
+            .collect();
         Self {
-            property_source: pass.property_source,
+            property_source: pass.property_source.clone(),
             user_uniforms: pass.user_uniforms.clone(),
             name: pass.name.clone(),
             uniforms: pass.fragment.uniforms.clone(),
             constants: pass.values.clone(),
             resolutions,
+            mips,
             ndc: !pass.vertex.uniforms.iter().any(|uniform| uniform.name == MVP_UNIFORM),
+            writes_alpha: pass.writes_alpha,
         }
+    }
+
+    #[must_use]
+    pub fn writes_alpha(&self) -> bool {
+        self.writes_alpha
+    }
+
+    pub fn set_mip_levels(&mut self, slot: usize, levels: f32) {
+        if self.mips.len() <= slot {
+            self.mips.resize(slot + 1, None);
+        }
+        self.mips[slot] = Some(levels);
     }
 
     pub fn matrix_offset(&self, name: &str) -> Option<usize> {
@@ -2092,7 +2371,7 @@ pub fn load_effects(
         let skipped_offset = skipped.len();
         let loaded = 'load_effect: {
             let Some(definition) = definition(pkg, assets, file, entry) else {
-                skipped.push(format!("{name}: effect json missing"));
+                skipped.push(assets.skip_reason(format!("{name}: effect json missing")));
                 break 'load_effect None;
             };
             let Some(defs) = definition.get("passes").and_then(Value::as_array) else {
@@ -2203,12 +2482,20 @@ pub fn load_effects(
                     passes.extend(built);
                 } else {
                     failed = true;
-                    skipped.push(format!("{name}: pass {index} ({material}) unavailable"));
+                    skipped.push(
+                        assets
+                            .skip_reason(format!("{name}: pass {index} ({material}) unavailable")),
+                    );
                     break;
                 }
             }
             if failed || passes.is_empty() {
                 break 'load_effect None;
+            }
+            for pass in &mut passes {
+                pass.bind_fallback(|bind| {
+                    matches!(bind, EffectBind::Named(name) if crate::effect_lifetime::resolve_fbo_index(fbos.iter().map(|fbo| fbo.name.as_str()), name).is_none())
+                });
             }
             Some(Effect {
                 state: EffectState { source: Some(effect_index), visible, available: true },

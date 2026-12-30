@@ -48,3 +48,20 @@ fn material_fog_switches() {
     assert_eq!(combos["FOG_DIST"], 0);
     assert_eq!(combos["FOG_HEIGHT"], 0);
 }
+
+#[test]
+fn computed_follows_material() {
+    for config in [
+        Config::default(),
+        Config::load(&json!({"general": {"fogdistance": true}}), &Properties::new()),
+    ] {
+        for material in [0, 1] {
+            let mut combos = BTreeMap::from([("FOG".into(), material)]);
+            config.combos(&mut combos);
+            assert_eq!(combos["FOG_COMPUTED"], material);
+        }
+        let mut combos = BTreeMap::new();
+        config.combos(&mut combos);
+        assert_eq!(combos["FOG_COMPUTED"], 0);
+    }
+}

@@ -2,7 +2,7 @@ use super::*;
 use crate::app::scene::effect_lifetime_tests::texture_levels;
 use crate::app::scene::effect_space_tests::PASS_VERTEX;
 use crate::app::scene::tests::{
-    MESH_MATERIAL, particle_clock, particle_package, sound_package, triangle_mdl,
+    MESH_MATERIAL, MULTIPLY_BLENDING, particle_clock, particle_package, sound_package, triangle_mdl,
 };
 use crate::app::scene::{FillMode, Starvation, build_group};
 use serde_json::json;
@@ -11,8 +11,7 @@ const SIZE: u32 = 64;
 const READER: &[u8] = br#"{"passes":[{"shader":"reader","cullmode":"nocull","textures":["_rt_Reflection"],"blending":"normal"}]}"#;
 const SOURCE: &[u8] =
     br#"{"passes":[{"shader":"source","textures":["textures/white"],"blending":"normal"}]}"#;
-const PLAIN: &[u8] =
-    br#"{"passes":[{"shader":"genericimage4","textures":["textures/white"],"blending":"normal"}]}"#;
+const PLAIN: &[u8] = br#"{"passes":[{"shader":"genericimage4","textures":["textures/white"],"blending":"translucent"}]}"#;
 const VERTEX: &[u8] = b"uniform mat4 g_ModelViewProjectionMatrix;\nattribute vec3 a_Position;\nvoid main(){gl_Position=mul(vec4(a_Position,1.0),g_ModelViewProjectionMatrix);}";
 
 const PARTICLE: &str = "particles/p.json";
@@ -41,6 +40,7 @@ fn scene(height: f32, objects: &serde_json::Value) -> paper_scene::model::SceneM
         ("effects/invert.json", br#"{"passes":[{"material":"materials/invert.json"}]}"#),
         ("materials/invert.json", br#"{"passes":[{"shader":"invert"}]}"#),
         ("shaders/invert.vert", PASS_VERTEX),
+        ("shaders/common_blending.h", MULTIPLY_BLENDING),
         ("shaders/invert.frag", b"uniform sampler2D g_Texture0;\nvarying vec2 v_TexCoord;\nvoid main(){gl_FragColor=vec4(1.0-texSample2D(g_Texture0,v_TexCoord).rgb,1.0);}"),
         ("effects/peek.json", br#"{"passes":[{"material":"materials/peek.json"}]}"#),
         ("materials/peek.json", br#"{"passes":[{"shader":"peek","textures":["_rt_Reflection"]}]}"#),
@@ -67,11 +67,7 @@ fn scene(height: f32, objects: &serde_json::Value) -> paper_scene::model::SceneM
         ("shaders/source.vert", VERTEX),
         ("shaders/source.frag", b"uniform sampler2D g_Texture0;\nvoid main(){gl_FragColor=vec4(1.0,0.0,0.0,1.0);}"),
     ]);
-    paper_scene::model::load_with(
-        &package,
-        &paper_scene::effects::Assets::discover(Some("/nonexistent")),
-    )
-    .unwrap()
+    paper_scene::model::load_with(&package, &paper_scene::effects::Assets::new(None)).unwrap()
 }
 
 fn reflected(height: f32, objects: &serde_json::Value) -> Vec<u8> {
@@ -276,6 +272,17 @@ fn fullscreen_effects_rerun() {
         pixels.chunks_exact(4).filter(|pixel| pixel[0] < 50 && pixel[1] > 200 && pixel[2] > 200);
     assert!(cyan.count() > 0);
     assert!(pixels.chunks_exact(4).all(|pixel| pixel[1] > 200));
+}
+
+#[test]
+#[ignore = "requires Vulkan"]
+fn mirror_screen_blends() {
+    let reader = json!({"id":1,"model":"models/reader.mdl"});
+    let source =
+        json!({"id":2,"image":"models/source.json","origin":"0 0 0","size":"1 1","scale":"1 1 1"});
+    let post = json!({"id":3,"image":"models/util/fullscreenlayer.json","colorBlendMode":2,"effects":[{"file":"effects/invert.json"}]});
+    let pixels = reflected(0.0, &json!([reader, source, post]));
+    assert!(pixels.chunks_exact(4).all(|pixel| pixel[..3].iter().all(|channel| *channel < 50)));
 }
 
 #[test]

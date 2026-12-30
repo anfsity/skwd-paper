@@ -1,7 +1,7 @@
 use super::buffer_set::BufferSet;
 use super::decode::decode_image;
-use super::model::{App, SurfaceState};
-use super::readiness::{StartupReadiness, StartupSync};
+use super::model::{App, PendingCommands, SurfaceState};
+use super::readiness::{Signal, StartupReadiness, StartupSync};
 use super::shm_pixels::pack_pixels;
 use crate::fill_mode::{FillMode, apply_fill_mode};
 use anyhow::{Context, Result, anyhow};
@@ -11,8 +11,11 @@ use smithay_client_toolkit::{
     subcompositor::SubcompositorState,
 };
 use std::collections::HashMap;
+use std::ops::ControlFlow;
 use std::os::fd::{AsFd, AsRawFd};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 use wayland_client::protocol::wl_output::Transform;
 use wayland_client::{
     Connection, EventQueue, Proxy,
@@ -29,6 +32,7 @@ const WAKE_SLOT: usize = 1;
 const TIMER_SLOT: usize = 2;
 const FIRST_MIRROR_SLOT: usize = 3;
 const IDLE_FD: i32 = -1;
+const WAIT_FOREVER: i32 = -1;
 
 pub fn run(
     target: OutputTarget,
@@ -40,8 +44,14 @@ pub fn run(
     blur: f32,
     dim: u32,
 ) -> Result<()> {
-    let (img_w, img_h, bytes) = decode_image(file_path, blur, dim)?;
-    tracing::info!(w = img_w, h = img_h, ?fill_mode, blur, dim, "image decoded");
+    let enabled = |name| std::env::var(name).as_deref() == Ok(paper_control::ENV_ENABLED);
+    let hidden = enabled(paper_control::PREPARE_HIDDEN_ENV);
+    let deferred_decode = hidden && enabled(paper_control::SIGNAL_MAPPED_ENV);
+    let (img_w, img_h, bytes) = if deferred_decode {
+        (0, 0, Vec::new())
+    } else {
+        decode_logged(file_path, fill_mode, blur, dim)?
+    };
 
     let conn = Connection::connect_to_env().context("wayland connect")?;
     let (globals, mut event_queue): (GlobalList, EventQueue<App>) =
@@ -60,14 +70,14 @@ pub fn run(
         globals.bind(&qh, 1..=1, ()).context("wp_viewporter not available")?;
     let shm = Shm::bind(&globals, &qh).context("wl_shm not available")?;
 
-    let transparent = if std::env::var(paper_control::PREPARE_HIDDEN_ENV).as_deref() == Ok("1") {
+    let transparent = if hidden {
         anyhow::ensure!(persist, "hidden preparation requires persistent control");
         Some(BufferSet::new(&shm, &qh, 1, 1, 0, |canvas, _| canvas.fill(0))?)
     } else {
         None
     };
-    let pending_cmd: Arc<Mutex<std::collections::VecDeque<StillCommand>>> =
-        Arc::new(Mutex::new(std::collections::VecDeque::new()));
+    let pending_cmd: PendingCommands = Arc::new(Mutex::new(std::collections::VecDeque::new()));
+    let orphaned = Arc::new(AtomicBool::new(false));
     let wake = make_wake_pipe()?;
     let mut app = App {
         registry_state,
@@ -88,7 +98,12 @@ pub fn run(
         buffers: HashMap::new(),
         transparent,
         surfaces: Vec::new(),
-        startup_readiness: StartupReadiness::default(),
+        startup_readiness: if deferred_decode {
+            StartupReadiness::deferred()
+        } else {
+            StartupReadiness::default()
+        },
+        swap_token: None,
         persist,
         pending_cmd: pending_cmd.clone(),
         cache_effects: std::env::var("SKWD_PAPER_DYNAMIC_EFFECTS").as_deref() == Ok("1"),
@@ -101,16 +116,40 @@ pub fn run(
         slide: None,
         pending_preload: Vec::new(),
         retired: Vec::new(),
+        orphaned: Arc::clone(&orphaned),
+        orphan_hold: enabled(paper_control::ORPHAN_HOLD_ENV).then_some(paper_control::ORPHAN_HOLD),
+        hold_until: None,
+        blanked: false,
     };
 
     if persist {
-        spawn_image_stdin_reader(pending_cmd, wake.clone());
+        spawn_image_stdin_reader(pending_cmd, wake.clone(), orphaned);
     }
 
     event_queue.roundtrip(&mut app)?;
     app.spawn_initial_surfaces();
 
     run_event_loop(&mut app, &mut event_queue, &conn, wake)
+}
+
+fn decode_logged(
+    path: &str,
+    fill_mode: FillMode,
+    blur: f32,
+    dim: u32,
+) -> Result<(u32, u32, Vec<u8>)> {
+    let (w, h, bytes) = decode_image(path, blur, dim)?;
+    tracing::info!(w, h, ?fill_mode, blur, dim, "image decoded");
+    Ok((w, h, bytes))
+}
+
+fn send_signal(signal: Signal) {
+    match signal {
+        Signal::Mapped => crate::ipc::signal_mapped(),
+        Signal::Failed(message) => {
+            crate::ipc::signal_failed(None, paper_control::RENDERER_STARTUP, &message);
+        }
+    }
 }
 
 fn make_wake_pipe() -> Result<paper_runtime::wake::Pipe> {
@@ -129,7 +168,11 @@ fn run_event_loop(
     let wake_fd = wake.read_fd();
     loop {
         event_queue.dispatch_pending(app)?;
+        app.finish_mapping()?;
         app.try_consume_pending_cmd();
+        if app.follow_parent().is_break() {
+            return Ok(());
+        }
         app.try_release_pool();
         app.follow_widgets();
 
@@ -154,7 +197,8 @@ fn run_event_loop(
             events: libc::POLLIN,
             revents: 0,
         }));
-        let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
+        let rc =
+            unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, app.poll_timeout()) };
         if rc < 0 {
             let err = std::io::Error::last_os_error();
             if err.kind() == std::io::ErrorKind::Interrupted {
@@ -189,20 +233,26 @@ fn run_event_loop(
 }
 
 fn spawn_image_stdin_reader(
-    pending: Arc<Mutex<std::collections::VecDeque<StillCommand>>>,
+    pending: PendingCommands,
     wake: paper_runtime::wake::Pipe,
+    orphaned: Arc<AtomicBool>,
 ) {
-    paper_control::spawn_stdin_line_reader("skwd-wall-still persist", move |line| {
-        match serde_json::from_str::<StillCommand>(line) {
-            Ok(cmd) => {
-                tracing::info!(path = %cmd.path, "image persist: command received");
-                pending.lock().unwrap().push_back(cmd);
-                wake.poke();
-            }
-            Err(err) => {
-                tracing::warn!(error = %err, line = %line, "image persist: bad command");
-            }
-        }
+    std::thread::spawn(move || {
+        paper_control::read_stdin_lines(
+            "skwd-wall-still persist",
+            |line| match serde_json::from_str::<StillCommand>(line) {
+                Ok(cmd) => {
+                    tracing::info!(path = %cmd.path, "image persist: command received");
+                    pending.lock().unwrap().push_back((Instant::now(), cmd));
+                    wake.poke();
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, line = %line, "image persist: bad command");
+                }
+            },
+        );
+        orphaned.store(true, Ordering::Release);
+        wake.poke();
     });
 }
 
@@ -370,13 +420,75 @@ impl App {
         self.startup_readiness.committed(surf.output.id().protocol_id());
     }
 
+    pub(super) fn blank(&mut self) {
+        self.blanked = true;
+        if self.transparent.is_none() {
+            match BufferSet::new(&self.shm, &self.qh, 1, 1, 0, |canvas, _| canvas.fill(0)) {
+                Ok(buffer) => self.transparent = Some(buffer),
+                Err(error) => {
+                    tracing::warn!(%error, "blank: transparent buffer failed");
+                    return;
+                }
+            }
+        }
+        let sized = |surf: &&SurfaceState| surf.width > 0 && surf.height > 0;
+        self.startup_readiness
+            .arm(self.surfaces.iter().filter(sized).map(|surf| surf.output.id().protocol_id()));
+        for idx in 0..self.surfaces.len() {
+            if sized(&&self.surfaces[idx]) {
+                self.attach_transparent(idx);
+            }
+        }
+    }
+
+    fn follow_parent(&mut self) -> ControlFlow<()> {
+        if let Some(until) = self.hold_until {
+            return if Instant::now() < until {
+                ControlFlow::Continue(())
+            } else {
+                ControlFlow::Break(())
+            };
+        }
+        if !self.orphaned.load(Ordering::Acquire) {
+            return ControlFlow::Continue(());
+        }
+        let Some(hold) = self.orphan_hold.filter(|_| !self.blanked) else {
+            return ControlFlow::Break(());
+        };
+        tracing::info!(hold_ms = hold.as_millis(), "image persist: parent gone, holding the still");
+        self.reveal_prepared();
+        self.hold_until = Some(Instant::now() + hold);
+        ControlFlow::Continue(())
+    }
+
+    fn poll_timeout(&self) -> i32 {
+        self.hold_until.map_or(WAIT_FOREVER, |until| {
+            let left = until.saturating_duration_since(Instant::now()).as_millis() + 1;
+            i32::try_from(left).unwrap_or(i32::MAX)
+        })
+    }
+
     pub(super) fn reveal_prepared(&mut self) {
         let Some(buffer) = self.transparent.take() else { return };
         self.retired.push(buffer);
-        self.startup_readiness = StartupReadiness::default();
-        self.startup_readiness.finish_enumeration(
-            self.surfaces.iter().map(|surf| (surf.output.id().protocol_id(), false)),
-        );
+        self.rearm_readiness();
+    }
+
+    fn finish_mapping(&mut self) -> Result<()> {
+        let (path, fill_mode, blur, dim) = (&self.path, self.fill_mode, self.blur, self.dim);
+        let Some(decoded) = self
+            .startup_readiness
+            .finish_mapping(send_signal, || decode_logged(path, fill_mode, blur, dim))?
+        else {
+            return Ok(());
+        };
+        (self.raw_w, self.raw_h, self.raw_pixels) = decoded;
+        self.rearm_readiness();
+        Ok(())
+    }
+
+    fn rearm_readiness(&mut self) {
+        self.startup_readiness.arm(self.surfaces.iter().map(|surf| surf.output.id().protocol_id()));
         for idx in 0..self.surfaces.len() {
             self.attach_to(idx);
         }
@@ -384,6 +496,10 @@ impl App {
 
     pub(super) fn attach_to(&mut self, idx: usize) {
         if self.surfaces[idx].width == 0 || self.surfaces[idx].height == 0 {
+            return;
+        }
+        if self.startup_readiness.is_deferred() {
+            self.attach_transparent(idx);
             return;
         }
         if self.slide.is_some() {
@@ -414,6 +530,9 @@ impl App {
         for attach_idx in indices {
             if self.transparent.is_some() {
                 self.attach_transparent(attach_idx);
+                if let Some(buffer) = self.buffers.get(&(sw, sh)) {
+                    self.surfaces[attach_idx].show(buffer, super::mirror::full(bw, bh));
+                }
                 continue;
             }
             let surf = &mut self.surfaces[attach_idx];

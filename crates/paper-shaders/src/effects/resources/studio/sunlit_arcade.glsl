@@ -1,8 +1,3 @@
-uniform vec3 u_studio_surface;
-uniform vec3 u_studio_surface_variant;
-uniform vec3 u_studio_primary_container;
-uniform vec3 u_studio_secondary_container;
-
 const float ARCADE_GAP = 5.0;
 const vec3 ARCADE_CAMERA_SWAY = vec3(0.25, 1.7, -0.035);
 const vec3 ARCADE_FLOOR_CENTER = vec3(0.0, -3.3, -10.0);
@@ -74,10 +69,9 @@ void main() {
         float x = cornice.x + (float(idx) - float(ARCADE_DENTIL_COUNT - 1) * 0.5) * ARCADE_DENTIL_SPACING;
         arcade_box(origin - vec3(x, ARCADE_DENTIL_CENTER), ray, ARCADE_DENTIL_SIZE, ARCADE_SURFACE_STONE, nearest);
     }
-    vec3 color = u_studio_surface;
+    vec3 color = SLOT_BACKDROP;
     if (nearest.surface >= 0) {
-        vec3 pigment = nearest.surface == ARCADE_SURFACE_FLOOR ? u_studio_surface_variant
-            : nearest.surface == ARCADE_SURFACE_COLUMN ? u_studio_primary_container : u_studio_secondary_container;
+        vec3 pigment = nearest.surface == ARCADE_SURFACE_FLOOR ? SLOT_FLOOR : SLOT_COLUMNS;
         vec3 finish = nearest.surface == ARCADE_SURFACE_FLOOR ? ARCADE_FLOOR_FINISH
             : nearest.surface == ARCADE_SURFACE_COLUMN ? ARCADE_COLUMN_FINISH : ARCADE_STONE_FINISH;
         color = world_material(nearest.normal, -ray, pigment, finish);

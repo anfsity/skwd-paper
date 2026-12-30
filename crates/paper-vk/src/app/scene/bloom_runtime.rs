@@ -102,9 +102,7 @@ impl Group {
                 layer.texture.nearest,
                 layer_sampling(false),
             )?;
-            let slot = self.textures.len();
-            self.textures.push(texture);
-            slot
+            self.textures.push(texture)
         };
         let quad = self.bloom.quad.unwrap_or(self.quads.len());
         let old_quad = self.quads.get(quad).cloned();
@@ -218,7 +216,7 @@ impl Group {
             self.quads.pop();
             self.quad_scene_order.pop();
         }
-        for texture in self.textures.drain(first_texture..) {
+        for texture in self.textures.drain_from(first_texture) {
             self.renderer.destroy_scene_texture(texture);
         }
     }
@@ -242,7 +240,7 @@ impl Group {
         Ok(())
     }
 
-    fn ensure_fx_quads(&mut self) -> Result<()> {
+    pub(super) fn ensure_fx_quads(&mut self) -> Result<()> {
         if self.ndc_quad.is_some() && self.ndc_quad_d3d.is_some() {
             return Ok(());
         }

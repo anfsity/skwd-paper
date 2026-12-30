@@ -1,5 +1,7 @@
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
+const COLOUR_SEPARATOR: &str = ",";
+
 #[derive(Parser)]
 #[command(
     name = "skwd-paper",
@@ -104,12 +106,19 @@ pub(crate) struct ApplyArgs {
     pub(crate) duration_ms: Option<u64>,
     #[arg(
         long,
+        value_name = "EFFECT=COLOURS",
+        value_parser = parse_colours,
+        help = "Recolour a transition, as EFFECT=#rrggbb,... in slot order; repeat for more effects"
+    )]
+    pub(crate) colours: Vec<(String, Vec<[u8; 3]>)>,
+    #[arg(
+        long,
         help = "Pause playback after this many seconds without input; 0 disables it. Include --replace-all when changing this setting while wallpapers are running"
     )]
     pub(crate) idle_seconds: Option<u32>,
     #[arg(long)]
     pub(crate) properties: Option<String>,
-    #[arg(long, help = "Apply wallpapers together using JSON, @file, or - to read JSON from stdin", conflicts_with_all = ["output", "path", "kind", "fill_mode", "mute", "volume", "layer", "transition", "transition_from", "effect", "duration_ms", "idle_seconds", "properties"])]
+    #[arg(long, help = "Apply wallpapers together using JSON, @file, or - to read JSON from stdin", conflicts_with_all = ["output", "path", "kind", "fill_mode", "mute", "volume", "layer", "transition", "transition_from", "effect", "duration_ms", "colours", "idle_seconds", "properties"])]
     pub(crate) manifest: Option<String>,
     #[arg(
         long,
@@ -177,6 +186,27 @@ pub(crate) enum LayerArg {
     Bottom,
     Top,
     Overlay,
+}
+
+fn parse_colours(text: &str) -> Result<(String, Vec<[u8; 3]>), String> {
+    let (effect, list) = text.split_once('=').ok_or("expected EFFECT=#rrggbb,...")?;
+    let colours = list
+        .split(COLOUR_SEPARATOR)
+        .map(paper_control::palette::parse_rgb)
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| format!("invalid colour list {list}"))?;
+    let transition = paper_control::transitions::colourable(effect)
+        .ok_or_else(|| format!("{effect} has no colour slots"))?;
+    if colours.len() != transition.slots.len() {
+        let keys: Vec<_> = transition.slots.iter().map(|slot| slot.key).collect();
+        return Err(format!(
+            "{effect} takes {} colours ({}), got {}",
+            keys.len(),
+            keys.join(COLOUR_SEPARATOR),
+            colours.len()
+        ));
+    }
+    Ok((effect.to_owned(), colours))
 }
 
 impl Cli {

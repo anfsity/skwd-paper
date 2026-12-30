@@ -1,6 +1,6 @@
 use paper_control::{Assignment, FillMode, RendererPolicy};
 
-use super::{ALL_OUTPUT, OUTPUT_SEPARATOR, playback::Control, static_transition};
+use super::{ALL_OUTPUT, OUTPUT_SEPARATOR, overlay_transition, playback::Control};
 
 type Group = (Assignment, String, Vec<Assignment>);
 
@@ -37,7 +37,7 @@ pub(super) fn groups(
                 && pause.outputs(&group.outputs) == pause.outputs(&assignment.outputs)
                 && duck.outputs(&group.outputs) == duck.outputs(&assignment.outputs)
         }) {
-            if !static_transition(group) && static_transition(&assignment) {
+            if !overlay_transition(group) && overlay_transition(&assignment) {
                 group.transition.clone_from(&assignment.transition);
             }
             if !assignment.mute {
@@ -56,14 +56,8 @@ pub(super) fn groups(
 
 fn compatible(left: &Assignment, right: &Assignment) -> bool {
     left.outputs != [ALL_OUTPUT]
-        && left.source == right.source
-        && left.fill_mode == right.fill_mode
-        && (!matches!(left.fill_mode, FillMode::Fit | FillMode::Center)
-            || left.background == right.background)
-        && left.system_audio.unwrap_or(true) == right.system_audio.unwrap_or(true)
-        && left.volume == right.volume
-        && left.layer == right.layer
-        && ((static_transition(left) && static_transition(right)) || same_transition(left, right))
+        && left.shares_view(right)
+        && ((overlay_transition(left) && overlay_transition(right)) || same_transition(left, right))
 }
 
 fn same_transition(left: &Assignment, right: &Assignment) -> bool {

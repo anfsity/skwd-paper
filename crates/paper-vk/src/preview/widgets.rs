@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
-use paper_control::WidgetScene;
+use paper_control::{Face, Widget, WidgetScene};
 use paper_runtime::minute::MinuteTimer;
-use paper_widgets::{Lettering, Moment, Scene, Tones};
+use paper_widgets::{Lettering, Moment, Outline, Place, Scene, Tones};
 
 mod snapshot;
 
@@ -10,6 +10,7 @@ use snapshot::{Snapshot, Snapshots};
 use super::StreamTarget;
 
 const OPAQUE_TINT: [f32; 4] = [1.0; 4];
+const LOOK_SWAP_PROGRESS: f32 = 0.5;
 use crate::vk::{Renderer, SceneBlend, SceneQuad};
 
 #[derive(Default)]
@@ -18,7 +19,107 @@ pub(crate) struct Widgets {
     snapshots: Option<Snapshots>,
     lettering: Option<Lettering>,
     timer: Option<MinuteTimer>,
+    looks: Vec<Option<Look>>,
+    restyled: bool,
     pub(crate) pending: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Look {
+    tones: Tones,
+    cut: Option<Vec<u8>>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Layer<'a> {
+    face: Face,
+    place: Place,
+    tones: Tones,
+    cut: Option<&'a [u8]>,
+}
+
+pub(crate) struct LookSwap {
+    incoming: Option<Vec<Option<Look>>>,
+}
+
+impl LookSwap {
+    pub(crate) fn start(
+        widgets: &mut Widgets,
+        [outgoing, incoming]: [Vec<Option<Look>>; 2],
+    ) -> Self {
+        widgets.set_looks(outgoing);
+        Self { incoming: Some(incoming) }
+    }
+
+    pub(crate) fn update(&mut self, widgets: &mut Widgets, progress: f32) {
+        if let Some(looks) = self.incoming.take_if(|_| progress >= LOOK_SWAP_PROGRESS) {
+            widgets.set_looks(looks);
+        }
+    }
+}
+
+pub(crate) fn looks(
+    scene: &WidgetScene,
+    target: &StreamTarget,
+    picture: Option<&str>,
+) -> Result<Vec<Option<Look>>> {
+    let Some(path) = picture else { return Ok(Vec::new()) };
+    let (width, height, pixels) = super::load(path)?;
+    let picture = paper_geom::Raster { width, height, pixels: &pixels };
+    let buffer = [target.width, target.height];
+    let mode = crate::fill::fill_mode();
+    let outline = Outline::of(scene, std::path::Path::new(path));
+    let shown = paper_widgets::Frame { image: [width, height], buffer, mode };
+    let look = |widget: &Widget, place: Place| {
+        let wanted = [place.origin[0], place.origin[1], place.size[0] as u32, place.size[1] as u32];
+        let background = paper_control::worker_background();
+        let (frame, ground) = paper_geom::compose_area(picture, buffer, mode, background, wanted);
+        let [_, _, columns, rows] = frame;
+        (columns > 0 && rows > 0).then(|| Look {
+            tones: Tones::under(&scene.palette, &ground, frame, &place),
+            cut: outline.as_ref().and_then(|outline| outline.behind(widget, shown, &place)),
+        })
+    };
+    Ok(scene
+        .widgets
+        .iter()
+        .map(|widget| placed(widget, target).and_then(|place| look(widget, place)))
+        .collect())
+}
+
+fn layers<'a>(
+    scene: &WidgetScene,
+    looks: &'a [Option<Look>],
+    target: &StreamTarget,
+    tones: Tones,
+) -> Vec<Layer<'a>> {
+    scene
+        .widgets
+        .iter()
+        .enumerate()
+        .filter_map(|(index, widget)| {
+            let look = looks.get(index).and_then(Option::as_ref);
+            placed(widget, target).map(|place| Layer {
+                face: widget.face,
+                place,
+                tones: look.map_or(tones, |look| look.tones),
+                cut: look.and_then(|look| look.cut.as_deref()),
+            })
+        })
+        .collect()
+}
+
+fn placed(widget: &paper_control::Widget, target: &StreamTarget) -> Option<Place> {
+    if !widget.shown_on(&target.connector) {
+        return None;
+    }
+    paper_widgets::place(
+        target.logical,
+        [target.width, target.height],
+        paper_widgets::frame(widget.face),
+        widget.pin,
+        widget.height,
+    )
 }
 
 impl Widgets {
@@ -35,11 +136,17 @@ impl Widgets {
         Ok(())
     }
 
+    fn set_looks(&mut self, looks: Vec<Option<Look>>) {
+        if self.looks != looks {
+            self.looks = looks;
+            self.restyled = true;
+        }
+    }
+
     pub(crate) fn wake_fd(&self) -> Option<i32> {
         self.timer.as_ref().map(MinuteTimer::raw)
     }
 
-    #[expect(clippy::too_many_lines, reason = "stream widget scene transition")]
     pub(crate) fn sync(
         &mut self,
         incoming: Option<&WidgetScene>,
@@ -48,7 +155,8 @@ impl Widgets {
     ) -> Result<()> {
         let changed = incoming.is_some_and(|scene| self.scene.as_ref() != Some(scene));
         let tick = self.timer.as_ref().map(MinuteTimer::fire).transpose()?.unwrap_or(false);
-        if !changed && !tick {
+        let restyled = std::mem::take(&mut self.restyled);
+        if !changed && !tick && !restyled {
             return Ok(());
         }
         if let Some(scene) = incoming.filter(|_| changed) {
@@ -79,24 +187,10 @@ impl Widgets {
                 moment: Moment::civil(time.hour, time.minute, time.weekday, time.day, time.month),
                 labels: &scene.labels,
             };
-            let placed: Vec<_> = scene
-                .widgets
-                .iter()
-                .filter(|widget| widget.shown_on(&target.connector))
-                .filter_map(|widget| {
-                    paper_widgets::place(
-                        target.logical,
-                        [target.width, target.height],
-                        paper_widgets::frame(widget.face),
-                        widget.pin,
-                        widget.height,
-                    )
-                    .map(|place| (widget.face, place))
-                })
-                .collect();
+            let layers = layers(scene, &self.looks, target, paint.tones);
             if let Some(snapshots) = self.snapshots.as_mut().filter(|snapshots| !snapshots.fallback)
             {
-                match Snapshot::paint(&paint, &placed, [target.width, target.height]) {
+                match Snapshot::paint(&paint, &layers, [target.width, target.height]) {
                     Ok(snapshot) => {
                         snapshots.replace(snapshot);
                         lettering.sweep();
@@ -109,8 +203,8 @@ impl Widgets {
                     }
                 }
             }
-            for (face, place) in placed {
-                let canvas = paint.paint(face, place, None);
+            for Layer { face, place, tones, cut } in layers {
+                let canvas = Scene { tones, ..paint }.paint(face, place, cut);
                 let mut texture = renderer.create_scene_texture(
                     canvas.width as u32,
                     canvas.height as u32,
@@ -153,4 +247,4 @@ impl Widgets {
 
 #[cfg(test)]
 #[path = "widgets_tests.rs"]
-mod tests;
+pub(super) mod tests;

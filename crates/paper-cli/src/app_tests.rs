@@ -109,6 +109,79 @@ fn transition_policy() {
 }
 
 #[test]
+fn transition_colours() {
+    let cli = <crate::cli::Cli as Parser>::try_parse_from([
+        "skwd-paper",
+        "apply",
+        "DP-1",
+        "/wall/a.mp4",
+        "--colours",
+        "paper-heart=#010203,0A0B0C",
+        "--colours",
+        "fadecolor=#ffffff",
+    ])
+    .unwrap();
+    let crate::cli::Command::Apply(args) = cli.command else { panic!("expected apply") };
+    let request = apply_request(args).unwrap();
+    let colours = request.assignments[0].transition.as_ref().unwrap().colours.as_ref().unwrap();
+    assert_eq!(colours.0["paper-heart"], [[1, 2, 3], [10, 11, 12]]);
+    assert_eq!(colours.0["fadecolor"], [[255, 255, 255]]);
+}
+
+#[test]
+fn colours_unsent() {
+    let cli = <crate::cli::Cli as Parser>::try_parse_from([
+        "skwd-paper",
+        "apply",
+        "DP-1",
+        "/wall/a.mp4",
+        "--effect",
+        "sunlit-arcade",
+    ])
+    .unwrap();
+    let crate::cli::Command::Apply(args) = cli.command else { panic!("expected apply") };
+    let request = apply_request(args).unwrap();
+    assert_eq!(request.assignments[0].transition.as_ref().unwrap().colours, None);
+}
+
+#[test]
+fn bad_colours_rejected() {
+    for value in [
+        "slat-turn",
+        "slat-turn=#12345",
+        "slat-turn=#12345g",
+        "slat-turn=+12345",
+        "x=#000000,",
+        "crossfade=#000000",
+        "paper-heart=#000000",
+    ] {
+        let parsed = <crate::cli::Cli as Parser>::try_parse_from([
+            "skwd-paper",
+            "apply",
+            "DP-1",
+            "/wall/a.mp4",
+            "--colours",
+            value,
+        ]);
+        assert!(parsed.is_err(), "{value}");
+    }
+}
+
+#[test]
+fn colour_count_named() {
+    let parsed = <crate::cli::Cli as Parser>::try_parse_from([
+        "skwd-paper",
+        "apply",
+        "DP-1",
+        "/wall/a.mp4",
+        "--colours",
+        "paper-heart=#000000",
+    ]);
+    let message = parsed.err().unwrap().to_string();
+    assert!(message.contains("paper-heart takes 2 colours (backdrop,heart), got 1"), "{message}");
+}
+
+#[test]
 fn scene_properties_map() {
     let cli = <crate::cli::Cli as Parser>::try_parse_from([
         "skwd-paper",
@@ -157,4 +230,21 @@ fn scene_properties_rejected() {
     .unwrap();
     let crate::cli::Command::Apply(args) = cli.command else { panic!("expected apply") };
     assert!(apply_request(args).is_err());
+}
+
+#[test]
+fn plasma_still_refuses_start() {
+    let held = TransitionPolicy { start_ms: Some(2040), ..TransitionPolicy::default() };
+    let mut lead = PlasmaAssignment::new(
+        Assignment::new(vec!["DP-1".into()], Source::static_file("/wall/a.png")),
+        None,
+    );
+    lead.assignment.transition = Some(held.clone());
+    assert!(validate_plasma(&lead).is_err());
+    let mut output = PlasmaAssignment::new(lead.assignment.clone(), None);
+    output.assignment.transition = None;
+    output.transitions.insert("DP-1".into(), held);
+    assert!(validate_plasma(&output).is_err());
+    output.assignment.source = Source::video("/wall/a.mp4");
+    assert!(validate_plasma(&output).is_ok());
 }

@@ -54,9 +54,17 @@ pub enum Dialect {
 
 pub const SAND_GRAIN_VERT_GL: &str = include_str!("../glsl/sand_grain.vert");
 pub const SAND_BASE_FRAG_GL: &str = include_str!("../glsl/sand_base_gl.frag");
-pub const SAND_BASE_FRAG_VK: &str = include_str!("../glsl/sand_base_vk.frag");
+pub const SAND_BASE_FRAG_VK: &str = concat!(
+    "#version 450\n",
+    include_str!("../glsl/picture.glsl"),
+    include_str!("../glsl/sand_base_vk.frag")
+);
 pub const SAND_GRAIN_FRAG_GL: &str = include_str!("../glsl/sand_grain_gl.frag");
-pub const SAND_GRAIN_FRAG_VK: &str = include_str!("../glsl/sand_grain_vk.frag");
+pub const SAND_GRAIN_FRAG_VK: &str = concat!(
+    "#version 450\n",
+    include_str!("../glsl/picture.glsl"),
+    include_str!("../glsl/sand_grain_vk.frag")
+);
 
 const GL_VERT_PROLOG: &str = "#version 330 core
 uniform float u_progress;

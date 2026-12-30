@@ -70,41 +70,45 @@ pub fn scene_sounds_with_silent(
 ) -> Result<Vec<SceneSound>> {
     let scene = pkg.scene_json()?;
     let objects = scene.get("objects").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
-    let mut out = Vec::new();
-    for object in objects {
-        if out.len() >= MAX_SCENE_SOUNDS {
-            break;
-        }
-        if object.get("sound").is_none() {
-            continue;
-        }
-        let silent = truthy(object.get("startsilent"), properties, false);
-        if !truthy(object.get("visible"), properties, true) || (silent && !include_silent) {
-            continue;
-        }
-        let clips: Vec<String> = clip_paths(object.get("sound"))
-            .filter(|path| pkg.find(path).is_some())
-            .take(MAX_CLIPS_PER_SOUND)
-            .map(str::to_string)
-            .collect();
-        if clips.is_empty() {
-            continue;
-        }
-        out.push(SceneSound {
-            id: object
-                .get("id")
-                .map(|id| id.to_string().trim_matches('"').to_owned())
-                .unwrap_or_default(),
-            name: object.get("name").and_then(Value::as_str).unwrap_or("sound").trim().to_string(),
-            clips,
-            volume: number(object.get("volume"), properties, 1.0).max(0.0),
-            mode: mode_of(object.get("playbackmode")),
-            min_gap: number(object.get("mintime"), properties, 0.0).max(0.0),
-            max_gap: number(object.get("maxtime"), properties, 0.0).max(0.0),
-            autostart: !silent,
-        });
+    Ok(objects
+        .iter()
+        .filter_map(|object| object_sound(object, pkg, properties, include_silent))
+        .take(MAX_SCENE_SOUNDS)
+        .collect())
+}
+
+pub fn object_sound(
+    object: &Value,
+    pkg: &Package,
+    properties: &Properties,
+    include_silent: bool,
+) -> Option<SceneSound> {
+    object.get("sound")?;
+    let silent = truthy(object.get("startsilent"), properties, false);
+    if !truthy(object.get("visible"), properties, true) || (silent && !include_silent) {
+        return None;
     }
-    Ok(out)
+    let clips: Vec<String> = clip_paths(object.get("sound"))
+        .filter(|path| pkg.find(path).is_some())
+        .take(MAX_CLIPS_PER_SOUND)
+        .map(str::to_string)
+        .collect();
+    if clips.is_empty() {
+        return None;
+    }
+    Some(SceneSound {
+        id: object
+            .get("id")
+            .map(|id| id.to_string().trim_matches('"').to_owned())
+            .unwrap_or_default(),
+        name: object.get("name").and_then(Value::as_str).unwrap_or("sound").trim().to_string(),
+        clips,
+        volume: number(object.get("volume"), properties, 1.0).max(0.0),
+        mode: mode_of(object.get("playbackmode")),
+        min_gap: number(object.get("mintime"), properties, 0.0).max(0.0),
+        max_gap: number(object.get("maxtime"), properties, 0.0).max(0.0),
+        autostart: !silent,
+    })
 }
 
 pub fn has_event_driven_sounds(pkg: &Package) -> bool {

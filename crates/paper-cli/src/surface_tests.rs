@@ -211,21 +211,44 @@ fn drawing_uses_styled_photos() {
             wait_log(fixture.directory.path(), "env", overlay, "SKWD_PAPER_BLUR=0");
             wait_log(fixture.directory.path(), "stdin", pid, "snapshot");
             let old_photo =
-                fixture.manager.workers[0].drawing_hold.as_ref().unwrap().path().to_owned();
+                fixture.manager.workers[0].take_hold.as_ref().unwrap().path().to_owned();
             fixture
                 .manager
                 .set_surface_overrides(SurfaceOverridesRequest::default())
                 .await
                 .unwrap();
             let commands = wait_log(fixture.directory.path(), "stdin", overlay, "applied.ppm");
-            assert!(commands.contains("drawing_photo"));
+            assert!(commands.contains("take_photo"));
             assert!(!commands.contains("surface"));
             assert_eq!(fixture.manager.workers[0].pid(), pid);
             assert_eq!(fixture.manager.overlays[0].pid(), overlay);
-            assert_ne!(fixture.manager.workers[0].drawing_hold.as_ref().unwrap().path(), old_photo);
+            assert_ne!(fixture.manager.workers[0].take_hold.as_ref().unwrap().path(), old_photo);
             assert!(fixture.manager.workers[0].pending_photos.is_empty());
             assert_eq!(fixture.manager.policy(), request.policy);
         }
+    });
+}
+
+#[test]
+fn take_uses_styled_photos() {
+    block_on(async {
+        let mut fixture = Fixture::new();
+        fixture.manager.set_surface_overrides(surfaces()).await.unwrap();
+        let mut request = mixed(&fixture);
+        request.assignments = vec![assignment("DP-1", Source::static_file("/wall/old.png"))];
+        fixture.commit(&request).await;
+        request.assignments = vec![super::handoff::media_take(
+            fixture.directory.path(),
+            Source::video("/wall/new.mp4"),
+            "old",
+            "new",
+        )];
+        fixture.commit(&request).await;
+        let overlay = fixture.manager.overlays[0].pid();
+        wait_log(fixture.directory.path(), "env", overlay, "SKWD_PAPER_BLUR=0");
+        fixture.manager.set_surface_overrides(SurfaceOverridesRequest::default()).await.unwrap();
+        let commands = wait_log(fixture.directory.path(), "stdin", overlay, "applied.ppm");
+        assert!(commands.contains("_photo") && !commands.contains("surface"));
     });
 }
 
@@ -238,7 +261,7 @@ fn photo_retry() {
             "printf 'P6",
             "if [ -e \"$base/reject-photo\" ]; then case \"$path\" in */applied.ppm) printf 'rejected' > \"$path.error\"; continue;; esac; fi; printf 'P6",
         );
-        std::fs::write(executable, source).unwrap();
+        paper_runtime::testing::write_executable(&executable, &source);
         let request = styled_drawing(&mut fixture, SourceKind::Video).await;
         let pid = fixture.manager.workers[0].pid();
         let overlay = fixture.manager.overlays[0].pid();
@@ -294,7 +317,7 @@ fn shared_photo_retry() {
             "printf 'P6",
             "if [ -e \"$base/reject-photo-$$\" ]; then case \"$path\" in */applied.ppm) printf 'rejected' > \"$path.error\"; continue;; esac; fi; printf 'P6",
         );
-        std::fs::write(executable, source).unwrap();
+        paper_runtime::testing::write_executable(&executable, &source);
         fixture.manager.set_surface_overrides(surfaces()).await.unwrap();
         let first = super::handoff::media_drawing(fixture.directory.path());
         let mut second = first.clone();

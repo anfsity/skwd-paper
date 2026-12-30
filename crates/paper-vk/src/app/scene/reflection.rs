@@ -138,9 +138,9 @@ impl Group {
             _ => None,
         };
         let mut rows = match (pose, view) {
-            (Some(pose), Some(mut view)) => {
+            (Some(&(pose, canvas)), Some(mut view)) => {
                 mirror_world(&mut view);
-                super::camera_quad(*pose, self.canvas, &view)
+                super::camera_quad(pose, canvas, &view)
             }
             _ => orthographic_rows(super::quad_projection(quad, self.canvas)),
         };
@@ -288,7 +288,7 @@ impl Group {
             self.run_fx_chain(super::fx_chain::FxChain {
                 index,
                 mirror: true,
-                hidden_text: false,
+                hidden: false,
                 snapshot,
                 clock: frame.clock,
                 screen: frame.screen,

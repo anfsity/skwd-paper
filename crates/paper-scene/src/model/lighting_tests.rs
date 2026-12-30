@@ -25,7 +25,10 @@ fn volume_properties() {
     object["density"] = json!({"user":"density","value":0.25});
     object["volumetricsexponent"] = json!(2.5);
     object["visible"] = json!({"user":"visible","value":true});
-    let props = Properties::from([("density".into(), vec![0.75]), ("visible".into(), vec![0.0])]);
+    let props = Properties::from([
+        ("density".into(), vec![0.75].into()),
+        ("visible".into(), vec![0.0].into()),
+    ]);
     let lights = lights(&scene, &props, &Attachments::new());
     assert_eq!(lights.len(), 1);
     assert!(!lights[0].visible);
@@ -227,7 +230,7 @@ fn effect_model_with_fragment(mut scene: Value, fragment: &[u8]) -> super::super
         ("shaders/light.frag", fragment),
     ]))
     .unwrap();
-    let assets = crate::effects::Assets::discover(Some("/nonexistent"));
+    let assets = crate::effects::Assets::new(None);
     super::super::load_with(&package, &assets).unwrap()
 }
 

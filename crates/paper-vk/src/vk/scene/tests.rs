@@ -816,17 +816,7 @@ fn segmented_scene_timing() -> anyhow::Result<()> {
         4,
     )?;
     assert!(renderer.scene_timestamp_valid_bits > 0);
-    if renderer.scene_query_pool.is_none() {
-        renderer.scene_query_pool = Some(unsafe {
-            renderer.device.create_query_pool(
-                &ash::vk::QueryPoolCreateInfo::default()
-                    .query_type(ash::vk::QueryType::TIMESTAMP)
-                    .query_count(2),
-                None,
-            )?
-        });
-        renderer.scene_timestamp_active = true;
-    }
+    renderer.enable_gpu_timestamps()?;
     renderer.begin_scene_batch()?;
     renderer.scene_gpu_time_ns = Some(1_000_000_000);
     renderer.flush_scene_batch()?;
@@ -1196,6 +1186,46 @@ fn depth_composition(samples: ash::vk::SampleCountFlags) -> anyhow::Result<()> {
     renderer.destroy_quad_buffer(vertices);
     for target in [target, snapshot, grab] {
         renderer.destroy_scene_target(target);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "shared-device")]
+#[test]
+#[ignore = "requires a Vulkan device"]
+fn readback_follows_frames() -> anyhow::Result<()> {
+    use super::SceneConfig;
+    use ash::vk;
+
+    const CLEARS: [[f32; 4]; 2] = [[1.0, 0.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0]];
+    for format in [vk::Format::R8G8B8A8_UNORM, vk::Format::R16G16B16A16_SFLOAT] {
+        let mut renderer = crate::shared::renderer(&crate::shared::test_device(), 4, 4)?;
+        renderer.configure_scene(SceneConfig { format, depth: None })?;
+        renderer.ensure_scene_pipelines()?;
+        let target = renderer.create_scene_target(4, 4)?;
+        let other = renderer.create_scene_target(2, 2)?;
+        let readback = renderer.create_scene_readback(&target)?;
+        let result = (|| -> anyhow::Result<()> {
+            let mut frames = Vec::new();
+            for clear in CLEARS {
+                renderer.render_scene(&target, clear, &[], &[])?;
+                let fresh = renderer.read_scene_target(&target)?.2;
+                assert_eq!(
+                    renderer.read_scene_into(&readback, &target)?,
+                    fresh,
+                    "{}",
+                    format.as_raw()
+                );
+                frames.push(fresh);
+            }
+            assert_ne!(frames[0], frames[1], "{}", format.as_raw());
+            assert!(renderer.read_scene_into(&readback, &other).is_err());
+            Ok(())
+        })();
+        renderer.destroy_scene_readback(readback);
+        renderer.destroy_scene_target(other);
+        renderer.destroy_scene_target(target);
+        result?;
     }
     Ok(())
 }

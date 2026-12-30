@@ -1,8 +1,8 @@
 #![cfg(test)]
 
 use super::*;
+use std::io::Read;
 use std::os::fd::AsFd;
-use std::os::unix::ffi::OsStrExt;
 
 fn layout() -> Layout {
     Layout {
@@ -27,6 +27,7 @@ fn messages_round_trip() {
         Message::Show { id: 7, source: [0, 1440, 2560, 1440] },
         Message::Forget { id: 3 },
         Message::Release { id: 9 },
+        Message::Fail,
     ] {
         assert_eq!(Message::decode(&message.encode()), Some(message));
     }
@@ -60,46 +61,24 @@ fn rejects_malformed_packets() {
 
 #[test]
 fn passes_descriptors_and_releases() {
-    let directory = std::env::temp_dir().join(format!("paper-mirror-{}", std::process::id()));
-    std::fs::create_dir_all(&directory).unwrap();
-    let path = directory.join("mirror.sock");
-    let _ = std::fs::remove_file(&path);
-    let listener =
-        unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0) };
-    assert!(listener >= 0);
-    let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
-    address.sun_family = libc::AF_UNIX as libc::sa_family_t;
-    for (target, byte) in address.sun_path.iter_mut().zip(path.as_os_str().as_bytes()) {
-        *target = *byte as libc::c_char;
-    }
-    let size = std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t;
-    assert_eq!(unsafe { libc::bind(listener, std::ptr::from_ref(&address).cast(), size) }, 0);
-    assert_eq!(unsafe { libc::listen(listener, 1) }, 0);
+    let directory = crate::testing::socket_tempdir();
+    let path = directory.path().join("mirror.sock");
+    let listener = crate::testing::listen_seqpacket(&path);
+    let listener_fd = listener.as_raw_fd();
     assert!(Link::peer_exists(&path));
-    let mut events = libc::pollfd { fd: listener, events: libc::POLLIN, revents: 0 };
+    let mut events = libc::pollfd { fd: listener_fd, events: libc::POLLIN, revents: 0 };
     assert_eq!(unsafe { libc::poll(&raw mut events, 1, 0) }, 0);
     let mut link = Link::connect(&path).unwrap();
-    let peer = unsafe { libc::accept(listener, std::ptr::null_mut(), std::ptr::null_mut()) };
+    let peer = unsafe {
+        libc::accept4(listener_fd, std::ptr::null_mut(), std::ptr::null_mut(), libc::SOCK_CLOEXEC)
+    };
     assert!(peer >= 0);
     let file = std::fs::File::open("/dev/null").unwrap();
     let id = link.next_id();
     link.send(&Message::Buffer { id, layout: layout() }, &[file.as_fd()]).unwrap();
-    let mut bytes = [0u8; PACKET];
-    let mut control = [0u8; 64];
-    let mut iov = libc::iovec { iov_base: bytes.as_mut_ptr().cast(), iov_len: PACKET };
-    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
-    msg.msg_iov = &raw mut iov;
-    msg.msg_iovlen = 1;
-    msg.msg_control = control.as_mut_ptr().cast();
-    msg.msg_controllen = control.len();
-    assert_eq!(unsafe { libc::recvmsg(peer, &raw mut msg, 0) }, PACKET as isize);
-    let header = unsafe { libc::CMSG_FIRSTHDR(&raw const msg) };
-    assert!(!header.is_null());
-    let mut fd_bytes = [0u8; 4];
-    unsafe { std::ptr::copy_nonoverlapping(libc::CMSG_DATA(header), fd_bytes.as_mut_ptr(), 4) };
-    let received = RawFd::from_ne_bytes(fd_bytes);
-    assert!(received >= 0);
-    assert_eq!(Message::decode(&bytes), Some(Message::Buffer { id, layout: layout() }));
+    let (message, received) = crate::testing::receive_packet(peer);
+    assert!(received.is_some());
+    assert_eq!(message, Message::Buffer { id, layout: layout() });
     let release = Message::Release { id }.encode();
     assert_eq!(unsafe { libc::send(peer, release.as_ptr().cast(), PACKET, 0) }, PACKET as isize);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
@@ -108,13 +87,52 @@ fn passes_descriptors_and_releases() {
         released = link.drain().unwrap();
     }
     assert_eq!(released, vec![id]);
-    unsafe {
-        libc::close(received);
-        libc::close(peer);
-    }
+    drop(received);
+    unsafe { libc::close(peer) };
+    while link.drain().is_ok() && std::time::Instant::now() < deadline {}
     assert!(link.drain().is_err());
-    unsafe { libc::close(listener) };
+    drop(listener);
     assert!(path.exists());
+    while Link::peer_exists(&path) && std::time::Instant::now() < deadline {}
     assert!(!Link::peer_exists(&path));
-    let _ = std::fs::remove_dir_all(directory);
+}
+
+fn pair() -> (OwnedFd, OwnedFd) {
+    let mut fds = [0; 2];
+    let made = unsafe {
+        libc::socketpair(
+            libc::AF_UNIX,
+            libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC,
+            0,
+            fds.as_mut_ptr(),
+        )
+    };
+    assert_eq!(made, 0);
+    unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) }
+}
+
+#[test]
+fn refuse_sends_fail() {
+    let (ours, theirs) = pair();
+    Link::from_socket(ours).refuse().unwrap();
+    let (message, fd) = crate::testing::receive_packet(theirs.as_raw_fd());
+    assert_eq!(message, Message::Fail);
+    assert!(fd.is_none());
+}
+
+#[test]
+fn still_carries_pixels() {
+    let (ours, theirs) = pair();
+    let pixels = [1, 2, 3, 4, 5, 6, 7, 8];
+    let layout = Layout::shm(2, 1, XB24, Plane { stride: 8, offset: 0 });
+    Link::from_socket(ours).send_still(layout, [1, 0, 1, 1], &pixels).unwrap();
+    let (buffer, memory) = crate::testing::receive_packet(theirs.as_raw_fd());
+    assert_eq!(buffer, Message::Buffer { id: 1, layout });
+    assert_eq!(
+        crate::testing::receive_packet(theirs.as_raw_fd()).0,
+        Message::Show { id: 1, source: [1, 0, 1, 1] }
+    );
+    let mut shared = Vec::new();
+    std::fs::File::from(memory.expect("memfd")).read_to_end(&mut shared).unwrap();
+    assert_eq!(shared, pixels);
 }

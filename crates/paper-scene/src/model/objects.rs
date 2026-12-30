@@ -14,6 +14,7 @@ pub(super) struct SceneObjects<'a> {
     pub(super) particles: &'a crate::particles::LoadContext<'a>,
     pub(super) image_sources: &'a BTreeSet<String>,
     pub(super) parents: &'a HashSet<String>,
+    pub(super) blend_shapes: bool,
 }
 
 impl SceneObjects<'_> {
@@ -90,7 +91,12 @@ impl SceneObjects<'_> {
                         loaded.skipped.push(format!("{name}: {DEGENERATE_MESH_GAP}"));
                     }
                     Ok(mut mesh) => {
-                        if mesh.mesh.rig.as_ref().is_some_and(|rig| rig.skipped_morphs) {
+                        if mesh
+                            .mesh
+                            .rig
+                            .as_ref()
+                            .is_some_and(|rig| rig.morphs_driven(self.blend_shapes))
+                        {
                             loaded.skipped.push(format!("{name}: {MESH_MORPH_GAP}"));
                         }
                         mesh.visible &= visible;

@@ -4,19 +4,21 @@ members = [
     "crates/paper-audio",
     "crates/paper-cli",
     "crates/paper-control",
+    "crates/paper-ffvk",
     "crates/paper-geom",
     "crates/paper-log",
     "crates/paper-runtime",
     "crates/paper-scene",
     "crates/paper-shaders",
     "crates/paper-still",
+    "crates/paper-swscale",
     "crates/paper-text",
     "crates/paper-vk",
     "crates/paper-widgets",
 ]
 
 [workspace.package]
-version = "1.0.0-beta.29"
+version = "1.0.1"
 edition = "2024"
 rust-version = "1.93"
 license = "MIT"
@@ -30,9 +32,9 @@ serde_json = "1"
 tempfile = "3"
 texpresso = "2.0.2"
 tracing = "0.1"
-tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 webp = "0.3.1"
+zstd = { version = "0.13.4", default-features = false }
 
 [profile.release]
 opt-level = 3
@@ -40,6 +42,11 @@ lto = "thin"
 codegen-units = 1
 strip = "symbols"
 panic = "abort"
+
+[profile.ci]
+inherits = "release"
+lto = false
+codegen-units = 16
 
 [profile.dev]
 opt-level = 1

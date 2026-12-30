@@ -79,9 +79,94 @@ fn layout_plane_formats() {
 
 #[test]
 fn requests_match_output() {
-    request(MirrorTarget { output: "DP-9".into(), socket: "/run/x.sock".into() });
+    request(MirrorTarget { output: "DP-9".into(), socket: "/run/x.sock".into(), shm: false });
     assert!(take_requests(|output| output == "DP-8").iter().all(|target| target.output != "DP-9"));
     let taken = take_requests(|output| output == "DP-9");
     assert!(taken.iter().any(|target| target.output == "DP-9"));
     assert!(take_requests(|_| true).iter().all(|target| target.output != "DP-9"));
+}
+
+fn still(output: &str) -> Still {
+    Still {
+        target: MirrorTarget { output: output.into(), socket: "/run/pick.sock".into(), shm: true },
+        asked: Instant::now(),
+        image: image::RgbaImage::new(1, 1),
+        source: None,
+    }
+}
+
+#[test]
+fn stills_stay_with_owner() {
+    offer_still(still("DP-11"));
+    offer_still(still("DP-12"));
+    let first = claim_stills(|output| output == "DP-11");
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].target.output, "DP-11");
+    let second = claim_stills(|output| output == "DP-12");
+    assert_eq!(second.len(), 1);
+    assert_eq!(second[0].target.output, "DP-12");
+}
+
+fn frame(width: u32, height: u32) -> image::RgbaImage {
+    image::RgbaImage::from_fn(width, height, |x, y| image::Rgba([x as u8, y as u8, 7, 255]))
+}
+
+fn rows(image: &image::RgbaImage) -> Vec<Vec<[u8; 2]>> {
+    image.rows().map(|row| row.map(|pixel| [pixel.0[0], pixel.0[2]]).collect()).collect()
+}
+
+const GREY: paper_geom::Background = paper_geom::Background { color: [9, 9, 9], blur: false };
+
+#[test]
+fn crop_inside_frame() {
+    for (mode, surface, expected) in [
+        (FillMode::Fill, (2, 2), [1, 0, 2, 2]),
+        (FillMode::Stretch, (2, 2), [0, 0, 4, 2]),
+        (FillMode::Center, (2, 2), [1, 0, 2, 2]),
+    ] {
+        let source = frame(4, 2);
+        let (image, crop) = placed(&source, surface, mode, GREY);
+        assert!(matches!(image, Cow::Borrowed(_)));
+        assert_eq!(crop, expected, "{mode:?}");
+    }
+}
+
+#[test]
+fn fit_adds_bars() {
+    let source = frame(4, 2);
+    let (image, crop) = placed(&source, (4, 4), FillMode::Fit, GREY);
+    assert_eq!(crop, [0, 0, 4, 4]);
+    let bar = vec![[9, 9]; 4];
+    let line = |x: u8| [x, 7];
+    assert_eq!(
+        rows(&image),
+        [bar.clone(), (0..4).map(line).collect(), (0..4).map(line).collect(), bar]
+    );
+}
+
+#[test]
+fn center_frames_small() {
+    let source = frame(2, 2);
+    let (image, crop) = placed(&source, (4, 4), FillMode::Center, GREY);
+    assert_eq!(crop, [0, 0, 4, 4]);
+    assert_eq!(rows(&image)[1], [[9, 9], [0, 7], [1, 7], [9, 9]]);
+    assert_eq!(rows(&image)[0], [[9, 9]; 4]);
+}
+
+#[test]
+fn tile_repeats() {
+    let source = frame(2, 2);
+    let (image, _) = placed(&source, (4, 4), FillMode::Tile, GREY);
+    assert_eq!(rows(&image)[0], [[0, 7], [1, 7], [0, 7], [1, 7]]);
+}
+
+#[test]
+fn portrait_fit_at_output() {
+    let source = image::RgbaImage::from_pixel(3840, 2160, image::Rgba([200, 10, 10, 255]));
+    let (image, crop) = placed(&source, (1080, 1920), FillMode::Fit, GREY);
+    assert_eq!(image.dimensions(), (1080, 1920));
+    assert_eq!(image.as_raw().len(), 1080 * 1920 * 4);
+    assert_eq!(crop, [0, 0, 1080, 1920]);
+    assert_eq!(image.get_pixel(540, 100).0, [9, 9, 9, 255]);
+    assert_eq!(image.get_pixel(540, 960).0, [200, 10, 10, 255]);
 }

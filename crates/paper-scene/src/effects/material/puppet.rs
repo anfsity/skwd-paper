@@ -54,7 +54,7 @@ pub struct Skin {
 
 pub struct Palette {
     pub bones: Arc<[Option<BonePose>]>,
-    pub uniform: String,
+    pub uniform: Option<String>,
     pub morph: Option<crate::puppet::morph::Uniforms>,
     pub channels: Vec<f32>,
     pub alpha: Option<crate::puppet::alpha::Uniforms>,
@@ -82,7 +82,7 @@ pub(crate) fn combos(
         crate::model::lighting::SHADOW_COMBO | crate::model::lighting::COOKIE_COMBO => {
             !matches!(**value, 0 | 1)
         }
-        crate::model::fog::MATERIAL => !matches!(**value, 0 | 1),
+        name if crate::model::fog::Config::switch(name) => !matches!(**value, 0 | 1),
         name if LIT_COMBOS.contains(&name) => !matches!(**value, 0 | 1),
         name if name.starts_with(TEXTURE_FORMAT_PREFIX)
             && name.ends_with(TEXTURE_FORMAT_SUFFIX) =>
@@ -102,9 +102,10 @@ pub(crate) fn combos(
 pub(super) fn validate(
     pass: &EffectPass,
     texture: &Texture,
-    bones: usize,
-) -> Result<String, String> {
-    if pass.frame_dependent()
+    mesh: &crate::puppet::Mesh,
+) -> Result<Option<String>, String> {
+    let still = mesh.is_still();
+    if (pass.frame_dependent() && !still)
         || pass.binds.iter().any(|(_, bind)| {
             !matches!(
                 bind,
@@ -124,6 +125,9 @@ pub(super) fn validate(
     if inputs.iter().any(|input| input.name == crate::puppet::morph::POSITION) {
         required[0] = INPUTS[INPUTS.len() - 1];
     }
+    let skinned = !still
+        || required[1..].iter().any(|blend| inputs.iter().any(|input| input.name == blend.0));
+    let required = if skinned { &required[..] } else { &required[..1] };
     if required
         .iter()
         .any(|required| !inputs.iter().any(|input| (input.name, input.kind) == *required))
@@ -153,7 +157,10 @@ pub(super) fn validate(
     }) {
         return Err("puppet material matrix contract unsupported".into());
     }
-    Ok(bone_uniform(pass, bones)?.name.clone())
+    if !skinned {
+        return Ok(None);
+    }
+    Ok(Some(bone_uniform(pass, mesh.bones.len())?.name.clone()))
 }
 
 pub(super) fn prelit_projection(
@@ -228,7 +235,7 @@ pub(super) fn admit(
     pass: &EffectPass,
     texture: &Texture,
 ) -> Result<Skin, String> {
-    let uniform = validate(pass, texture, frame.bones.len())?;
+    let uniform = validate(pass, texture, &puppet.mesh)?;
     let raw =
         puppet.mesh.raw_vertices.as_ref().ok_or("puppet material requires modern vertices")?;
     let stride =

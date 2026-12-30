@@ -8,6 +8,7 @@ pub const FLAG_NO_INTERPOLATION: u32 = 1;
 pub const FLAG_CLAMP_UVS: u32 = 2;
 pub const FLAG_IS_GIF: u32 = 4;
 pub const FLAG_IS_VIDEO: u32 = 32;
+pub const FLAG_VOLUME: u32 = 64;
 pub const COMPONENT_COUNT: usize = 4;
 const COMPONENT_SHIFT: u32 = 20;
 const COMPONENT_MASK: u32 = (1 << COMPONENT_COUNT) - 1;
@@ -41,7 +42,9 @@ const NAME_R16F: &str = "r16f";
 const NAME_BC6H: &str = "bc6h";
 const NAME_RGB565: &str = "rgb565";
 const NAME_RGBA1010102: &str = "rgba1010102";
-const BLOCK_EDGE: usize = 4;
+pub const BLOCK_EDGE: usize = 4;
+const HASH_SAMPLES: usize = 256;
+const HASH_SAMPLE_BYTES: usize = 16;
 const BC1_BLOCK_BYTES: usize = 8;
 const BC_BLOCK_BYTES: usize = 16;
 pub(crate) const RGBA8_PIXEL_BYTES: usize = 4;
@@ -148,6 +151,7 @@ pub enum PixelFormat {
     Bc6h,
     Rgb565,
     Rgba1010102,
+    R16,
 }
 
 impl PixelFormat {
@@ -190,7 +194,9 @@ impl PixelFormat {
             }
             Self::Rg16f => w.checked_mul(h)?.checked_mul(RG16_PIXEL_BYTES)?,
             Self::Rgba1010102 => w.checked_mul(h)?.checked_mul(PACKED32_PIXEL_BYTES)?,
-            Self::R16f | Self::Rgb565 => w.checked_mul(h)?.checked_mul(PACKED16_PIXEL_BYTES)?,
+            Self::R16f | Self::R16 | Self::Rgb565 => {
+                w.checked_mul(h)?.checked_mul(PACKED16_PIXEL_BYTES)?
+            }
             Self::Bc1 => w
                 .div_ceil(BLOCK_EDGE)
                 .checked_mul(h.div_ceil(BLOCK_EDGE))?
@@ -204,11 +210,21 @@ impl PixelFormat {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub struct MipLevel {
     pub width: u32,
     pub height: u32,
     pub data: Vec<u8>,
+}
+
+impl std::hash::Hash for MipLevel {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        (self.width, self.height, self.data.len()).hash(state);
+        let stride = ((self.data.len() / HASH_SAMPLES) | 1).max(HASH_SAMPLE_BYTES);
+        for chunk in self.data.chunks(stride) {
+            chunk[..chunk.len().min(HASH_SAMPLE_BYTES)].hash(state);
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug, Default)]
@@ -298,6 +314,19 @@ fn level_rgba(format: PixelFormat, level: &MipLevel) -> Option<Vec<u8>> {
             let mut out = Vec::with_capacity(rgba_bytes);
             for &value in &level.data[..pixels] {
                 out.extend_from_slice(&[value, 0, 0, 255]);
+            }
+            Some(out)
+        }
+        PixelFormat::R16 => {
+            let encoded = pixels.checked_mul(PACKED16_PIXEL_BYTES)?;
+            if level.data.len() < encoded {
+                return None;
+            }
+            let mut out = Vec::with_capacity(rgba_bytes);
+            for pair in level.data[..encoded].chunks_exact(PACKED16_PIXEL_BYTES) {
+                let value =
+                    unorm(u32::from(u16::from_le_bytes([pair[0], pair[1]])), u32::from(u16::MAX));
+                out.extend_from_slice(&[value, 0, 0, u8::MAX]);
             }
             Some(out)
         }
@@ -633,6 +662,9 @@ impl Walker<'_> {
         let tex_height = self.reader.i32()?;
         let img_width = self.reader.i32()?;
         let img_height = self.reader.i32()?;
+        if flags & FLAG_VOLUME != 0 {
+            let _depth = self.reader.i32()?;
+        }
         let _dominant = self.reader.u32()?;
         let container = self.reader.nul_string(16)?;
         let rank = container_rank(&container)?;
@@ -691,7 +723,10 @@ impl Walker<'_> {
             let mut image_spans = Vec::new();
             for _ in 0..mips {
                 let width = self.reader.i32()?;
-                let height = self.reader.i32()?;
+                let mut height = self.reader.i32()?;
+                if flags & FLAG_VOLUME != 0 {
+                    height = height.saturating_mul(self.reader.i32()?);
+                }
                 let valid_dimensions = u32::try_from(width)
                     .ok()
                     .zip(u32::try_from(height).ok())

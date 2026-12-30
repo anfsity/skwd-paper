@@ -8,7 +8,7 @@ const COST_STEP: f32 = 1e-4;
 #[test]
 #[ignore = "requires a Vulkan device"]
 fn drawing_gpu_frames() {
-    let shared = crate::shared::create(std::ptr::null_mut()).unwrap();
+    let shared = crate::shared::ScopedDevice::new();
     let mut renderer = crate::shared::renderer(&shared, 64, 64).unwrap();
     renderer.ensure_scene_pool(4).unwrap();
     rejects_bad_textures(&mut renderer);
@@ -18,17 +18,19 @@ fn drawing_gpu_frames() {
     let plain_strokes = lines(&renderer, DrawingInk::Plain);
     let rainbow_strokes = lines(&renderer, DrawingInk::Rainbow);
     let mut export = renderer.create_export_image_opts(64, 64, false).unwrap();
-    let target = if renderer.direct_render() {
-        renderer.create_export_rt(&export).unwrap()
-    } else {
-        renderer.create_render_target(64, 64).unwrap()
-    };
+    let target = renderer.create_export_target(&export, 64, 64).unwrap();
     let readback = renderer.create_readback_buf(64 * 64 * 4).unwrap();
     let plain = paper_control::DrawingColours::default();
     let shader = paper_shaders::effect_index(paper_shaders::DRAWING_SHADER).unwrap();
     let mut render = |progress, colours, strokes: &vk::DrawingStrokes| {
-        let drawing =
-            Src::Drawing { photo: new.view, ink: packed.view, strokes, focus: [0.5, 0.5], colours };
+        let drawing = Src::Drawing {
+            photo: new.view,
+            ink: packed.view,
+            strokes,
+            focus: [0.5, 0.5],
+            view: paper_geom::View::default(),
+            colours,
+        };
         renderer
             .render_effect_to(
                 &target,
@@ -91,7 +93,7 @@ fn drawing_fixture_frames() {
     renderer.ensure_scene_pool(4).unwrap();
     let assets = fixture.assets(&mut renderer);
     let mut export = renderer.create_export_image_opts(width, height, false).unwrap();
-    let target = renderer.create_render_target(width, height).unwrap();
+    let target = renderer.create_export_target(&export, width, height).unwrap();
     let destination = std::path::PathBuf::from(std::env::var("SKWD_DRAWING_FRAMES").unwrap());
     std::fs::create_dir_all(&destination).unwrap();
     for progress in [0.0, 0.079, 0.08, 0.22, 0.36, 0.5, 0.6399, 0.64, 0.75, 0.9, 1.0] {
@@ -119,7 +121,7 @@ fn drawing_fixture_cost() {
     renderer.ensure_scene_pool(4).unwrap();
     let assets = fixture.assets(&mut renderer);
     let mut export = renderer.create_export_image_opts(width, height, false).unwrap();
-    let target = renderer.create_render_target(width, height).unwrap();
+    let target = renderer.create_export_target(&export, width, height).unwrap();
     for (label, from) in [("drawing", 0.6), ("finish", 0.8)] {
         let mut times: Vec<f64> = (0..COST_FRAMES)
             .map(|frame| {
@@ -141,10 +143,10 @@ fn drawing_fixture_cost() {
 }
 
 struct Fixture {
-    shared: crate::shared::SharedDevice,
+    shared: crate::shared::ScopedDevice,
     manifest: paper_control::DrawingManifest,
     drawing: paper_control::DrawingTransition,
-    ink: std::path::PathBuf,
+    ink: paper_control::Plane<u8>,
     strokes: Vec<paper_control::DrawingStroke>,
     size: (u32, u32),
 }
@@ -171,7 +173,8 @@ impl Fixture {
             colours: paper_control::DrawingColours::default(),
             ink,
         };
-        let (_, ink, strokes) = drawing.load(&manifest.source.path).unwrap();
+        let (_, maps) = drawing.load(&manifest.source.path).unwrap();
+        let (ink, strokes) = super::read(&maps).unwrap();
         let size = std::env::var("SKWD_DRAWING_SIZE").ok().map_or(
             (manifest.width, manifest.height),
             |size| {
@@ -179,14 +182,7 @@ impl Fixture {
                 (width.parse().unwrap(), height.parse().unwrap())
             },
         );
-        Self {
-            shared: crate::shared::create(std::ptr::null_mut()).unwrap(),
-            strokes: paper_control::DrawingStroke::read(&strokes).unwrap(),
-            manifest,
-            drawing,
-            ink,
-            size,
-        }
+        Self { shared: crate::shared::ScopedDevice::new(), strokes, manifest, drawing, ink, size }
     }
 
     fn assets(&self, renderer: &mut Renderer) -> Assets {
@@ -203,7 +199,7 @@ impl Fixture {
         let size = (self.manifest.width, self.manifest.height);
         Assets {
             photo: renderer.create_scene_texture(width, height, photo.as_raw()).unwrap(),
-            ink: super::load_texture(renderer, &self.ink, size).unwrap(),
+            ink: super::ink_texture(renderer, self.ink.clone(), size).unwrap(),
             strokes: renderer.create_drawing_strokes(&self.strokes, spec).unwrap(),
             focus: self.manifest.focus,
             colours: self.drawing.colours,
@@ -224,6 +220,7 @@ impl Assets {
             ink: self.ink.view,
             strokes: &self.strokes,
             focus: self.focus,
+            view: paper_geom::View::default(),
             colours: self.colours,
         };
         renderer
@@ -260,19 +257,18 @@ fn lines(renderer: &Renderer, ink: DrawingInk) -> vk::DrawingStrokes {
 }
 
 fn rejects_bad_textures(renderer: &mut Renderer) {
+    let short = paper_control::Plane { size: [64, 63], data: vec![0; 64 * 63] };
+    assert!(super::ink_texture(renderer, short, (64, 64)).is_err());
     let corrupt = tempfile::NamedTempFile::new().unwrap();
-    std::fs::write(corrupt.path(), b"invalid PNG").unwrap();
-    assert!(super::load_texture(renderer, corrupt.path(), (64, 64)).is_err());
-    assert!(
-        super::load_texture(renderer, &corrupt.path().with_extension("missing"), (64, 64)).is_err()
-    );
+    std::fs::write(corrupt.path(), b"invalid maps").unwrap();
+    assert!(super::read(corrupt.path()).is_err());
+    assert!(super::read(&corrupt.path().with_extension("missing")).is_err());
 }
 
-fn assert_native_ink(pixels: &[u8], ink: &std::path::Path) {
-    let ink = image::open(ink).unwrap().into_rgba8();
-    for (actual, mark) in pixels.chunks_exact(4).zip(ink.pixels()) {
+fn assert_native_ink(pixels: &[u8], ink: &paper_control::Plane<u8>) {
+    for (actual, &mark) in pixels.chunks_exact(4).zip(&ink.data) {
         for (value, paper) in actual.iter().zip(paper_control::DRAWING_PAPER.map(u16::from)) {
-            let expected = ((paper * u16::from(u8::MAX - mark[0]) + 127) / 255) as u8;
+            let expected = ((paper * u16::from(u8::MAX - mark) + 127) / 255) as u8;
             assert!(value.abs_diff(expected) <= 1, "native ink coverage");
         }
     }
@@ -300,7 +296,7 @@ fn ink_pixels() -> Vec<u8> {
 #[test]
 #[ignore = "requires a Vulkan device"]
 fn drawing_styled_photo() {
-    let shared = crate::shared::create(std::ptr::null_mut()).unwrap();
+    let shared = crate::shared::ScopedDevice::new();
     let mut renderer = crate::shared::renderer(&shared, 64, 64).unwrap();
     renderer.ensure_scene_pool(16).unwrap();
     let raw = image::RgbaImage::from_fn(64, 64, |x, y| {
@@ -321,12 +317,12 @@ fn drawing_styled_photo() {
         super::super::dmabuf_helpers::RgbaStillSource { texture, uvs: vec![[1.0, 1.0, 0.0, 0.0]] };
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("photo.ppm");
-    paper_runtime::snapshot::write_rgba(&path, 64, 64, new.as_raw()).unwrap();
+    paper_runtime::snapshot::write_rgba(&path, (64, 64), new.as_raw(), None).unwrap();
     super::replace_photo(&mut renderer, &mut photo, &path, &[(64, 64)]).unwrap();
     let ink = renderer.create_scene_texture(64, 64, &ink_pixels()).unwrap();
     let strokes = lines(&renderer, DrawingInk::Plain);
     let mut export = renderer.create_export_image_opts(64, 64, false).unwrap();
-    let target = renderer.create_render_target(64, 64).unwrap();
+    let target = renderer.create_export_target(&export, 64, 64).unwrap();
     for (progress, expected) in [(0.0, &old), (1.0, &new)] {
         renderer
             .render_effect_to(
@@ -339,6 +335,7 @@ fn drawing_styled_photo() {
                     ink: ink.view,
                     strokes: &strokes,
                     focus: [0.5, 0.5],
+                    view: paper_geom::View::default(),
                     colours: paper_control::DrawingColours::default(),
                 },
                 photo.uvs[0],
@@ -365,8 +362,8 @@ fn drawing_styled_photo() {
 fn styled_photo(renderer: &mut Renderer, raw: &image::RgbaImage, blur: u32) -> image::RgbaImage {
     crate::surface::set(&paper_control::SurfacePolicy { namespace: "test".into(), blur, dim: 44 });
     let texture = renderer.create_scene_texture(64, 64, raw.as_raw()).unwrap();
-    let target = renderer.create_render_target(64, 64).unwrap();
     let mut export = renderer.create_export_image_opts(64, 64, false).unwrap();
+    let target = renderer.create_export_target(&export, 64, 64).unwrap();
     renderer
         .render_to(&target, &mut export, &Src::Rgba(texture.view), [1.0, 1.0, 0.0, 0.0])
         .unwrap();
@@ -380,4 +377,183 @@ fn styled_photo(renderer: &mut Renderer, raw: &image::RgbaImage, blur: u32) -> i
 #[test]
 fn drawing_names_agree() {
     assert_eq!(paper_shaders::DRAWING_SHADER, paper_control::DRAWING_EFFECT);
+}
+
+struct Inked {
+    _directory: tempfile::TempDir,
+    drawing: paper_control::DrawingTransition,
+    source: std::path::PathBuf,
+    photo: image::RgbaImage,
+}
+
+impl Inked {
+    fn prepare((width, height): (u32, u32)) -> Self {
+        use sha2::{Digest, Sha256};
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("source.png");
+        let photo = image::RgbaImage::from_fn(width, height, |x, y| {
+            image::Rgba([(x * 200 / width) as u8, (y * 200 / height) as u8, 90, u8::MAX])
+        });
+        photo.save(&source).unwrap();
+        let (near, far) = (width / 4, height / 3);
+        let boxed = image::GrayImage::from_fn(width, height, |x, y| {
+            let inside = x < near * 2 && (far / 2..far * 2).contains(&y);
+            image::Luma([u8::from(inside) * u8::MAX])
+        });
+        let ink = paper_control::Plane { size: [width, height], data: boxed.into_raw() };
+        let stroke = paper_control::DrawingStroke {
+            start: 0.0,
+            end: 0.4,
+            width: width.min(height) as f32 * 0.8,
+            hatch: true,
+            points: vec![[near as f32, 0.0], [near as f32, height as f32]],
+        };
+        let stage = [0; paper_control::STAGE_BYTES];
+        let sections = [
+            (paper_control::Section::Ink(&ink), stage),
+            (paper_control::Section::Strokes(&[stroke]), stage),
+        ];
+        let maps = paper_control::encode_maps(&sections).unwrap();
+        std::fs::write(directory.path().join("maps.skm"), maps).unwrap();
+        let metadata = std::fs::metadata(&source).unwrap();
+        let modified = metadata.modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap();
+        let manifest = serde_json::json!({
+            "version": paper_control::DRAWING_VERSION,
+            "source": {
+                "path": source, "size": metadata.len(), "mtime_ns": modified.as_nanos(),
+                "sha256": format!("{:x}", Sha256::digest(std::fs::read(&source).unwrap())),
+            },
+            "width": width, "height": height, "timing_width": width, "timing_height": height,
+            "maps": "maps.skm", "focus": [0.4, 0.4],
+        });
+        let artifact = directory.path().join("manifest.json");
+        std::fs::write(&artifact, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        let drawing = paper_control::DrawingTransition {
+            artifact,
+            colours: paper_control::DrawingColours::default(),
+            ink: DrawingInk::Rainbow,
+        };
+        Self { _directory: directory, drawing, source, photo }
+    }
+}
+
+struct Inking {
+    renderer: Renderer,
+    size: (u32, u32),
+}
+
+impl Inking {
+    fn frame(
+        &mut self,
+        photo: &image::RgbaImage,
+        uv: [f32; 4],
+        drawn: Option<(&super::DrawingTexture, f32)>,
+    ) -> image::RgbaImage {
+        let (width, height) = self.size;
+        let texture = self
+            .renderer
+            .create_scene_texture(photo.width(), photo.height(), photo.as_raw())
+            .unwrap();
+        let mut export = self.renderer.create_export_image_opts(width, height, false).unwrap();
+        let target = self.renderer.create_export_target(&export, width, height).unwrap();
+        let shown = Src::Rgba(texture.view);
+        match drawn {
+            Some((drawing, progress)) => self.renderer.render_effect_to(
+                &target,
+                &mut export,
+                &shown,
+                uv,
+                &drawing.source(texture.view),
+                uv,
+                progress,
+                paper_shaders::effect_index(paper_shaders::DRAWING_SHADER).unwrap(),
+            ),
+            None => self.renderer.render_to(&target, &mut export, &shown, uv),
+        }
+        .unwrap();
+        self.renderer.wait_render().unwrap();
+        let frame =
+            super::super::dmabuf_helpers::read_rgba_export(&mut self.renderer, &export, self.size)
+                .unwrap();
+        self.renderer.destroy_scene_texture(texture);
+        frame
+    }
+}
+
+#[test]
+#[ignore = "requires a Vulkan device"]
+fn ink_follows_photo() {
+    const MATCH: f64 = 3.0;
+    const WHOLE: [f32; 4] = [1.0, 1.0, 0.0, 0.0];
+    let shared = crate::shared::ScopedDevice::new();
+    for mode in paper_geom::FillMode::ALL {
+        for (output, shape) in
+            [((480, 270), (270, 480)), ((270, 480), (480, 270)), ((480, 270), (480, 270))]
+        {
+            let inked = Inked::prepare(shape);
+            let mut inking = Inking {
+                renderer: crate::shared::renderer(&shared, output.0, output.1).unwrap(),
+                size: output,
+            };
+            inking.renderer.ensure_scene_pool(4).unwrap();
+            let placed =
+                paper_geom::View { wrap: false, ..paper_geom::View::placed(shape, output, mode) };
+            let shown = inking.frame(&inked.photo, placed.uv, None);
+            let photo = inked.source.with_extension("ppm");
+            let note = placed.to_string();
+            paper_runtime::snapshot::write_rgba(&photo, output, &shown, Some(&note)).unwrap();
+            let duration = std::time::Duration::from_secs_f32(FIXTURE_SECONDS);
+            let [whole, held] = [&inked.source, &photo].map(|path| {
+                super::load(&mut inking.renderer, &inked.drawing, [&inked.source, path], duration)
+                    .unwrap()
+            });
+            for progress in [0.5, 0.8] {
+                let expected = inking.frame(&inked.photo, placed.uv, Some((&whole, progress)));
+                let framed = inking.frame(&shown, WHOLE, Some((&held, progress)));
+                let total: u64 = expected
+                    .iter()
+                    .zip(framed.iter())
+                    .map(|(&want, &got)| u64::from(want.abs_diff(got)))
+                    .sum();
+                let error = total as f64 / expected.as_raw().len() as f64;
+                println!("{mode:?} {output:?} {shape:?} {progress} {error:.2}");
+                assert!(error < MATCH, "{mode:?} {output:?} {progress} {error}");
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires a Vulkan device"]
+fn ink_stops_outside() {
+    const OUTPUT: (u32, u32) = (480, 270);
+    const SIDE: u32 = 270;
+    const SLOP: u8 = 2;
+    const WHOLE: [f32; 4] = [1.0, 1.0, 0.0, 0.0];
+    let shared = crate::shared::ScopedDevice::new();
+    let inked = Inked::prepare((SIDE, SIDE));
+    let mut inking = Inking {
+        renderer: crate::shared::renderer(&shared, OUTPUT.0, OUTPUT.1).unwrap(),
+        size: OUTPUT,
+    };
+    inking.renderer.ensure_scene_pool(4).unwrap();
+    let shown = image::RgbaImage::new(OUTPUT.0, OUTPUT.1);
+    let aspect = Some(OUTPUT.0 as f32 / OUTPUT.1 as f32);
+    let note = paper_geom::View { aspect, ..paper_geom::View::default() }.to_string();
+    let photo = inked.source.with_extension("ppm");
+    paper_runtime::snapshot::write_rgba(&photo, OUTPUT, &shown, Some(&note)).unwrap();
+    let duration = std::time::Duration::from_secs_f32(FIXTURE_SECONDS);
+    let drawn =
+        super::load(&mut inking.renderer, &inked.drawing, [&inked.source, &photo], duration)
+            .unwrap();
+    let frame = inking.frame(&shown, WHOLE, Some((&drawn, 0.5)));
+    let bar = (OUTPUT.0 - SIDE) / 2;
+    for (x, y, pixel) in frame.enumerate_pixels() {
+        if x < bar - 1 || x > bar + SIDE {
+            let paper = pixel.0.iter().zip(paper_control::DRAWING_PAPER);
+            for (&value, expected) in paper {
+                assert!(value.abs_diff(expected) <= SLOP, "{x},{y} {pixel:?}");
+            }
+        }
+    }
 }

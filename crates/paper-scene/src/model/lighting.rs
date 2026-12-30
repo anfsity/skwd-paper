@@ -293,10 +293,10 @@ fn transform(
             && let Some(pose) = attachments.get(&(parent.as_str(), name))
         {
             let affine = pose.affine;
-            let attachment = [
+            let attachment = pose.spatial.unwrap_or([
                 affine.a, affine.b, 0.0, 0.0, affine.c, affine.d, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0,
                 affine.x, affine.y, pose.depth, 1.0,
-            ];
+            ]);
             matrix = mat4_mul(&matrix, &attachment);
         }
         let (x, y, z) = vec3(node.get(ORIGIN_FIELD), props).unwrap_or_default();

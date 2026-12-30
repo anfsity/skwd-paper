@@ -104,6 +104,38 @@ fn blur_small_untouched() {
     let _ = std::fs::remove_file(path);
 }
 
+fn png_chunk(png: &mut Vec<u8>, kind: &[u8], data: &[u8]) {
+    let body = [kind, data].concat();
+    let mut crc = u32::MAX;
+    for byte in &body {
+        crc ^= u32::from(*byte);
+        for _ in 0..8 {
+            crc = if crc & 1 == 1 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+        }
+    }
+    png.extend((data.len() as u32).to_be_bytes());
+    png.extend(body);
+    png.extend((!crc).to_be_bytes());
+}
+
+fn png_header(width: u32, height: u32) -> Vec<u8> {
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    let header = [&width.to_be_bytes()[..], &height.to_be_bytes(), &[8, 6, 0, 0, 0]].concat();
+    png_chunk(&mut png, b"IHDR", &header);
+    png_chunk(&mut png, b"IDAT", &[]);
+    png_chunk(&mut png, b"IEND", &[]);
+    png
+}
+
+#[test]
+fn decode_over_limit_err() {
+    let path = std::env::temp_dir().join(format!("skwd-still-img-{}-huge.png", std::process::id()));
+    std::fs::write(&path, png_header(20_000, 20_000)).unwrap();
+    let error = decode_image(path.to_str().unwrap(), 0.0, 0).unwrap_err();
+    assert!(format!("{error:#}").contains("limit"), "{error:#}");
+    let _ = std::fs::remove_file(path);
+}
+
 #[test]
 fn decode_missing_err() {
     assert!(decode_image("/nonexistent/skwd-test.png", 0.0, 0).is_err());

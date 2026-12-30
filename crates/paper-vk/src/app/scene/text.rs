@@ -1,61 +1,112 @@
 use super::{FxTargetId, FxTargetStorage, Group, RGBA_CHANNELS, vk};
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 
-type TextTarget = (Option<FxTargetId>, (u32, u32), bool, ash::vk::Format, [f32; RGBA_CHANNELS]);
+type ChainTarget = (Option<FxTargetId>, (u32, u32), bool, ash::vk::Format, [f32; RGBA_CHANNELS]);
+
+#[derive(Clone, Copy)]
+struct ChainExtent {
+    size: (u32, u32),
+    image: [f32; 2],
+    uv: [f32; 4],
+}
 
 impl Group {
-    fn text_effect_plan(
+    fn chain_resize_plan(
         &self,
-        layer: usize,
+        index: usize,
         size: (u32, u32),
         mirror: bool,
-    ) -> Result<Option<(usize, Vec<TextTarget>)>> {
-        let chains = if mirror { &self.mirror_fx } else { &self.fx };
-        let Some(index) =
-            chains.iter().position(|fx| fx.quad == layer && fx.text_backdrop.is_some())
-        else {
-            return Ok(None);
-        };
-        let fx = &chains[index];
+    ) -> Result<Option<Vec<ChainTarget>>> {
+        let fx = if mirror { &self.mirror_fx[index] } else { &self.fx[index] };
         if fx.sampled_targets.is_empty() && fx.owner.iter().all(|owner| !fx.effects[*owner].visible)
         {
             return Ok(None);
         }
-        let current = fx.ping.get(&self.fx_pool).extent;
-        if (current.width, current.height) == size {
+        if fx.ping.shape().context("effect target released")?.0 == size {
             return Ok(None);
         }
-        ensure!(fx.fbo_specs.len() == fx.fbos.len(), "text effect target specifications missing");
+        ensure!(fx.fbo_specs.len() == fx.fbos.len(), "effect target specifications missing");
         let mut specs = Vec::new();
-        for id in fx.target_ids() {
-            let target = fx.target(id, &self.fx_pool);
-            let (extent, clear) = match id {
-                FxTargetId::Fbo(slot) => {
-                    (fx.fbo_specs[slot].extent(size), fx.fbo_specs[slot].clear)
-                }
-                FxTargetId::Ping | FxTargetId::Pong => (size, [0.0; RGBA_CHANNELS]),
+        for id in fx.target_ids().map(Some).chain(fx.crop.as_ref().map(|_| None)) {
+            let storage =
+                id.map_or_else(|| fx.crop.as_ref().expect("crop"), |id| fx.target_storage(id));
+            let Some((_, repeat, format)) = storage.shape().filter(|_| storage.pooled().is_none())
+            else {
+                continue;
             };
-            specs.push((Some(id), extent, target.repeat, target.format, clear));
+            let clear = match id {
+                Some(FxTargetId::Fbo(slot)) => fx.fbo_specs[slot].clear,
+                _ => [0.0; RGBA_CHANNELS],
+            };
+            specs.push((id, fx.chain_extent(id, size), repeat, format, clear));
         }
-        if let Some(crop) = &fx.crop {
-            let target = crop.get(&self.fx_pool);
-            specs.push((None, size, target.repeat, target.format, [0.0; RGBA_CHANNELS]));
-        }
-        Ok(Some((index, specs)))
+        Ok(Some(specs))
     }
 
-    pub(super) fn resize_text_effect(&mut self, layer: usize, size: (u32, u32)) -> Result<()> {
-        self.resize_text_chain(layer, size, false)?;
-        if let Err(error) = self.resize_text_chain(layer, size, true) {
-            tracing::warn!("skwd-wall-vk: reflected text effect dropped: {error:#}");
-            self.drop_twin(layer);
+    pub(super) fn resize_text_effect(
+        &mut self,
+        layer: usize,
+        size: (u32, u32),
+        image: [f32; 2],
+    ) -> Result<()> {
+        let inset = paper_scene::model::IMAGE_UV_INSET;
+        let (u, v) = (inset / size.0 as f32, inset / size.1 as f32);
+        let extent = ChainExtent { size, image, uv: [u, v, 1.0 - u, 1.0 - v] };
+        let text = |chains: &[super::LayerFx]| {
+            chains.iter().position(|fx| fx.quad == layer && fx.text_backdrop.is_some())
+        };
+        if let Some(index) = text(&self.fx)
+            && self.resize_chain(index, extent, false)?
+        {
+            self.fx[index].base_quad.uv = [0.0, 0.0, 1.0, 1.0];
+        }
+        let Some(index) = text(&self.mirror_fx) else { return Ok(()) };
+        match self.resize_chain(index, extent, true) {
+            Ok(resized) => {
+                if resized {
+                    self.mirror_fx[index].base_quad.uv = [0.0, 0.0, 1.0, 1.0];
+                }
+            }
+            Err(error) => {
+                tracing::warn!("skwd-wall-vk: reflected text effect dropped: {error:#}");
+                self.drop_twin(layer);
+            }
         }
         Ok(())
     }
 
-    fn resize_text_chain(&mut self, layer: usize, size: (u32, u32), mirror: bool) -> Result<()> {
-        let Some((index, specs)) = self.text_effect_plan(layer, size, mirror)? else {
+    pub(super) fn resize_text_composite(
+        &mut self,
+        slot: usize,
+        composite: paper_scene::text::Composite,
+        texture: (u32, u32),
+    ) -> Result<()> {
+        let Some(live) =
+            self.passive_live_targets.iter().position(|(_, quad)| quad.texture == slot)
+        else {
             return Ok(());
+        };
+        let index = self.passive_live_targets[live].0;
+        self.passive_live_targets[live].1.rect = super::text_rect(composite, texture);
+        let old = &self.passive_scene_targets[index];
+        let [width, height] = composite.size;
+        if (old.extent.width, old.extent.height) == (width, height) {
+            return Ok(());
+        }
+        let format = self.renderer.scene_format();
+        let target = self.renderer.create_scene_target_fmt(width, height, old.repeat, format)?;
+        if let Some(base) = self.base_scene_targets.iter_mut().find(|base| base.view == old.view) {
+            (base.view, base.sampler, base.extent) = (target.view, target.sampler, target.extent);
+        }
+        let old = std::mem::replace(&mut self.passive_scene_targets[index], target);
+        self.renderer.destroy_scene_target(old);
+        Ok(())
+    }
+
+    fn resize_chain(&mut self, index: usize, extent: ChainExtent, mirror: bool) -> Result<bool> {
+        let ChainExtent { size, image, uv } = extent;
+        let Some(specs) = self.chain_resize_plan(index, size, mirror)? else {
+            return Ok(false);
         };
         let mut targets = Vec::new();
         let built = (|| -> Result<vk::QuadBuffer> {
@@ -70,13 +121,7 @@ impl Group {
                     &[],
                 )?;
             }
-            let inset = paper_scene::model::IMAGE_UV_INSET;
-            let (u, v) = (inset / size.0 as f32, inset / size.1 as f32);
-            self.renderer.create_quad_buffer(
-                size,
-                [u, v, 1.0 - u, 1.0 - v],
-                (size.0 as f32, size.1 as f32),
-            )
+            self.renderer.create_quad_buffer(size, uv, (image[0], image[1]))
         })();
         let vertices = match built {
             Ok(vertices) => vertices,
@@ -93,7 +138,7 @@ impl Group {
         for (id, target) in targets {
             let storage = match id {
                 Some(id) => fx.target_storage_mut(id),
-                None => fx.crop.as_mut().expect("existing text effect crop"),
+                None => fx.crop.as_mut().expect("existing effect crop"),
             };
             if let FxTargetStorage::Owned(old) =
                 std::mem::replace(storage, FxTargetStorage::Owned(target))
@@ -104,7 +149,6 @@ impl Group {
         let old_vertices = fx.verts.replace(vertices);
         let rect = [size.0 as f32 * 0.5, size.1 as f32 * 0.5, size.0 as f32, size.1 as f32];
         fx.base_quad.rect = rect;
-        fx.base_quad.uv = [0.0, 0.0, 1.0, 1.0];
         if let Some(backdrop) = &mut fx.text_backdrop {
             backdrop.rect = rect;
         }
@@ -118,13 +162,15 @@ impl Group {
         fx.presentation_inputs.clear();
         fx.output = None;
         fx.reset_targets = true;
-        self.renderer.point_slot_at(&self.textures[fx.slot], fx.pong.get(&self.fx_pool).view);
+        if let Some(pong) = fx.pong.owned() {
+            self.renderer.point_slot_at(&self.textures[fx.slot], pong.view);
+        }
         for target in old_targets {
             self.renderer.destroy_scene_target(target);
         }
         if let Some(vertices) = old_vertices {
             self.renderer.destroy_quad_buffer(vertices);
         }
-        Ok(())
+        Ok(true)
     }
 }

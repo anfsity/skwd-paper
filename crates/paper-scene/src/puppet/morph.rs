@@ -1,12 +1,13 @@
 use super::{FLOAT_BYTES, MORPH_STRIDE, cstring, find, le_f32, read_f32, read_u16, read_u32, take};
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, ensure};
 
 const SIGNATURE: &[u8] = b"MDMP0001\0";
 const MAX_SHAPES: usize = 1024;
+const MAX_PART_SHAPES: usize = 256;
 const SECTION_TERMINATOR: [u8; 1] = [0];
 const DELTA_AXES: usize = 3;
 const POSITION_COMPONENTS: usize = 4;
-const NORMAL_DELTAS: u32 = 1 << 10;
+pub(crate) const NORMAL_DELTAS: u32 = 1 << 10;
 const TANGENT_DELTAS: u32 = 1 << 11;
 const ALPHA_DELTAS: u32 = 1 << 12;
 const MODIFIERS: u32 = 1 << 13;
@@ -63,18 +64,45 @@ pub struct Track {
     pub samples: Vec<f32>,
 }
 
-pub(super) fn closes_file(bytes: &[u8], start: usize) -> bool {
-    if !bytes.get(start..).is_some_and(|tail| tail.starts_with(SIGNATURE)) {
-        return false;
+pub(super) fn parts(
+    bytes: &[u8],
+    start: usize,
+    parts: &[crate::model::mesh::Part],
+) -> Result<Vec<String>> {
+    let mut at = start;
+    ensure!(
+        take(bytes, &mut at, SIGNATURE.len())? == SIGNATURE,
+        "skeletal mesh extension unsupported"
+    );
+    let end = read_u32(bytes, &mut at)? as usize;
+    ensure!(
+        end >= at && bytes.get(end..) == Some(&SECTION_TERMINATOR),
+        "puppet morph section bounds"
+    );
+    let section = &bytes[..end];
+    let mut names = Vec::new();
+    for part in parts {
+        let shapes = usize::from(read_u16(section, &mut at)?);
+        ensure!(shapes <= MAX_PART_SHAPES, "puppet morph shape count invalid");
+        if shapes == 0 {
+            continue;
+        }
+        let scale = read_f32(section, &mut at)?;
+        let samples = read_u32(section, &mut at)? as usize;
+        ensure!(
+            scale.is_finite() && scale > 0.0 && samples == part.vertices.len(),
+            "puppet morph dimensions invalid"
+        );
+        let mut samples = samples;
+        for _ in 0..shapes {
+            let shape = shape(section, &mut at, &mut samples, part.flags)?;
+            if !names.contains(&shape.name) {
+                names.push(shape.name);
+            }
+        }
     }
-    let body = start + SIGNATURE.len();
-    le_section_end(bytes, body)
-        .is_some_and(|end| end >= body && bytes.get(end..) == Some(&SECTION_TERMINATOR))
-}
-
-fn le_section_end(bytes: &[u8], at: usize) -> Option<usize> {
-    let word = bytes.get(at..at + size_of::<u32>())?;
-    Some(u32::from_le_bytes(word.try_into().ok()?) as usize)
+    ensure!(at == end, "puppet morph trailing data");
+    Ok(names)
 }
 
 pub(super) fn parse(
@@ -107,13 +135,17 @@ pub(super) fn parse(
         return Err(anyhow!("puppet morph shape count invalid"));
     }
     let scale = read_f32(bytes, &mut at)?;
-    let samples = read_u32(bytes, &mut at)? as usize;
-    if !scale.is_finite() || scale <= 0.0 || samples > count || stride != MORPH_STRIDE {
+    let mut samples = read_u32(bytes, &mut at)? as usize;
+    if !scale.is_finite() || scale <= 0.0 || stride != MORPH_STRIDE {
         return Err(anyhow!("puppet morph dimensions invalid"));
     }
     let mut out = Vec::with_capacity(shapes);
     for _ in 0..shapes {
-        out.push(shape(bytes, &mut at, samples, flags)?);
+        out.push(shape(bytes, &mut at, &mut samples, flags)?);
+    }
+    for shape in &mut out {
+        shape.deltas.truncate(samples);
+        shape.alpha.truncate(samples);
     }
     for _ in 1..meshes {
         if read_u16(bytes, &mut at)? != 0 {
@@ -136,9 +168,12 @@ pub(super) fn parse(
     Ok(Some(Morph { scale, samples, indices, shapes: out }))
 }
 
-fn shape(bytes: &[u8], at: &mut usize, samples: usize, flags: u32) -> Result<Shape> {
+fn shape(bytes: &[u8], at: &mut usize, samples: &mut usize, flags: u32) -> Result<Shape> {
     let id = u64::from_le_bytes(take(bytes, at, size_of::<u64>())?.try_into()?);
     let name = cstring(bytes, at)?.to_owned();
+    let stored = read_u32(bytes, &mut at.clone())? as usize;
+    *samples = (*samples).min(stored / (DELTA_AXES * size_of::<i16>()));
+    let samples = *samples;
     let deltas = packed(bytes, at, samples * DELTA_AXES)?
         .chunks_exact(DELTA_AXES)
         .map(|delta| [delta[0], delta[1], delta[2]])
@@ -177,7 +212,7 @@ fn packed(bytes: &[u8], at: &mut usize, count: usize) -> Result<Vec<i16>> {
 pub(super) fn clip(
     bytes: &[u8],
     at: &mut usize,
-    duration: u32,
+    samples: usize,
     meshes: usize,
 ) -> Result<Option<Clip>> {
     if take(bytes, at, 1)? == [0] {
@@ -193,10 +228,9 @@ pub(super) fn clip(
     }
     let scale = read_f32(bytes, at)?;
     let count = usize::from(read_u16(bytes, at)?);
-    let samples = (duration as usize)
-        .checked_add(1)
-        .filter(|samples| samples.saturating_mul(count) <= MAX_TRACK_SAMPLES)
-        .ok_or_else(|| anyhow!("puppet morph track samples exceed limit"))?;
+    if samples.saturating_mul(count) > MAX_TRACK_SAMPLES {
+        return Err(anyhow!("puppet morph track samples exceed limit"));
+    }
     if !scale.is_finite() || count > MAX_SHAPES {
         return Err(anyhow!("puppet morph clip invalid"));
     }

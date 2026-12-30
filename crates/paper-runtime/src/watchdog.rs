@@ -19,6 +19,7 @@ pub fn start(limit_mb: u64, check_interval_secs: u64) {
             if argv.len() > 1 {
                 cmd.args(&argv[1..]);
             }
+            paper_log::flush();
             let err = cmd.exec();
             tracing::error!(?err, "exec failed");
             std::process::exit(1);

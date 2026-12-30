@@ -2,6 +2,7 @@ pub mod alpha;
 mod bind;
 pub mod channels;
 pub mod draw_order;
+pub mod ik;
 pub mod masks;
 pub mod morph;
 mod pose;
@@ -16,7 +17,7 @@ pub use regions::{Region, assign_regions};
 
 use crate::affine::Affine;
 use crate::matrix::Mat4;
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, ensure};
 
 const MAGIC_13: &[u8; 8] = b"MDLV0013";
 const MAGIC_14: &[u8; 8] = b"MDLV0014";
@@ -36,6 +37,7 @@ const ANIMATION_3: &str = "MDLA0003";
 const ANIMATION_4: &str = "MDLA0004";
 const ANIMATION_5: &str = "MDLA0005";
 const ANIMATION_6: &str = "MDLA0006";
+const ANIMATION_7: &str = "MDLA0007";
 const MIRROR_MODE: &str = "mirror";
 const INFLUENCES: usize = 4;
 const VECTOR_AXES: usize = 3;
@@ -56,11 +58,21 @@ const VERTEX_BONES: usize = 40;
 const VERTEX_WEIGHTS: usize = 56;
 const VERTEX_UV: usize = 72;
 const STILL_VERTEX_UV: usize = 40;
+const OLD_STILL_STRIDE: usize = crate::model::mesh::POSITION_UV_FLOATS * FLOAT_BYTES;
+const OLD_STILL_UV: usize = size_of::<[f32; VECTOR_AXES]>();
 const FLOAT_BYTES: usize = size_of::<f32>();
 const TRIANGLE_BYTES: usize = 3 * size_of::<u16>();
 const ANIMATION_TRAILER_BYTES: usize = 6 * size_of::<u32>();
 const MAX_EVENTS: usize = 1024;
-const AUTHORED_CLIP: u32 = 0x401;
+const RANGED_CLIP: u32 = 0x1;
+const LOOPED_CLIP: u32 = 0x4;
+const OPEN_CLIP: u32 = 0x8;
+const BAKED_CLIP: u32 = 0x400;
+const UNSUPPORTED_CLIP: u32 = 0x1_4000;
+const BONE_CLIP: u32 = 0x1_f800;
+const WHOLE_SKELETON: i32 = -1;
+const ANIMATION_LISTS: usize = 3;
+const MAX_CLIPS: usize = 1024;
 const MESH_FLAGS_AT: usize = 9 + 3 * size_of::<u32>();
 const MAGIC_19: &[u8; 8] = b"MDLV0019";
 const MAGIC_21: &[u8; 8] = b"MDLV0021";
@@ -83,7 +95,6 @@ const MAX_ANIMATION_SAMPLES: usize = 1_000_000;
 const ATTACHMENT_MAGIC: &str = "MDAT0001";
 const ATTACHMENT_MATRIX_FLOATS: usize = 16;
 const TRANSFORM_BYTES: usize = 36;
-const TRACK_HEADER_BYTES: usize = 8;
 const BIND_RECONSTRUCTION_TOLERANCE: f32 = 0.0001;
 const BIND_SHEAR_TOLERANCE: f32 = 0.001;
 const GIMBAL_COSINE: f32 = 0.001;
@@ -113,12 +124,29 @@ pub struct Mesh {
     pub draw_order: Option<draw_order::Layout>,
     pub masks: masks::Masks,
     pub skipped_constraints: usize,
-    pub skipped_morphs: bool,
+    pub skinned_shapes: Vec<String>,
     pub skipped_draw_order: bool,
     pub springs: Vec<spring::Definition>,
+    pub ik: Option<ik::Rig>,
     spatial: bool,
     bind_inverse: Vec<Option<Affine>>,
     native_bind_inverse: Vec<Option<Mat4>>,
+}
+
+impl Mesh {
+    pub fn simulated(&self) -> bool {
+        !self.springs.is_empty() || self.ik.is_some()
+    }
+
+    pub fn is_still(&self) -> bool {
+        self.animations.is_empty()
+            && matches!(self.bones.as_slice(), [bone] if bone.parent.is_none() && bone.raw_bind == crate::matrix::IDENTITY)
+    }
+
+    pub fn morphs_driven(&self, scripted: bool) -> bool {
+        !self.skinned_shapes.is_empty()
+            && (scripted || self.animations.iter().any(|clip| clip.morph.is_some()))
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -186,6 +214,8 @@ pub struct Animation {
     pub duration: u32,
     pub mirror: bool,
     pub tracks: Vec<Vec<Transform>>,
+    pub handles: Vec<Vec<Transform>>,
+    pub weights: Vec<Vec<f32>>,
     spatial: bool,
     pub disabled: Option<Vec<bool>>,
     pub events: Vec<AnimationEvent>,
@@ -197,6 +227,9 @@ pub struct Animation {
 
 impl Animation {
     fn sample_frame(&self, seconds: f32) -> (usize, usize, f32) {
+        if self.duration == 0 {
+            return (0, 0, 0.0);
+        }
         let duration = self.duration as f32;
         let mut frame =
             (seconds * self.fps).rem_euclid(if self.mirror { duration * 2.0 } else { duration });
@@ -242,8 +275,7 @@ pub fn parse(bytes: &[u8]) -> Result<Mesh> {
     }
     let old_mesh = OLD_MESH_VERSIONS.iter().any(|version| magic == *version);
     let (skeleton, start, vertex_bytes, index_bytes, stride) = if old_mesh {
-        let (skeleton, start, vertex_bytes, index_bytes) = locate_old(bytes, magic)?;
-        (Some(skeleton), start, vertex_bytes, index_bytes, OLD_VERTEX_STRIDE)
+        locate_old(bytes, magic)?
     } else {
         let skeleton = find(bytes, SKELETON_SIGNATURE_2)
             .or_else(|| find(bytes, SKELETON_SIGNATURE_3))
@@ -270,7 +302,7 @@ pub fn parse(bytes: &[u8]) -> Result<Mesh> {
     let texture_channels = channels::parse(bytes, indices_at + index_bytes, mesh_end)?;
     let meshes = if texture_channels.is_some() { 2 } else { 1 };
     let (mut mesh, draw_rest) = match skeleton {
-        Some(skeleton) => rig(bytes, skeleton, meshes, false)?,
+        Some(skeleton) => rig(bytes, skeleton, Layout::Planar(meshes))?,
         None => (still()?, Vec::new()),
     };
     if old_mesh
@@ -339,6 +371,11 @@ fn modern_vertices(bytes: &[u8], start: usize, length: usize, stride: usize) -> 
             out.extend_from_slice(&vertex[..STILL_VERTEX_UV]);
             out.extend_from_slice(&root);
             out.extend_from_slice(&vertex[STILL_VERTEX_UV..]);
+        } else if stride == OLD_STILL_STRIDE {
+            out.extend_from_slice(&vertex[..OLD_STILL_UV]);
+            out.extend_from_slice(&frame);
+            out.extend_from_slice(&root);
+            out.extend_from_slice(&vertex[OLD_STILL_UV..]);
         } else {
             out.extend_from_slice(&vertex[..OLD_VERTEX_BONES]);
             out.extend_from_slice(&frame);
@@ -355,16 +392,23 @@ fn still() -> Result<Mesh> {
         regions: Vec::new(),
         skipped_constraints: 0,
         springs: Vec::new(),
+        ik: None,
+        tracks: Tracks { bones: 1, attachments: 0, weights: 0 },
     };
     Ok(assemble(skeleton, Vec::new(), Vec::new()))
 }
 
-pub(crate) fn rig(
-    bytes: &[u8],
-    skeleton: usize,
-    meshes: usize,
-    spatial: bool,
-) -> Result<(Mesh, Vec<i32>)> {
+#[derive(Clone, Copy)]
+pub(crate) enum Layout<'a> {
+    Planar(usize),
+    Spatial(&'a [crate::model::mesh::Part]),
+}
+
+pub(crate) fn rig(bytes: &[u8], skeleton: usize, layout: Layout<'_>) -> Result<(Mesh, Vec<i32>)> {
+    let (meshes, spatial) = match layout {
+        Layout::Planar(meshes) => (meshes, false),
+        Layout::Spatial(parts) => (parts.len(), true),
+    };
     let old = bytes.get(..MAGIC_13.len()) == Some(MAGIC_13);
     let (mut skeleton, animation_at) = parse_bones(bytes, skeleton, spatial)?;
     let bones = &skeleton.bones;
@@ -400,32 +444,32 @@ pub(crate) fn rig(
             let supported = match Clips::of(version) {
                 Some(Clips::Bounds | Clips::DrawOrder) => true,
                 Some(Clips::Plain | Clips::Alpha | Clips::Morph) => !spatial,
+                Some(Clips::Records) => spatial,
                 Some(Clips::Legacy) | None => false,
             };
             if !supported {
                 return Err(anyhow!("unsupported modern puppet animation version"));
             }
         }
-        parse_animations(bytes, animation_at, bones.len(), meshes, spatial)?
+        parse_animations(bytes, animation_at, skeleton.tracks, meshes, spatial)?
     };
-    let mut morph_section = false;
-    if spatial {
+    let mut shapes = Vec::new();
+    if let Layout::Spatial(parts) = layout {
         let end = le_u32(bytes, animation_at + ANIMATION_6.len() + 1)
             .ok_or_else(|| anyhow!("skeletal animation end missing"))? as usize;
-        morph_section = morph::closes_file(bytes, end);
-        if !morph_section && bytes.get(end..) != Some(&[0]) {
-            return Err(anyhow!("skeletal mesh extension unsupported"));
+        if bytes.get(end..) != Some(&[0]) {
+            shapes = morph::parts(bytes, end, parts)?;
         }
     }
     let draw_rest = std::mem::take(&mut skeleton.draw_rest);
     let mut mesh = assemble(skeleton, attachments, animations);
-    mesh.skipped_morphs = morph_section;
+    mesh.skinned_shapes = shapes;
     mesh.spatial = spatial;
     Ok((mesh, draw_rest))
 }
 
 fn assemble(skeleton: Skeleton, attachments: Vec<Attachment>, animations: Vec<Animation>) -> Mesh {
-    let Skeleton { bones, regions, skipped_constraints, springs, .. } = skeleton;
+    let Skeleton { bones, regions, skipped_constraints, springs, ik, .. } = skeleton;
     let bind_inverse = world(bones.iter().map(|bone| bone.bind), &bones)
         .into_iter()
         .map(Affine::inverse)
@@ -440,8 +484,9 @@ fn assemble(skeleton: Skeleton, attachments: Vec<Attachment>, animations: Vec<An
         attachments,
         regions,
         skipped_constraints,
-        skipped_morphs: false,
+        skinned_shapes: Vec::new(),
         springs,
+        ik,
         morph: None,
         texture_channels: None,
         alpha: false,
@@ -454,13 +499,20 @@ fn assemble(skeleton: Skeleton, attachments: Vec<Attachment>, animations: Vec<An
     }
 }
 
-fn locate_old(bytes: &[u8], version: &[u8]) -> Result<(usize, usize, usize, usize)> {
+fn locate_old(bytes: &[u8], version: &[u8]) -> Result<(Option<usize>, usize, usize, usize, usize)> {
     if bytes.get(MAGIC_13.len()) != Some(&0) {
         return Err(anyhow!("unterminated old puppet header"));
     }
-    if header(bytes) != Some(OLD_MESH_HEADER) {
+    let header = header(bytes);
+    let still = header == Some(STILL_HEADER);
+    if header != Some(OLD_MESH_HEADER) && !still {
         return Err(anyhow!("unsupported old puppet mesh header"));
     }
+    let (format, stride) = if still {
+        (STILL_HEADER[0], OLD_STILL_STRIDE)
+    } else {
+        (OLD_MESH_HEADER[0], OLD_VERTEX_STRIDE)
+    };
     let mut at = OLD_MATERIAL_AT;
     cstring(bytes, &mut at)?;
     let mut start = at;
@@ -470,14 +522,14 @@ fn locate_old(bytes: &[u8], version: &[u8]) -> Result<(usize, usize, usize, usiz
     }
     if version == MAGIC_16 {
         start = at;
-        if read_u32(bytes, &mut at)? != OLD_MESH_HEADER[0] {
+        if read_u32(bytes, &mut at)? != format {
             return Err(anyhow!("unsupported old puppet vertex layout"));
         }
     }
     let vertex_bytes = read_u32(bytes, &mut at)? as usize;
     if vertex_bytes == 0
-        || !vertex_bytes.is_multiple_of(OLD_VERTEX_STRIDE)
-        || vertex_bytes / OLD_VERTEX_STRIDE > MAX_VERTICES
+        || !vertex_bytes.is_multiple_of(stride)
+        || vertex_bytes / stride > MAX_VERTICES
     {
         return Err(anyhow!("invalid old puppet vertex length"));
     }
@@ -490,11 +542,14 @@ fn locate_old(bytes: &[u8], version: &[u8]) -> Result<(usize, usize, usize, usiz
         return Err(anyhow!("invalid old puppet index length"));
     }
     take(bytes, &mut at, index_bytes)?;
+    if still {
+        return Ok((None, start, vertex_bytes, index_bytes, stride));
+    }
     let skeleton = if version == MAGIC_13 { OLD_SKELETON_SIGNATURE } else { SKELETON_SIGNATURE_2 };
     if !bytes.get(at..).is_some_and(|tail| tail.starts_with(skeleton)) {
         return Err(anyhow!("unsupported old puppet skeleton version"));
     }
-    Ok((at, start, vertex_bytes, index_bytes))
+    Ok((Some(at), start, vertex_bytes, index_bytes, stride))
 }
 
 fn parse_events(
@@ -511,10 +566,10 @@ fn parse_events(
     let mut events = Vec::with_capacity(count);
     for _ in 0..count {
         let field = read_u32(section, at)?;
-        if old && field != 0 {
-            return Err(anyhow!("unknown old puppet event field {field}"));
+        let payload: EventPayload = serde_json::from_str(cstring(section, at)?)?;
+        if old && f32::from_bits(field) != payload.frame as f32 {
+            return Err(anyhow!("old puppet event field {field} is not frame {}", payload.frame));
         }
-        let payload = serde_json::from_str(cstring(section, at)?)?;
         events.push(AnimationEvent { field, payload });
     }
     Ok(events)
@@ -572,13 +627,12 @@ fn parse_vertices(bytes: &[u8], start: usize, count: usize, stride: usize) -> Re
     let extra = if stride == MORPH_STRIDE { FLOAT_BYTES } else { 0 };
     let bones = if old { OLD_VERTEX_BONES } else { VERTEX_BONES + extra };
     let weights = if old { OLD_VERTEX_WEIGHTS } else { VERTEX_WEIGHTS + extra };
-    let still = stride == STILL_VERTEX_STRIDE;
-    let uv = if old {
-        OLD_VERTEX_UV
-    } else if still {
-        STILL_VERTEX_UV
-    } else {
-        VERTEX_UV + extra
+    let still = stride == STILL_VERTEX_STRIDE || stride == OLD_STILL_STRIDE;
+    let uv = match stride {
+        OLD_VERTEX_STRIDE => OLD_VERTEX_UV,
+        STILL_VERTEX_STRIDE => STILL_VERTEX_UV,
+        OLD_STILL_STRIDE => OLD_STILL_UV,
+        _ => VERTEX_UV + extra,
     };
     for index in 0..count {
         let at = start + index * stride;
@@ -613,6 +667,8 @@ struct Skeleton {
     regions: Vec<Region>,
     skipped_constraints: usize,
     springs: Vec<spring::Definition>,
+    ik: Option<ik::Rig>,
+    tracks: Tracks,
 }
 
 fn parse_bones(bytes: &[u8], start: usize, spatial: bool) -> Result<(Skeleton, usize)> {
@@ -630,6 +686,8 @@ fn parse_bones(bytes: &[u8], start: usize, spatial: bool) -> Result<(Skeleton, u
     let mut bones = Vec::with_capacity(count);
     let mut skipped_constraints = 0;
     let mut springs = Vec::new();
+    let mut joints = Vec::with_capacity(count);
+    let mut chained = Vec::with_capacity(count);
     for index in 0..count {
         let name = cstring(bytes, &mut at)?.to_owned();
         let flags = read_u32(bytes, &mut at)?;
@@ -645,7 +703,10 @@ fn parse_bones(bytes: &[u8], start: usize, spatial: bool) -> Result<(Skeleton, u
         for value in &mut matrix {
             *value = read_f32(bytes, &mut at)?;
         }
-        match spring::constraint(cstring(bytes, &mut at)?) {
+        let metadata = cstring(bytes, &mut at)?;
+        let constraint = spring::constraint(metadata);
+        let joint = ik::joint(metadata, matches!(constraint, spring::Constraint::Spring { .. }));
+        match constraint {
             spring::Constraint::Inactive => {}
             spring::Constraint::Spring { translation, rotation, gravity } => {
                 springs.push(spring::Definition {
@@ -657,6 +718,8 @@ fn parse_bones(bytes: &[u8], start: usize, spatial: bool) -> Result<(Skeleton, u
             }
             spring::Constraint::Unsupported => skipped_constraints += 1,
         }
+        joints.push(joint);
+        chained.push(flags & ik::CHAINED != 0);
         let parent = if parent == u32::MAX {
             None
         } else {
@@ -674,12 +737,22 @@ fn parse_bones(bytes: &[u8], start: usize, spatial: bool) -> Result<(Skeleton, u
     if magic == OLD_SKELETON && at != animation_at {
         return Err(anyhow!("unknown old skeleton tail"));
     }
-    let regions::Tail { regions, rest, draw_order: draw_rest } =
+    let regions::Tail { regions, rest, draw_order: draw_rest, handles, items, lengths, sets } =
         regions::parse(&bytes[at..animation_at], bones.len(), magic)?;
     for (bone, raw_rest) in bones.iter_mut().zip(rest) {
         bone.set_rest(raw_rest, spatial)?;
     }
-    Ok((Skeleton { draw_rest, bones, regions, skipped_constraints, springs }, animation_at))
+    let tracks = Tracks { bones: bones.len(), attachments: handles.len(), weights: items.len() };
+    let ik = if sets.is_empty() {
+        None
+    } else {
+        let parts = ik::Parts { handles, items, lengths, sets, joints, chained };
+        let (rig, unsupported) = ik::Rig::new(parts, &bones)?;
+        skipped_constraints += unsupported;
+        Some(rig)
+    };
+    let skeleton = Skeleton { draw_rest, bones, regions, skipped_constraints, springs, ik, tracks };
+    Ok((skeleton, animation_at))
 }
 
 fn parse_attachments(bytes: &[u8], start: usize, bones: usize) -> Result<(Vec<Attachment>, usize)> {
@@ -720,6 +793,7 @@ enum Clips {
     Morph,
     Bounds,
     DrawOrder,
+    Records,
 }
 
 impl Clips {
@@ -731,135 +805,260 @@ impl Clips {
             ANIMATION_4 => Some(Self::Morph),
             ANIMATION_5 => Some(Self::Bounds),
             ANIMATION_6 => Some(Self::DrawOrder),
+            ANIMATION_7 => Some(Self::Records),
             _ => None,
         }
     }
 }
 
+#[derive(Clone, Copy)]
+struct Tracks {
+    bones: usize,
+    attachments: usize,
+    weights: usize,
+}
+
+struct Section {
+    clips: Clips,
+    count: usize,
+    tracks: Tracks,
+    meshes: usize,
+    spatial: bool,
+}
+
+struct Range {
+    source: usize,
+    start: usize,
+    end: usize,
+}
+
 fn parse_animations(
     bytes: &[u8],
     start: usize,
-    bones: usize,
+    tracks: Tracks,
     meshes: usize,
     spatial: bool,
 ) -> Result<Vec<Animation>> {
     let mut at = start;
     let magic = cstring(bytes, &mut at)?;
     let clips = Clips::of(magic).ok_or_else(|| anyhow!("unsupported animation header {magic}"))?;
-    let old = clips == Clips::Legacy;
     let end = read_u32(bytes, &mut at)? as usize;
     let count = read_u32(bytes, &mut at)? as usize;
-    if count == 0 || count > 1024 || end > bytes.len() || end <= at {
+    if count == 0 || count > MAX_CLIPS || end > bytes.len() || end <= at {
         return Err(anyhow!("invalid puppet animation directory"));
     }
     let bytes = &bytes[..end];
+    let section = Section { clips, count, tracks, meshes, spatial };
     let mut out = Vec::with_capacity(count);
+    let mut ranges = Vec::with_capacity(count);
     let mut total_samples = 0_usize;
     for _ in 0..count {
-        let id = read_u32(bytes, &mut at)?;
-        let flags = read_u32(bytes, &mut at)?;
-        if old && flags != 0 {
-            return Err(anyhow!("unknown old puppet animation flags {flags}"));
+        let (animation, range) = parse_clip(bytes, &mut at, &section, &mut total_samples)?;
+        out.push(animation);
+        ranges.push(range);
+    }
+    if clips == Clips::Records {
+        for _ in 0..ANIMATION_LISTS {
+            ensure!(read_u32(bytes, &mut at)? == 0, "puppet animation lists unsupported");
         }
-        let name = cstring(bytes, &mut at)?.to_owned();
-        let mode = cstring(bytes, &mut at)?;
-        let fps = read_f32(bytes, &mut at)?;
-        let duration = read_u32(bytes, &mut at)?;
-        let field = read_u32(bytes, &mut at)?;
-        if old && field != 0 {
-            return Err(anyhow!("unknown old puppet animation field {field}"));
-        }
-        let track_count = read_u32(bytes, &mut at)? as usize;
-        if !fps.is_finite() || fps <= 0.0 || duration == 0 || track_count != bones {
-            return Err(anyhow!("invalid puppet animation {id}"));
-        }
-        let mut tracks = Vec::with_capacity(track_count);
-        let mut track_flags = Vec::with_capacity(track_count);
-        let mut disabled = old.then(|| Vec::with_capacity(track_count));
-        for _ in 0..track_count {
-            let flag = read_u32(bytes, &mut at)?;
-            track_flags.push(flag);
-            if let Some(disabled) = &mut disabled {
-                if flag > 1 {
-                    return Err(anyhow!("unknown old puppet track flag {flag}"));
-                }
-                disabled.push(flag != 0);
-            }
-            let track_bytes = read_u32(bytes, &mut at)? as usize;
-            let samples = usize::try_from(duration)?
-                .checked_add(1)
-                .ok_or_else(|| anyhow!("puppet animation {id} sample count overflows"))?;
-            total_samples = total_samples
-                .checked_add(samples)
-                .filter(|total| *total <= MAX_ANIMATION_SAMPLES)
-                .ok_or_else(|| {
-                    anyhow!("puppet animations exceed {MAX_ANIMATION_SAMPLES} samples")
-                })?;
-            if samples.checked_mul(TRANSFORM_BYTES) != Some(track_bytes) {
-                return Err(anyhow!("invalid puppet animation track size {track_bytes}"));
-            }
-            let mut track = Vec::with_capacity(samples);
-            for _ in 0..samples {
-                track.push(read_transform(bytes, &mut at)?);
-            }
-            tracks.push(track);
-        }
-        if !matches!(clips, Clips::Legacy | Clips::Plain) {
-            skip_stale_tracks(bytes, &mut at, duration)?;
-        }
-        let (morph, channels, alpha, draw_order) =
-            parse_channels(bytes, &mut at, duration, clips, meshes, &track_flags, spatial)?;
-        if field == AUTHORED_CLIP {
-            authored_tail(bytes, &mut at, duration)?;
-        }
-        let events = parse_events(bytes, &mut at, end, old)?;
-        let spatial = tracks
-            .iter()
-            .flatten()
-            .any(|sample| sample.rotation[0] != 0.0 || sample.rotation[1] != 0.0);
-        out.push(Animation {
-            id,
-            name,
-            fps,
-            duration,
-            mirror: mode == MIRROR_MODE,
-            tracks,
-            spatial,
-            disabled,
-            events,
-            morph,
-            channels,
-            alpha,
-            draw_order,
-        });
     }
     let remaining = end.saturating_sub(at);
     let padding = take(bytes, &mut at, remaining)?;
     if at != end || padding.iter().any(|byte| *byte != 0) {
         return Err(anyhow!("puppet animation section has trailing data"));
     }
+    resolve_ranges(&mut out, &ranges, tracks.bones)?;
     Ok(out)
 }
 
-fn skip_stale_tracks(bytes: &[u8], at: &mut usize, duration: u32) -> Result<()> {
-    let track_bytes = (duration as usize + 1) * TRANSFORM_BYTES;
-    while bytes
-        .get(*at + FLOAT_BYTES..*at + TRACK_HEADER_BYTES)
-        .is_some_and(|size| size == (track_bytes as u32).to_le_bytes())
-    {
-        take(bytes, at, TRACK_HEADER_BYTES + track_bytes)?;
+fn parse_clip(
+    bytes: &[u8],
+    at: &mut usize,
+    section: &Section,
+    total_samples: &mut usize,
+) -> Result<(Animation, Option<Range>)> {
+    let old = section.clips == Clips::Legacy;
+    let id = read_u32(bytes, at)?;
+    let flags = read_u32(bytes, at)?;
+    if old && flags != 0 {
+        return Err(anyhow!("unknown old puppet animation flags {flags}"));
     }
-    Ok(())
+    let name = cstring(bytes, at)?.to_owned();
+    let mode = cstring(bytes, at)?;
+    let fps = read_f32(bytes, at)?;
+    let duration = read_u32(bytes, at)?;
+    let mut field = read_u32(bytes, at)?;
+    if old && field != 0 {
+        return Err(anyhow!("unknown old puppet animation field {field}"));
+    }
+    if section.clips != Clips::Records {
+        field &= !(LOOPED_CLIP | OPEN_CLIP);
+    }
+    let ranged = field & RANGED_CLIP != 0;
+    if field & (UNSUPPORTED_CLIP | OPEN_CLIP) != 0 || (!ranged && field & BONE_CLIP != 0) {
+        return Err(anyhow!("puppet animation {id} field {field:#x} unsupported"));
+    }
+    if duration == u32::MAX {
+        return Err(anyhow!("puppet animation {id} samples overflow"));
+    }
+    let reference = field & (RANGED_CLIP | BAKED_CLIP) == RANGED_CLIP;
+    let samples = duration as usize + usize::from(field & LOOPED_CLIP == 0);
+    let track_count = read_u32(bytes, at)? as usize;
+    let expected = if reference { 0 } else { section.tracks.bones };
+    if !fps.is_finite()
+        || fps <= 0.0
+        || samples == 0
+        || (duration == 0 && !reference)
+        || track_count != expected
+    {
+        return Err(anyhow!("invalid puppet animation {id}"));
+    }
+    let mut tracks = Vec::with_capacity(track_count);
+    let mut track_flags = Vec::with_capacity(track_count);
+    let mut disabled = old.then(|| Vec::with_capacity(track_count));
+    for _ in 0..track_count {
+        let (flag, track) = transform_track(bytes, at, samples, total_samples)?;
+        track_flags.push(flag);
+        if let Some(disabled) = &mut disabled {
+            if flag > 1 {
+                return Err(anyhow!("unknown old puppet track flag {flag}"));
+            }
+            disabled.push(flag != 0);
+        }
+        tracks.push(track);
+    }
+    let mut handles = Vec::new();
+    let mut weights = Vec::new();
+    if !matches!(section.clips, Clips::Legacy | Clips::Plain) {
+        handles = (0..section.tracks.attachments)
+            .map(|_| transform_track(bytes, at, samples, total_samples).map(|(_, track)| track))
+            .collect::<Result<_>>()?;
+        weights = channels::tracks(bytes, at, samples, section.tracks.weights)?;
+    }
+    let (morph, channels, alpha, draw_order) =
+        parse_channels(bytes, at, samples, section, &track_flags)?;
+    let range = ranged.then(|| clip_range(bytes, at, duration, section.count)).transpose()?;
+    let events = parse_events(bytes, at, bytes.len(), old)?;
+    if section.clips == Clips::Records && read_u32(bytes, at)? != 0 {
+        return Err(anyhow!("puppet animation records unsupported"));
+    }
+    let mut animation = Animation {
+        id,
+        name,
+        fps,
+        duration,
+        mirror: mode == MIRROR_MODE,
+        spatial: turns(&tracks),
+        tracks,
+        handles,
+        weights,
+        disabled,
+        events,
+        morph,
+        channels,
+        alpha,
+        draw_order,
+    };
+    if field & LOOPED_CLIP != 0 {
+        close_loop(&mut animation);
+    }
+    Ok((animation, range.filter(|_| reference)))
 }
 
-fn authored_tail(bytes: &[u8], at: &mut usize, duration: u32) -> Result<()> {
-    read_u32(bytes, at)?;
-    let reserved = read_u16(bytes, at)?;
-    let length = read_u32(bytes, at)?;
-    let padding = read_u32(bytes, at)?;
-    let terminator = read_u32(bytes, at)?;
-    if reserved != 0 || length != duration || padding != 0 || terminator != u32::MAX {
-        return Err(anyhow!("unsupported authored puppet clip"));
+fn transform_track(
+    bytes: &[u8],
+    at: &mut usize,
+    samples: usize,
+    total_samples: &mut usize,
+) -> Result<(u32, Vec<Transform>)> {
+    let flag = read_u32(bytes, at)?;
+    let track_bytes = read_u32(bytes, at)? as usize;
+    *total_samples = total_samples
+        .checked_add(samples)
+        .filter(|total| *total <= MAX_ANIMATION_SAMPLES)
+        .ok_or_else(|| anyhow!("puppet animations exceed {MAX_ANIMATION_SAMPLES} samples"))?;
+    if samples.checked_mul(TRANSFORM_BYTES) != Some(track_bytes) {
+        return Err(anyhow!("invalid puppet animation track size {track_bytes}"));
+    }
+    let track = (0..samples).map(|_| read_transform(bytes, at)).collect::<Result<_>>()?;
+    Ok((flag, track))
+}
+
+fn turns(tracks: &[Vec<Transform>]) -> bool {
+    tracks.iter().flatten().any(|sample| sample.rotation[0] != 0.0 || sample.rotation[1] != 0.0)
+}
+
+fn close_loop(animation: &mut Animation) {
+    for track in animation.tracks.iter_mut().chain(&mut animation.handles) {
+        let mut closing = track[0];
+        let previous = track[track.len() - 1];
+        for (angle, previous) in closing.rotation.iter_mut().zip(previous.rotation) {
+            *angle += ((previous - *angle) / std::f32::consts::TAU).round() * std::f32::consts::TAU;
+        }
+        track.push(closing);
+    }
+    let scalars = animation
+        .channels
+        .tracks
+        .iter_mut()
+        .chain(animation.alpha.tracks.iter_mut().flatten())
+        .chain(animation.draw_order.tracks.iter_mut().flatten())
+        .chain(animation.weights.iter_mut())
+        .chain(
+            animation
+                .morph
+                .iter_mut()
+                .flat_map(|clip| clip.tracks.iter_mut().map(|track| &mut track.samples)),
+        );
+    for track in scalars {
+        track.push(track[0]);
+    }
+}
+
+fn clip_range(bytes: &[u8], at: &mut usize, duration: u32, clips: usize) -> Result<Range> {
+    let source = usize::from(read_u16(bytes, at)?);
+    let start = read_u32(bytes, at)?;
+    let end = read_u32(bytes, at)?;
+    let offset = read_u32(bytes, at)?;
+    let bone = read_u32(bytes, at)?.cast_signed();
+    if source >= clips
+        || end.checked_sub(start) != Some(duration)
+        || offset > duration
+        || bone != WHOLE_SKELETON
+    {
+        return Err(anyhow!("unsupported puppet clip range"));
+    }
+    Ok(Range { source, start: start as usize, end: end as usize })
+}
+
+fn resolve_ranges(clips: &mut [Animation], ranges: &[Option<Range>], bones: usize) -> Result<()> {
+    let resolved = ranges
+        .iter()
+        .map(|range| {
+            let Some(range) = range else { return Ok(None) };
+            let source = &clips[range.source];
+            if source.tracks.len() != bones
+                || range.end > source.duration as usize
+                || source.morph.is_some()
+                || !source.channels.tracks.is_empty()
+                || source.alpha.tracks.iter().chain(&source.draw_order.tracks).any(Option::is_some)
+            {
+                return Err(anyhow!("unsupported puppet clip reference"));
+            }
+            Ok(Some(
+                source
+                    .tracks
+                    .iter()
+                    .map(|track| track[range.start..=range.end].to_vec())
+                    .collect::<Vec<_>>(),
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    for (clip, tracks) in clips.iter_mut().zip(resolved) {
+        if let Some(tracks) = tracks {
+            clip.spatial = turns(&tracks);
+            clip.tracks = tracks;
+        }
     }
     Ok(())
 }
@@ -867,12 +1066,11 @@ fn authored_tail(bytes: &[u8], at: &mut usize, duration: u32) -> Result<()> {
 fn parse_channels(
     bytes: &[u8],
     at: &mut usize,
-    duration: u32,
-    clips: Clips,
-    meshes: usize,
+    samples: usize,
+    section: &Section,
     flags: &[u32],
-    spatial: bool,
 ) -> Result<(Option<morph::Clip>, channels::Clip, alpha::Clip, alpha::Clip)> {
+    let clips = section.clips;
     if matches!(clips, Clips::Legacy | Clips::Plain) {
         return Ok((
             None,
@@ -881,17 +1079,17 @@ fn parse_channels(
             alpha::Clip::default(),
         ));
     }
-    let channels = channels::clip(bytes, at, duration)?;
-    let alpha = alpha::clip(bytes, at, duration, flags)?;
+    let channels = channels::clip(bytes, at, samples)?;
+    let alpha = alpha::clip(bytes, at, samples, flags)?;
     if clips == Clips::Alpha {
         return Ok((None, channels, alpha, alpha::Clip::default()));
     }
-    let morph = morph::clip(bytes, at, duration, meshes)?;
+    let morph = morph::clip(bytes, at, samples, section.meshes)?;
     if clips == Clips::Morph {
         return Ok((morph, channels, alpha, alpha::Clip::default()));
     }
     let trailer = take(bytes, at, ANIMATION_TRAILER_BYTES)?;
-    if spatial {
+    if section.spatial {
         let bounds: Vec<_> = trailer
             .chunks_exact(FLOAT_BYTES)
             .map(|bytes| f32::from_le_bytes(bytes.try_into().expect("bound width")))
@@ -907,8 +1105,8 @@ fn parse_channels(
     } else if trailer.iter().any(|byte| *byte != 0) {
         return Err(anyhow!("puppet animation trailer unsupported"));
     }
-    let draw_order = if clips == Clips::DrawOrder {
-        alpha::clip(bytes, at, duration, flags)?
+    let draw_order = if matches!(clips, Clips::DrawOrder | Clips::Records) {
+        alpha::clip(bytes, at, samples, flags)?
     } else {
         alpha::Clip::default()
     };
@@ -1086,6 +1284,17 @@ fn palette_matrices(mesh: &Mesh, world: &[Mat4], palette: &mut Vec<Mat4>) -> Res
     Ok(())
 }
 
+pub(crate) fn edited_skin(reference: &Mat4, edited: &Mat4, skin: &Mat4) -> Result<Mat4> {
+    let inverse = crate::matrix::mat4_inverse(reference)
+        .ok_or_else(|| anyhow!("puppet reference pose singular"))?;
+    let matrix = crate::matrix::mat4_mul(&crate::matrix::mat4_mul(edited, &inverse), skin);
+    matrix
+        .iter()
+        .all(|value| value.is_finite())
+        .then_some(matrix)
+        .ok_or_else(|| anyhow!("puppet edited pose invalid"))
+}
+
 pub fn skin_edited(
     mesh: &Mesh,
     base: &Frame,
@@ -1105,16 +1314,7 @@ pub fn skin_edited(
         .zip(edited)
         .map(|((bone, reference), edited)| {
             let Some(bone) = bone else { return Ok(None) };
-            let inverse = crate::matrix::mat4_inverse(reference)
-                .ok_or_else(|| anyhow!("puppet reference pose singular"))?;
-            let delta = crate::matrix::mat4_mul(edited, &inverse);
-            let skin = bone.matrix();
-            let matrix = crate::matrix::mat4_mul(&delta, &skin);
-            matrix
-                .iter()
-                .all(|value| value.is_finite())
-                .then_some(Some(BonePose::Spatial(matrix)))
-                .ok_or_else(|| anyhow!("puppet edited pose invalid"))
+            Ok(Some(BonePose::Spatial(edited_skin(reference, edited, &bone.matrix())?)))
         })
         .collect::<Result<Vec<_>>>()?
         .into();
@@ -1140,6 +1340,10 @@ pub fn refresh_attachments(mesh: &Mesh, world: &[Mat4], pose: &mut Frame) {
 
 pub fn attachment_pose_world(mesh: &Mesh, world: &[Mat4], name: &str) -> Option<AttachmentPose> {
     let attachment = mesh.attachments.iter().find(|attachment| attachment.name == name)?;
+    attachment_world(attachment, world).map(|matrix| AttachmentPose::planar(&matrix))
+}
+
+pub fn attachment_world(attachment: &Attachment, world: &[Mat4]) -> Option<Mat4> {
     let bone = world.get(usize::from(attachment.bone))?;
     let local = crate::matrix::model_matrix(
         attachment.transform.translation,
@@ -1147,17 +1351,7 @@ pub fn attachment_pose_world(mesh: &Mesh, world: &[Mat4], name: &str) -> Option<
         attachment.transform.rotation,
     );
     let matrix = crate::matrix::mat4_mul(bone, &local);
-    matrix.iter().all(|value| value.is_finite()).then_some(AttachmentPose {
-        affine: Affine {
-            a: matrix[BIND_BASIS[0][0]],
-            b: matrix[BIND_BASIS[0][1]],
-            c: matrix[BIND_BASIS[1][0]],
-            d: matrix[BIND_BASIS[1][1]],
-            x: matrix[BIND_ORIGIN[0]],
-            y: matrix[BIND_ORIGIN[1]],
-        },
-        depth: matrix[BIND_ORIGIN[2]],
-    })
+    matrix.iter().all(|value| value.is_finite()).then_some(matrix)
 }
 
 pub fn sampled_world(
@@ -1247,7 +1441,6 @@ fn blend_world(
             .ok_or_else(|| anyhow!("puppet clip missing"))?;
         if !animation.fps.is_finite()
             || animation.fps <= 0.0
-            || animation.duration == 0
             || animation.tracks.len() != mesh.bones.len()
             || animation.tracks.iter().any(|track| track.len() != animation.duration as usize + 1)
         {
@@ -1257,7 +1450,7 @@ fn blend_world(
             if animation.disabled.as_ref().is_some_and(|mask| mask[index]) {
                 continue;
             }
-            let sampled = sample(animation, index, *seconds);
+            let sampled = sample(animation, &animation.tracks[index], *seconds);
             *local = if layer.additive {
                 add(*local, sampled, binds[index], layer.blend)
             } else {
@@ -1360,16 +1553,15 @@ pub fn skin_samples(mesh: &Mesh, samples: &[(AnimationLayer, f32)]) -> Frame {
         else {
             continue;
         };
-        let blend = layer.blend.clamp(0.0, 1.0);
         for (index, local) in locals.iter_mut().enumerate() {
             if animation.disabled.as_ref().is_some_and(|mask| mask[index]) {
                 continue;
             }
-            let sampled = sample(animation, index, *seconds);
+            let sampled = sample(animation, &animation.tracks[index], *seconds);
             *local = if layer.additive {
-                add(*local, sampled, mesh.bones[index].rest, blend)
+                add(*local, sampled, mesh.bones[index].rest, layer.blend)
             } else {
-                interpolate(*local, sampled, blend)
+                interpolate(*local, sampled, layer.blend)
             };
         }
     }
@@ -1389,7 +1581,11 @@ pub fn skin_samples(mesh: &Mesh, samples: &[(AnimationLayer, f32)]) -> Frame {
             .map(|attachment| {
                 let transform =
                     posed[usize::from(attachment.bone)].then(affine(attachment.transform));
-                AttachmentPose { affine: transform, depth: attachment.transform.translation[2] }
+                AttachmentPose {
+                    affine: transform,
+                    depth: attachment.transform.translation[2],
+                    spatial: None,
+                }
             })
             .collect(),
     }
@@ -1438,19 +1634,9 @@ fn skin_vertex(vertex: &Vertex, palette: &[Option<BonePose>]) -> [f32; 3] {
     out
 }
 
-fn sample(animation: &Animation, bone: usize, time: f32) -> Transform {
-    let duration = animation.duration as f32;
-    let mut frame = (time.max(0.0) * animation.fps).rem_euclid(if animation.mirror {
-        duration * 2.0
-    } else {
-        duration
-    });
-    if animation.mirror && frame > duration {
-        frame = duration * 2.0 - frame;
-    }
-    let first = frame.floor() as usize;
-    let second = (first + 1).min(animation.duration as usize);
-    interpolate(animation.tracks[bone][first], animation.tracks[bone][second], frame.fract())
+fn sample(animation: &Animation, track: &[Transform], time: f32) -> Transform {
+    let (first, second, amount) = animation.sample_frame(time.max(0.0));
+    interpolate(track[first], track[second], amount)
 }
 
 fn add(base: Transform, value: Transform, bind: Transform, blend: f32) -> Transform {
@@ -1549,11 +1735,41 @@ fn affine(transform: Transform) -> Affine {
 pub struct AttachmentPose {
     pub affine: Affine,
     pub depth: f32,
+    pub spatial: Option<Mat4>,
+}
+
+impl AttachmentPose {
+    fn planar(matrix: &Mat4) -> Self {
+        Self {
+            affine: Affine {
+                a: matrix[BIND_BASIS[0][0]],
+                b: matrix[BIND_BASIS[0][1]],
+                c: matrix[BIND_BASIS[1][0]],
+                d: matrix[BIND_BASIS[1][1]],
+                x: matrix[BIND_ORIGIN[0]],
+                y: matrix[BIND_ORIGIN[1]],
+            },
+            depth: matrix[BIND_ORIGIN[2]],
+            spatial: None,
+        }
+    }
+
+    #[must_use]
+    pub fn spatial(matrix: Mat4) -> Self {
+        Self { spatial: Some(matrix), ..Self::planar(&matrix) }
+    }
+
+    #[must_use]
+    pub fn depth_scale(&self) -> f32 {
+        self.spatial.map_or(1.0, |matrix| {
+            BIND_BASIS[2].iter().map(|&at| matrix[at] * matrix[at]).sum::<f32>().sqrt()
+        })
+    }
 }
 
 impl From<Transform> for AttachmentPose {
     fn from(transform: Transform) -> Self {
-        Self { affine: affine(transform), depth: transform.translation[2] }
+        Self { affine: affine(transform), depth: transform.translation[2], spatial: None }
     }
 }
 

@@ -1,7 +1,10 @@
 use anyhow::{Context, Result, anyhow};
+use paper_control::we_project::WE_ASSETS_ENV;
 use paper_control::{
-    Assignment, Layer, PaperCommand, RendererCapability, RendererDiscovery, RendererPolicy,
-    RuntimeDependencyStatus, SandQuality, SandScope, Source, SourceKind, StillCommand,
+    Assignment, FillMode, Layer, NAMESPACE_ENV, PaperCommand, PlasmaAssignment, RendererCapability,
+    RendererDiscovery, RendererPolicy, RuntimeDependencyStatus, SandQuality, SandScope,
+    ScenePolicy, Source, SourceKind, StillCommand, TransitionAnalysis,
+    transitions::{self, TakeTiming},
 };
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -24,11 +27,12 @@ fn spectrum_mode(assignment: &Assignment) -> &'static str {
     if assignment.system_audio.unwrap_or(true) { SYSTEM_SPECTRUM } else { WALLPAPER_SPECTRUM }
 }
 
-const EXIT_GRACE: Duration = Duration::from_millis(500);
+pub(crate) const EXIT_GRACE: Duration = Duration::from_millis(500);
 
 pub(crate) fn capture_scenes() -> Result<()> {
     let backends = BackendPaths::discover();
     let executable = backends.vk.require_headless("Wallpaper Engine thumbnail capture")?;
+    paper_log::flush();
     let error = StdCommand::new(executable).arg("--scene-thumbnail-worker").exec();
     Err(error).context("start scene thumbnail worker")
 }
@@ -51,20 +55,31 @@ pub(crate) struct OverlaySpec {
     pub(crate) snapshot: Option<PathBuf>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MapSignal {
+    Off,
+    Pending,
+    Received,
+}
+
 pub(crate) struct Worker {
     pub(crate) members: Vec<Assignment>,
     pub(crate) assignment: Assignment,
     pub(crate) output: String,
     pub(crate) generation: u64,
     pub(crate) child: Child,
+    pub(crate) map_signal: MapSignal,
     pid: u32,
     physical_dynamic: bool,
-    pub(crate) drawing_hold: Option<Arc<tempfile::TempDir>>,
+    pub(crate) take_hold: Option<Arc<tempfile::TempDir>>,
     pub(crate) pending_photos: Vec<Arc<tempfile::TempDir>>,
     freeze_capable: bool,
     surface_policy: bool,
     stdin: Option<ChildStdin>,
     freeze_directories: Vec<Arc<tempfile::TempDir>>,
+    playheads: Option<PathBuf>,
+    spawned: Instant,
+    decoded: Duration,
 }
 
 impl Worker {
@@ -94,6 +109,21 @@ impl Worker {
         self.physical_dynamic
     }
 
+    pub(crate) fn narrows(&self) -> bool {
+        self.physical_dynamic && self.assignment.fill_mode != FillMode::Span
+    }
+
+    pub(crate) fn note_ready(&mut self) {
+        self.decoded = self.spawned.elapsed();
+    }
+
+    pub(crate) fn reveal_budget(&self) -> Duration {
+        if self.dynamic() {
+            return paper_control::STILL_DECODE_BUDGET;
+        }
+        paper_control::reveal_budget(self.decoded)
+    }
+
     pub(crate) async fn snapshot(&mut self, path: &Path, output: &str, hold: bool) -> Result<()> {
         let path = path.display().to_string();
         let mut command = PaperCommand::snapshot(&path, output);
@@ -103,13 +133,8 @@ impl Worker {
         self.send(&command).await
     }
 
-    pub(crate) fn drawing_overlay(&self) -> bool {
-        self.drawing_hold.is_none()
-            && self
-                .assignment
-                .transition
-                .as_ref()
-                .is_some_and(|transition| transition.drawing.is_some())
+    pub(crate) fn held_overlay(&self) -> bool {
+        self.take_hold.is_none() && self.assignment.held_take()
     }
 
     pub(crate) fn freeze_capable(&self) -> bool {
@@ -144,7 +169,7 @@ impl Worker {
 
     pub(crate) async fn mirror(&mut self, target: &paper_control::MirrorTarget) -> Result<()> {
         if self.dynamic() {
-            self.send(&PaperCommand::mirror(&target.output, &target.socket)).await
+            self.send(&PaperCommand::mirror(target)).await
         } else {
             self.send_line(&StillCommand::mirror(&target.output, &target.socket).line()).await
         }
@@ -176,18 +201,18 @@ impl Worker {
         self.send_line(&command.line()).await
     }
 
-    pub(crate) async fn reveal_still(&mut self) -> Result<bool> {
-        if !static_transition(&self.assignment) {
-            return Ok(false);
-        }
+    pub(crate) async fn reveal(&mut self) -> Result<()> {
         if self.dynamic() {
             let mut command = PaperCommand::audio(None, None);
             command.reveal = Some(true);
-            self.send(&command).await?;
+            self.send(&command).await
         } else {
-            self.send_line(&StillCommand::reveal().line()).await?;
+            self.send_line(&StillCommand::reveal().line()).await
         }
-        Ok(true)
+    }
+
+    pub(crate) async fn blank(&mut self) -> Result<()> {
+        self.send_line(&StillCommand::blank().line()).await
     }
 
     async fn send_line(&mut self, line: &str) -> Result<()> {
@@ -199,20 +224,59 @@ impl Worker {
         stdin.flush().await.context("flush Paper worker command")
     }
 
-    pub(crate) async fn stop(self) {
-        let pid = self.pid;
+    pub(crate) async fn stop(mut self) {
         self.halt().await;
-        paper_runtime::scratch::release(pid);
+        self.release();
     }
 
-    async fn halt(mut self) {
+    pub(crate) async fn drop_surfaces(&mut self, dropped: &[String]) -> Result<()> {
+        self.send(&PaperCommand::retain_outputs(&self.assignment.outputs.clone())).await?;
+        if let Some(dir) = &self.playheads {
+            for output in dropped {
+                paper_control::remove_playhead(dir, self.pid, Some(output));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn narrow(&mut self, outputs: &[String], output: String) {
+        self.assignment.outputs.retain(|name| outputs.contains(name));
+        self.members.retain_mut(|member| {
+            member.outputs.retain(|name| outputs.contains(name));
+            !member.outputs.is_empty()
+        });
+        self.output = output;
+    }
+
+    pub(crate) fn release(&self) {
+        paper_runtime::scratch::release(self.pid);
+        let Some(dir) = &self.playheads else { return };
+        paper_control::remove_playhead(dir, self.pid, None);
+        for output in self.assignments().iter().flat_map(|assignment| &assignment.outputs) {
+            paper_control::remove_playhead(dir, self.pid, Some(output));
+        }
+    }
+
+    fn terminate(&self) {
+        let Some(pid) = self.child.id() else { return };
+        unsafe {
+            libc::kill(pid as libc::pid_t, libc::SIGTERM);
+        }
+    }
+
+    fn close(&mut self) {
+        if !self.dynamic() {
+            self.terminate();
+        }
         self.stdin.take();
+    }
+
+    async fn halt(&mut self) {
+        self.close();
         if matches!(tokio::time::timeout(EXIT_GRACE, self.child.wait()).await, Ok(Ok(_))) {
             return;
         }
-        unsafe {
-            libc::kill(self.pid as libc::pid_t, libc::SIGTERM);
-        }
+        self.terminate();
         if matches!(tokio::time::timeout(EXIT_GRACE, self.child.wait()).await, Ok(Ok(_))) {
             return;
         }
@@ -220,20 +284,23 @@ impl Worker {
         let _ = self.child.wait().await;
     }
 
-    pub(crate) fn stop_blocking(self) {
-        let pid = self.pid;
-        self.halt_blocking();
-        paper_runtime::scratch::release(pid);
+    pub(crate) async fn kill(mut self) {
+        let _ = self.child.start_kill();
+        let _ = self.child.wait().await;
+        self.release();
     }
 
-    fn halt_blocking(mut self) {
-        self.stdin.take();
+    pub(crate) fn stop_blocking(mut self) {
+        self.halt_blocking();
+        self.release();
+    }
+
+    fn halt_blocking(&mut self) {
+        self.close();
         if wait_for_exit(&mut self.child, EXIT_GRACE) {
             return;
         }
-        unsafe {
-            libc::kill(self.pid as libc::pid_t, libc::SIGTERM);
-        }
+        self.terminate();
         if wait_for_exit(&mut self.child, EXIT_GRACE) {
             return;
         }
@@ -259,6 +326,7 @@ pub(crate) struct BackendPaths {
     pub(crate) pause: crate::manager::playback::Control,
     pub(crate) duck: crate::manager::playback::Control,
     pub(crate) surface_overrides: paper_control::SurfaceOverridesRequest,
+    pub(crate) signal_mapped: bool,
     vk: BackendExecutable,
     still: BackendExecutable,
 }
@@ -271,6 +339,7 @@ impl BackendPaths {
             pause: crate::manager::playback::Control::default(),
             duck: crate::manager::playback::Control::default(),
             surface_overrides: paper_control::SurfaceOverridesRequest::default(),
+            signal_mapped: false,
             vk: discover_backend(
                 "SKWD_PAPER_VK_BIN",
                 "skwd-wall-vk",
@@ -293,6 +362,7 @@ impl BackendPaths {
             pause: crate::manager::playback::Control::default(),
             duck: crate::manager::playback::Control::default(),
             surface_overrides: paper_control::SurfaceOverridesRequest::default(),
+            signal_mapped: false,
             vk: injected_backend(
                 "skwd-wall-vk",
                 vk,
@@ -310,7 +380,7 @@ impl BackendPaths {
         let mut backends = self.clone();
         backends.transition_sources = members
             .iter()
-            .filter(|member| !static_transition(member))
+            .filter(|member| !overlay_transition(member))
             .flat_map(|member| {
                 member
                     .transition
@@ -334,7 +404,7 @@ impl BackendPaths {
         policy: Option<&RendererPolicy>,
     ) -> Result<Worker> {
         let mut physical = assignment.clone();
-        if assignment.source.kind != SourceKind::Static && static_transition(&assignment) {
+        if assignment.source.kind != SourceKind::Static && overlay_transition(&assignment) {
             physical.transition = None;
             physical.mute = true;
         }
@@ -414,6 +484,7 @@ impl BackendPaths {
     ) -> Result<Worker> {
         let source = &assignment.source;
         let physical_dynamic = source.kind != SourceKind::Static;
+        let start = if overlay { Vec::new() } else { start_args(&logical, true) };
         let (mut command, freeze_capable) = match source.kind {
             SourceKind::Static => {
                 let executable = self.still.require("static image")?;
@@ -431,7 +502,7 @@ impl BackendPaths {
             SourceKind::Video => {
                 let executable = self.vk.require("video")?;
                 let mut command = Command::new(executable);
-                command.arg(&output).arg(&source.path);
+                command.arg(&output).arg(&source.path).args(&start);
                 command.env_remove("SKWD_VK_PATH");
                 (command, true)
             }
@@ -440,8 +511,9 @@ impl BackendPaths {
                     let executable = self.vk.require("Wallpaper Engine scene")?;
                     let mut command = Command::new(executable);
                     command.arg(&output).arg(&path).arg("--scene").arg(path);
+                    command.args(start_args(&logical, false));
                     if let Some(properties) = scene_properties_arg(source) {
-                        command.arg("--scene-properties").arg(properties);
+                        command.arg(paper_control::SCENE_PROPERTIES_ARG).arg(properties);
                     }
                     command.env_remove("SKWD_VK_PATH");
                     (command, true)
@@ -449,7 +521,7 @@ impl BackendPaths {
                 crate::we_source::WeTarget::Video(path) => {
                     let executable = self.vk.require("Wallpaper Engine video")?;
                     let mut command = Command::new(executable);
-                    command.arg(&output).arg(path);
+                    command.arg(&output).arg(path).args(&start);
                     command.env_remove("SKWD_VK_PATH");
                     (command, true)
                 }
@@ -457,7 +529,7 @@ impl BackendPaths {
         };
         if source.kind != SourceKind::Static {
             command
-                .arg(if overlay { "--transition-hold" } else { "--persist" })
+                .arg(if overlay { transitions::HOLD_ARG } else { "--persist" })
                 .arg("--fill-mode")
                 .arg(assignment.fill_mode.as_str())
                 .arg("--mute")
@@ -472,10 +544,16 @@ impl BackendPaths {
                 command
                     .arg("--transition-from")
                     .arg(from)
-                    .arg("--shader")
+                    .arg(transitions::SHADER_ARG)
                     .arg(transition.effect())
-                    .arg("--duration-ms")
+                    .arg(transitions::DURATION_ARG)
                     .arg(transition.duration_ms().to_string());
+                if let Some(at_ms) = transition.not_before_ms {
+                    if !overlay {
+                        command.arg(transitions::HOLD_ARG);
+                    }
+                    command.arg(transitions::NOT_BEFORE_ARG).arg(at_ms.to_string());
+                }
             }
         }
         let playback = paper_control::PlaybackState {
@@ -495,7 +573,11 @@ impl BackendPaths {
         {
             command.env(paper_control::DRAWING_ENV, serde_json::to_string(drawing)?);
         }
-        command.env("SKWD_PAPER_BACKGROUND", serde_json::to_string(&assignment.background)?);
+        let transition = assignment.transition.as_ref();
+        let timing = TakeTiming::for_snapshot(logical.source.kind, transition.filter(|_| overlay));
+        analysis_env(command.as_std_mut(), transition, timing)?;
+        transition_colours_env(command.as_std_mut(), assignment.transition.as_ref())?;
+        command.env(paper_control::BACKGROUND_ENV, serde_json::to_string(&assignment.background)?);
         command.env_remove(paper_control::TRANSITION_SOURCES_ENV);
         if self.transition_sources.len() > 1 {
             command.env(
@@ -504,18 +586,29 @@ impl BackendPaths {
             );
         }
         command.env_remove(paper_control::PREPARE_HIDDEN_ENV);
-        if !overlay && static_transition(&logical) {
-            command.env(paper_control::PREPARE_HIDDEN_ENV, "1");
+        command.env_remove(paper_control::SIGNAL_MAPPED_ENV);
+        command.env_remove(paper_control::ORPHAN_HOLD_ENV);
+        if !physical_dynamic {
+            command.env(paper_control::ORPHAN_HOLD_ENV, paper_control::ENV_ENABLED);
         }
+        if !overlay && overlay_transition(&logical) {
+            command.env(paper_control::PREPARE_HIDDEN_ENV, paper_control::ENV_ENABLED);
+        }
+        let map_signal = if !overlay && self.signal_mapped && plain_static_transition(&logical) {
+            command.env(paper_control::SIGNAL_MAPPED_ENV, paper_control::ENV_ENABLED);
+            MapSignal::Pending
+        } else {
+            MapSignal::Off
+        };
         command.env(SPECTRUM_MODE_ENV, spectrum_mode(assignment));
-        clear_policy_env(&mut command);
+        clear_policy_env(command.as_std_mut());
         let mut launch_policy = policy.cloned();
         if let Some(surface) = self.surface_overrides.surfaces.get(&logical.source.kind) {
             launch_policy.get_or_insert_with(RendererPolicy::default).surface =
                 Some(Box::new(surface.clone()));
         }
         if overlay
-            && logical.transition.as_ref().is_some_and(|transition| transition.drawing.is_some())
+            && logical.held_take()
             && let Some(surface) = launch_policy.as_mut().and_then(|policy| policy.surface.as_mut())
         {
             surface.blur = 0;
@@ -525,14 +618,15 @@ impl BackendPaths {
             apply_policy(&mut command, policy);
         }
         if let Some(fps) = assignment.transition.as_ref().and_then(|transition| transition.fps) {
-            command.env("SKWD_PAPER_TRANSITION_FPS", fps.to_string());
+            command.env(TRANSITION_FPS_ENV, fps.to_string());
         }
         command
             .env("SKWD_PAPER_READY_SOCKET", socket)
             .env("SKWD_PAPER_GENERATION", generation.to_string())
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .stderr(Stdio::inherit());
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true);
         let mut child = command.spawn().with_context(|| {
             format!(
                 "start {:?} media capability worker {} for {output}",
@@ -544,26 +638,35 @@ impl BackendPaths {
         let stdin = child.stdin.take().ok_or_else(|| anyhow!("Paper worker stdin unavailable"))?;
         Ok(Worker {
             members: Vec::new(),
-            drawing_hold: None,
+            take_hold: None,
             pending_photos: Vec::new(),
             assignment: logical,
             output,
             generation,
             child,
+            map_signal,
             pid,
             physical_dynamic,
             freeze_capable: freeze_capable && !overlay,
             surface_policy: policy.is_some_and(|policy| policy.surface.is_some()),
             stdin: Some(stdin),
             freeze_directories: freeze_directory.into_iter().collect(),
+            playheads: socket.parent().map(Path::to_path_buf),
+            spawned: Instant::now(),
+            decoded: Duration::ZERO,
         })
     }
 }
 
+const SPAN_TAKE: &str = "Plasma transition skipped: a take cannot span several monitors";
 const STREAM_CONNECTOR: &str = "connector";
 const STREAM_LOGICAL: &str = "logical";
 const STILL_STREAM_OUTPUT: &str = "--stream-output";
 const ALL_STREAM_OUTPUTS: &str = "*";
+const SCENE_ARG: &str = "--scene";
+const PRELUDE_EPOCH: u16 = 1;
+const PRESENTER_EPOCH: u16 = 2;
+const PRESENTER_WARM_LEAD: Duration = Duration::from_secs(1);
 const EMPTY_CONNECTOR: &str = "empty stream connector";
 const EMPTY_LOGICAL_SIZE: &str = "empty stream logical size";
 
@@ -577,6 +680,16 @@ pub(crate) struct PlasmaStream {
     pub(crate) connector: Option<String>,
     pub(crate) logical: Option<String>,
     pub(crate) paused: bool,
+}
+
+impl PlasmaStream {
+    fn place(&self, command: &mut StdCommand) {
+        command
+            .arg(paper_control::stream::CONNECTOR)
+            .arg(self.connector.as_ref().unwrap_or(&self.output))
+            .arg(paper_control::stream::LOGICAL)
+            .arg(self.logical.as_ref().unwrap_or(&self.size));
+    }
 }
 
 pub(crate) fn parse_plasma_stream(spec: &str, paused: bool) -> Result<PlasmaStream> {
@@ -654,7 +767,7 @@ fn stream_fd_list(streams: &[PlasmaStream]) -> String {
         .filter(|stream| stream.fd >= 0)
         .map(|stream| stream.fd.to_string())
         .collect::<Vec<_>>()
-        .join(",")
+        .join(paper_runtime::plasma::LIST_SEPARATOR)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -677,7 +790,16 @@ impl PlasmaRoute {
     }
 }
 
-pub(crate) fn present_plasma(assignment: &Assignment, streams: &[PlasmaStream]) -> Result<()> {
+fn plasma_gpu_env(plasma: &PlasmaAssignment) -> Vec<(&'static str, String)> {
+    let lookup = |name: &str| std::env::var(name).ok();
+    let gpus = paper_control::gpu::gpus();
+    paper_control::gpu::plasma_target(&gpus, plasma.pinned_gpu.as_deref(), &lookup)
+        .map(|gpu| gpu.env(&lookup))
+        .unwrap_or_default()
+}
+
+pub(crate) fn present_plasma(plasma: &PlasmaAssignment, streams: &[PlasmaStream]) -> Result<()> {
+    let assignment = &plasma.assignment;
     let backends = BackendPaths::discover();
     let still = assignment.source.kind == SourceKind::Static;
     let route = PlasmaRoute::new(
@@ -685,6 +807,7 @@ pub(crate) fn present_plasma(assignment: &Assignment, streams: &[PlasmaStream]) 
         std::env::var("SKWD_PAPER_PLASMA_GPU_STREAM").as_deref() == Ok("1"),
     );
     let gpu_stream = route.presenter_gpu;
+    let gpu_env = plasma_gpu_env(plasma);
     if streams.len() > 1 {
         if still {
             anyhow::ensure!(
@@ -697,23 +820,55 @@ pub(crate) fn present_plasma(assignment: &Assignment, streams: &[PlasmaStream]) 
     }
     let mut preludes = Vec::new();
     let mut prefaced = false;
-    let drawing =
-        assignment.transition.as_ref().is_some_and(|transition| transition.drawing.is_some());
-    for stream in streams {
+    let held = assignment.held_take();
+    let widgets = std::env::var(paper_control::stream::WIDGETS_ENV).ok().filter(|scene| {
+        let fits = scene.len() <= paper_control::stream::WIDGETS_LIMIT;
+        if !fits {
+            tracing::warn!(bytes = scene.len(), "Plasma widget scene too large for the renderers");
+        }
+        fits
+    });
+    let prelude_streams = if refuses_span(assignment, streams.len()) {
+        tracing::warn!(SPAN_TAKE);
+        &[][..]
+    } else {
+        streams
+    };
+    for stream in prelude_streams {
         if route.prelude_gpu && stream.paused {
             continue;
         }
-        let hidden = drawing && stream.paused;
-        let transition = plasma_transition_command(&backends, assignment, &stream.size, stream.fps)
-            .inspect_err(|error| tracing::warn!(%error, "Plasma transition prelude unavailable"))
-            .ok()
-            .flatten();
+        let hidden = held && stream.paused;
+        let own = plasma.on_output(stream.connector.as_deref());
+        let shown = shown_on(&own, stream);
+        let transition = plasma_transition_command(
+            &backends,
+            shown.as_ref().unwrap_or(&own),
+            &stream.size,
+            stream.fps,
+        )
+        .inspect_err(|error| tracing::warn!(%error, "Plasma transition prelude unavailable"))
+        .ok()
+        .flatten();
         let Some(mut transition) = transition else { continue };
+        transition.envs(gpu_env.clone());
+        if held && let Some(scene) = &plasma.scene {
+            scene_size_policy(&mut transition, scene);
+        }
         paper_runtime::die_with_parent(&mut transition);
+        stream.place(&mut transition);
+        if let Some(scene) = &widgets {
+            transition.arg(paper_control::stream::WIDGETS).arg(scene);
+            for (flag, picture) in paper_control::stream::WIDGET_GROUNDS.iter().zip(stills(&own)) {
+                if let Some(picture) = picture {
+                    transition.arg(flag).arg(picture);
+                }
+            }
+        }
         if route.prelude_gpu {
-            paper_runtime::plasma::begin_stream(stream.fd, 1)?;
+            paper_runtime::plasma::begin_stream(stream.fd, PRELUDE_EPOCH)?;
             transition.arg("--stream-fd").arg(stream.fd.to_string());
-            transition.env("SKWD_PAPER_STREAM_EPOCH", "1");
+            transition.env("SKWD_PAPER_STREAM_EPOCH", PRELUDE_EPOCH.to_string());
         } else if stream.frame_fd >= 0 {
             write_stream_header_to(
                 &mut paper_runtime::plasma::frame_pipe(stream.frame_fd)?,
@@ -735,26 +890,65 @@ pub(crate) fn present_plasma(assignment: &Assignment, streams: &[PlasmaStream]) 
             Err(error) => tracing::warn!(%error, "Plasma transition prelude failed to start"),
         }
     }
-    for mut child in preludes {
-        match child.wait() {
-            Ok(status) if status.success() => {}
-            Ok(status) => tracing::warn!(%status, "Plasma transition prelude exited early"),
-            Err(error) => tracing::warn!(%error, "Plasma transition prelude did not finish"),
-        }
-    }
     let mut command =
         plasma_command(&backends, assignment, streams, route.presenter_writes_header(prefaced))?;
-    if route.presenter_rebases_stream(prefaced) {
-        for stream in streams {
-            paper_runtime::plasma::begin_stream(stream.fd, 2)?;
+    if let Some(scene) = &widgets {
+        command.arg(paper_control::stream::WIDGETS).arg(scene);
+    }
+    clear_policy_env(&mut command);
+    if let Some(scene) = &plasma.scene {
+        apply_scene_policy(&mut command, scene);
+    }
+    let takes_over = route.presenter_gpu
+        && !preludes.is_empty()
+        && !command.get_args().any(|arg| arg == SCENE_ARG);
+    if takes_over {
+        let duration = assignment
+            .transition
+            .as_ref()
+            .map_or(Duration::ZERO, |transition| Duration::from_millis(transition.duration_ms()));
+        let timing =
+            TakeTiming::for_snapshot(assignment.source.kind, assignment.transition.as_ref());
+        let lead = assignment
+            .transition
+            .as_ref()
+            .and_then(|transition| transitions::lead(transition.not_before_ms))
+            .unwrap_or_default();
+        let duration = lead + timing.duration(duration);
+        let pids: Vec<u32> = preludes.iter().map(std::process::Child::id).collect();
+        if let Err(error) =
+            paper_runtime::plasma::await_exits(&pids, duration.saturating_sub(PRESENTER_WARM_LEAD))
+        {
+            tracing::warn!(%error, "Plasma transition prelude wait failed");
         }
-        command.env("SKWD_PAPER_STREAM_EPOCH", "2");
+        let pids: Vec<String> = pids.iter().map(u32::to_string).collect();
+        command.env(
+            paper_runtime::plasma::PRELUDES_ENV,
+            pids.join(paper_runtime::plasma::LIST_SEPARATOR),
+        );
+    } else {
+        for mut child in preludes {
+            match child.wait() {
+                Ok(status) if status.success() => {}
+                Ok(status) => tracing::warn!(%status, "Plasma transition prelude exited early"),
+                Err(error) => tracing::warn!(%error, "Plasma transition prelude did not finish"),
+            }
+        }
+    }
+    if route.presenter_rebases_stream(prefaced) {
+        if !takes_over {
+            for stream in streams {
+                paper_runtime::plasma::begin_stream(stream.fd, PRESENTER_EPOCH)?;
+            }
+        }
+        command.env("SKWD_PAPER_STREAM_EPOCH", PRESENTER_EPOCH.to_string());
     }
     if still {
         command.env("SKWD_PAPER_PLASMA_GPU_STREAM", "0");
     }
-    command.env("SKWD_PAPER_PLASMA_FD", stream_fd_list(streams));
+    command.env("SKWD_PAPER_PLASMA_FD", stream_fd_list(streams)).envs(gpu_env);
     let executable = command.get_program().to_string_lossy().into_owned();
+    paper_log::flush();
     let error = command.exec();
     Err(error).with_context(|| format!("start Plasma presenter {executable}"))
 }
@@ -780,7 +974,7 @@ fn plasma_command(
         }
     };
     let mut command = StdCommand::new(executable);
-    command.env("SKWD_PAPER_BACKGROUND", serde_json::to_string(&assignment.background)?);
+    command.env(paper_control::BACKGROUND_ENV, serde_json::to_string(&assignment.background)?);
     match source.kind {
         SourceKind::Static => {
             command.arg("*").arg(&source.path);
@@ -805,35 +999,30 @@ fn plasma_command(
             }
         }
         SourceKind::Video => {
-            command.arg("--video-stream").arg(&source.path);
+            command.arg("--video-stream").arg(&source.path).args(start_args(assignment, true));
         }
         SourceKind::WallpaperEngine => match crate::we_source::resolve(&source.path)? {
             crate::we_source::WeTarget::Scene(path) => {
-                command.arg("--video-stream").arg(&path).arg("--scene");
+                command.arg("--video-stream").arg(&path).arg(SCENE_ARG);
+                command.args(start_args(assignment, false));
                 if let Some(properties) = scene_properties_arg(source) {
-                    command.arg("--scene-properties").arg(properties);
+                    command.arg(paper_control::SCENE_PROPERTIES_ARG).arg(properties);
                 }
             }
             crate::we_source::WeTarget::Video(path) => {
-                command.arg("--video-stream").arg(path);
+                command.arg("--video-stream").arg(path).args(start_args(assignment, true));
             }
         },
     }
     if uses_vk {
         let gpu_stream = std::env::var("SKWD_PAPER_PLASMA_GPU_STREAM").as_deref() != Ok("0");
-        if !gpu_stream && command.get_args().any(|arg| arg == "--scene") {
-            anyhow::bail!("Plasma graphics backend cannot import GPU scene frames");
-        }
         for stream in streams {
             command
                 .arg("--stream-size")
                 .arg(&stream.size)
                 .arg("--stream-fps")
-                .arg(stream.fps.clamp(1, 240).to_string())
-                .arg(paper_control::stream::CONNECTOR)
-                .arg(stream.connector.as_ref().unwrap_or(&stream.output))
-                .arg(paper_control::stream::LOGICAL)
-                .arg(stream.logical.as_ref().unwrap_or(&stream.size));
+                .arg(stream.fps.clamp(1, 240).to_string());
+            stream.place(&mut command);
             if gpu_stream {
                 command.arg("--stream-fd").arg(stream.fd.to_string());
             }
@@ -862,6 +1051,13 @@ fn plasma_command(
     Ok(command)
 }
 
+fn shown_on(assignment: &Assignment, stream: &PlasmaStream) -> Option<Assignment> {
+    let frame = assignment.transition.as_ref()?.shown.get(stream.connector.as_deref()?)?;
+    let mut shown = assignment.clone();
+    shown.transition.as_mut()?.start_from(frame, || None);
+    Some(shown)
+}
+
 fn plasma_transition_command(
     backends: &BackendPaths,
     assignment: &Assignment,
@@ -869,32 +1065,45 @@ fn plasma_transition_command(
     stream_fps: u32,
 ) -> Result<Option<StdCommand>> {
     let Some(transition) = assignment.transition.as_ref() else { return Ok(None) };
-    let Some(from) = transition.from.as_deref() else { return Ok(None) };
-    let from = transition_media(from)?;
-    let to = match &transition.drawing {
-        Some(_) => drawing_source(transition, assignment).display().to_string(),
-        None => transition_source(&assignment.source)?,
+    let Some(from) = prelude_from(transition) else { return Ok(None) };
+    let references = &transition.references;
+    let from_reference = scene_reference(&from, references.from.as_deref());
+    let referenced = [from_reference.is_some(), false];
+    let from = from_reference.map_or_else(|| transition_media(&from), Ok)?;
+    let (to, referenced) = match (&transition.drawing, &transition.analysis) {
+        (Some(_), _) => (drawing_source(transition, assignment).display().to_string(), referenced),
+        (None, Some(TransitionAnalysis { to_source: Some(source), .. })) => {
+            (source.display().to_string(), referenced)
+        }
+        _ => match scene_reference(&assignment.source.path, references.to.as_deref()) {
+            Some(reference) => (reference, [referenced[0], true]),
+            None => (transition_source(&assignment.source)?, referenced),
+        },
     };
-    if from == to && transition.drawing.is_none() {
+    if from == to && !assignment.held_take() {
         return Ok(None);
     }
     let executable = backends.vk.require_headless("Plasma transition presentation")?;
     let mut command = StdCommand::new(executable);
-    command.env("SKWD_PAPER_BACKGROUND", serde_json::to_string(&assignment.background)?);
+    clear_policy_env(&mut command);
+    command.env(paper_control::BACKGROUND_ENV, serde_json::to_string(&assignment.background)?);
     command.env_remove(paper_control::DRAWING_ENV).env_remove(paper_control::DRAWING_SOURCE_ENV);
     if let Some(drawing) = &transition.drawing {
         command
             .env(paper_control::DRAWING_ENV, serde_json::to_string(drawing)?)
             .env(paper_control::DRAWING_SOURCE_ENV, &to);
     }
+    let timing = TakeTiming::for_snapshot(assignment.source.kind, Some(transition));
+    analysis_env(&mut command, Some(transition), timing)?;
+    transition_colours_env(&mut command, Some(transition))?;
     command
         .arg("--preview-stream")
         .arg(to)
         .arg("--transition-from")
         .arg(from)
-        .arg("--shader")
+        .arg(transitions::SHADER_ARG)
         .arg(transition.effect())
-        .arg("--duration-ms")
+        .arg(transitions::DURATION_ARG)
         .arg(transition.duration_ms().to_string())
         .arg("--preview-size")
         .arg(stream_size)
@@ -905,7 +1114,174 @@ fn plasma_transition_command(
         .arg("--preview-once")
         .arg("--stream-no-header")
         .stdin(Stdio::null());
+    if let Some(at_ms) = transition.not_before_ms {
+        command.arg(transitions::NOT_BEFORE_ARG).arg(at_ms.to_string());
+    }
+    media_args(&mut command, assignment, transition, referenced);
+    let looks = side_looks(assignment, transition);
+    if !looks.is_empty() {
+        command.arg(paper_control::transitions::LOOKS_ARG).arg(serde_json::to_string(&looks)?);
+    }
     Ok(Some(command))
+}
+
+fn side_looks(
+    assignment: &Assignment,
+    transition: &paper_control::TransitionPolicy,
+) -> paper_control::transitions::SideLooks {
+    let scene = |path: &Path| {
+        matches!(
+            crate::we_source::resolve(&path.to_string_lossy()),
+            Ok(crate::we_source::WeTarget::Scene(_))
+        )
+    };
+    let canonical = |path: &Path| std::fs::canonicalize(path).ok();
+    let from = transition.references.from_look.clone().filter(|look| {
+        let shown = transition.from.as_deref().map(Path::new).and_then(canonical);
+        scene(&look.scene)
+            && shown
+                .zip(canonical(&look.scene))
+                .is_some_and(|(shown, item)| shown.starts_with(item))
+    });
+    let source = &assignment.source;
+    let to = source
+        .properties
+        .as_ref()
+        .filter(|properties| {
+            source.kind == SourceKind::WallpaperEngine
+                && !properties.is_empty()
+                && scene(Path::new(&source.path))
+        })
+        .map(|properties| paper_control::transitions::SceneLook {
+            scene: source.path.clone().into(),
+            properties: properties.clone(),
+        });
+    paper_control::transitions::SideLooks { from, to }
+}
+
+fn scene_reference(path: &str, artifact: Option<&Path>) -> Option<String> {
+    let artifact = artifact?;
+    if !matches!(crate::we_source::resolve(path), Ok(crate::we_source::WeTarget::Scene(_))) {
+        return None;
+    }
+    paper_control::TransitionReferences::reference(artifact)
+        .inspect_err(|error| tracing::warn!(%error, "Plasma prelude keeps the scene preview"))
+        .ok()
+        .map(|reference| reference.display().to_string())
+}
+
+fn media_args(
+    command: &mut StdCommand,
+    assignment: &Assignment,
+    transition: &paper_control::TransitionPolicy,
+    [from_referenced, to_referenced]: [bool; 2],
+) {
+    let analysis = transition.analysis.as_ref();
+    if (from_referenced || analysis.is_some_and(|analysis| analysis.from_source.is_some()))
+        && let Some(from) = transition.from.as_deref().filter(|from| moving(from))
+        && let Some(media) = shown_media(from)
+    {
+        command.arg(paper_control::transitions::FROM_MEDIA_ARG).arg(media);
+    }
+    let referenced = to_referenced
+        || match &transition.drawing {
+            Some(_) => transition.drawing_source.is_some(),
+            None => analysis.is_some_and(|analysis| analysis.to_source.is_some()),
+        };
+    let source = &assignment.source;
+    if source.kind == SourceKind::Static || !referenced {
+        return;
+    }
+    let Some(media) = shown_media(&source.path) else { return };
+    command.arg(paper_control::transitions::TO_MEDIA_ARG).arg(media);
+    if let Some(properties) = scene_properties_arg(source) {
+        command.arg(paper_control::SCENE_PROPERTIES_ARG).arg(properties);
+    }
+}
+
+fn shown_media(path: &str) -> Option<PathBuf> {
+    if !Path::new(path).is_dir() {
+        return Some(path.into());
+    }
+    let resolved = crate::we_source::resolve(path)
+        .inspect_err(|error| tracing::warn!(%error, "Plasma prelude media unavailable"));
+    match resolved.ok()? {
+        crate::we_source::WeTarget::Scene(media) | crate::we_source::WeTarget::Video(media) => {
+            Some(media)
+        }
+    }
+}
+
+fn stills(assignment: &Assignment) -> [Option<&str>; 2] {
+    let from = assignment.transition.as_ref().and_then(|transition| transition.from.as_deref());
+    let to = &assignment.source;
+    [from.filter(|from| !moving(from)), (to.kind == SourceKind::Static).then_some(to.path.as_str())]
+}
+
+fn moving(path: &str) -> bool {
+    paper_control::is_video_path(path) || Path::new(path).is_dir()
+}
+
+fn analysis_env(
+    command: &mut StdCommand,
+    transition: Option<&paper_control::TransitionPolicy>,
+    timing: TakeTiming,
+) -> Result<()> {
+    use paper_control::transitions::HANDOFF_EFFECT_ENV;
+
+    command.env_remove(HANDOFF_EFFECT_ENV);
+    if let Some(transition) = transition.filter(|_| timing != TakeTiming::Full) {
+        command.env(HANDOFF_EFFECT_ENV, transition.effect());
+    }
+    command.env_remove(paper_control::ANALYSIS_ENV);
+    if let Some(take) = transition.and_then(paper_control::TransitionPolicy::analysis_take) {
+        command.env(paper_control::ANALYSIS_ENV, serde_json::to_string(&take)?);
+    }
+    Ok(())
+}
+
+fn transition_colours_env(
+    command: &mut StdCommand,
+    transition: Option<&paper_control::TransitionPolicy>,
+) -> Result<()> {
+    command.env_remove(paper_control::transitions::TRANSITION_COLOURS_ENV);
+    if let Some(colours) = transition.and_then(|transition| transition.colours.as_ref()) {
+        command.env(
+            paper_control::transitions::TRANSITION_COLOURS_ENV,
+            serde_json::to_string(colours)?,
+        );
+    }
+    Ok(())
+}
+
+fn start_args(assignment: &Assignment, resumes: bool) -> Vec<String> {
+    let drawn = assignment.transition.as_ref().and_then(|transition| transition.start_ms);
+    let start = match (drawn, resumes) {
+        (Some(start_ms), _) => paper_control::VideoStart::new(Some(start_ms), None),
+        (None, true) => paper_control::VideoStart::new(assignment.start_ms, assignment.anchor_ms),
+        (None, false) => None,
+    };
+    start
+        .filter(|start| start.start_ms > 0 || start.anchor_ms.is_some())
+        .map(paper_control::VideoStart::args)
+        .unwrap_or_default()
+}
+
+fn refuses_span(assignment: &Assignment, streams: usize) -> bool {
+    assignment.held_take()
+        && assignment.fill_mode == FillMode::Span
+        && (streams > 1 || assignment.outputs.len() > 1)
+}
+
+fn prelude_from(transition: &paper_control::TransitionPolicy) -> Option<String> {
+    let from = transition.from.as_deref();
+    let reference =
+        transition.analysis.as_ref().and_then(|analysis| analysis.from_source.as_deref());
+    let live = from.is_none_or(moving);
+    match reference {
+        Some(reference) if live => Some(reference.display().to_string()),
+        _ => from.map(str::to_owned),
+    }
 }
 
 fn transition_media(path: &str) -> Result<String> {
@@ -941,30 +1317,33 @@ fn scene_properties_arg(source: &Source) -> Option<String> {
     serde_json::to_string(properties).ok()
 }
 
-fn clear_policy_env(command: &mut Command) {
-    for key in [
-        "SKWD_PAPER_NAMESPACE",
-        "SKWD_PAPER_DYNAMIC_EFFECTS",
-        "SKWD_PAPER_BLUR",
-        "SKWD_PAPER_DIM",
-        "SKWD_PAPER_IDLE_SEC",
-        "SKWD_PAPER_TRANSITIONS",
-        "SKWD_PAPER_LOAD_TIMEOUT_MS",
-        "SKWD_PAPER_SAND_QUALITY",
-        "SKWD_PAPER_SAND_SCOPE",
-        "SKWD_PAPER_SAND_PRIMARY",
-        "SKWD_PAPER_SAND_SHARP",
-        "SKWD_PAPER_SAND_FPS",
-        "SKWD_PAPER_TRANSITION_FPS",
-        "SKWD_PAPER_WE_FPS",
-        "SKWD_PAPER_WE_DISABLE_PARTICLES",
-        "SKWD_WE_ASSETS",
-        "SKWD_VK_SCENE_MAX",
-        "SKWD_VK_SCENE_FX",
-        "SKWD_VK_FX_PASSES",
-        "SKWD_VK_SCENE_STRICT",
-        "SKWD_PAPER_OUTPUT_FPS",
-    ] {
+const POLICY_ENV: [&str; 22] = [
+    NAMESPACE_ENV,
+    DYNAMIC_EFFECTS_ENV,
+    BLUR_ENV,
+    DIM_ENV,
+    IDLE_SEC_ENV,
+    TRANSITIONS_ENV,
+    LOAD_TIMEOUT_ENV,
+    SAND_QUALITY_ENV,
+    SAND_SCOPE_ENV,
+    SAND_PRIMARY_ENV,
+    SAND_SHARP_ENV,
+    SAND_FPS_ENV,
+    TRANSITION_FPS_ENV,
+    WE_FPS_ENV,
+    WE_PARTICLES_ENV,
+    WE_ASSETS_ENV,
+    SCENE_MAX_ENV,
+    SCENE_FX_ENV,
+    SCENE_PASSES_ENV,
+    SCENE_STRICT_ENV,
+    SCENE_CLAMP_ENV,
+    OUTPUT_FPS_ENV,
+];
+
+fn clear_policy_env(command: &mut StdCommand) {
+    for key in POLICY_ENV {
         command.env_remove(key);
     }
 }
@@ -978,77 +1357,109 @@ pub(crate) fn transition_source(source: &Source) -> Result<String> {
     }
 }
 
+const DYNAMIC_EFFECTS_ENV: &str = "SKWD_PAPER_DYNAMIC_EFFECTS";
+const BLUR_ENV: &str = "SKWD_PAPER_BLUR";
+const DIM_ENV: &str = "SKWD_PAPER_DIM";
+const IDLE_SEC_ENV: &str = "SKWD_PAPER_IDLE_SEC";
+const TRANSITIONS_ENV: &str = "SKWD_PAPER_TRANSITIONS";
+const LOAD_TIMEOUT_ENV: &str = "SKWD_PAPER_LOAD_TIMEOUT_MS";
+const SAND_QUALITY_ENV: &str = "SKWD_PAPER_SAND_QUALITY";
+const SAND_SCOPE_ENV: &str = "SKWD_PAPER_SAND_SCOPE";
+const SAND_PRIMARY_ENV: &str = "SKWD_PAPER_SAND_PRIMARY";
+const SAND_SHARP_ENV: &str = "SKWD_PAPER_SAND_SHARP";
+const SAND_FPS_ENV: &str = "SKWD_PAPER_SAND_FPS";
+const TRANSITION_FPS_ENV: &str = "SKWD_PAPER_TRANSITION_FPS";
+const OUTPUT_FPS_ENV: &str = "SKWD_PAPER_OUTPUT_FPS";
+const WE_FPS_ENV: &str = "SKWD_PAPER_WE_FPS";
+const WE_PARTICLES_ENV: &str = "SKWD_PAPER_WE_DISABLE_PARTICLES";
+const SCENE_MAX_ENV: &str = "SKWD_VK_SCENE_MAX";
+const SCENE_FX_ENV: &str = "SKWD_VK_SCENE_FX";
+const SCENE_PASSES_ENV: &str = "SKWD_VK_FX_PASSES";
+const SCENE_STRICT_ENV: &str = "SKWD_VK_SCENE_STRICT";
+const SCENE_CLAMP_ENV: &str = "SKWD_VK_SCENE_CLAMP";
+
+fn apply_scene_policy(command: &mut StdCommand, scene: &ScenePolicy) {
+    if let Some(fps) = scene.fps {
+        command.env(WE_FPS_ENV, fps.to_string());
+    }
+    if let Some(disabled) = scene.disable_particles {
+        command.env(WE_PARTICLES_ENV, if disabled { "1" } else { "0" });
+    }
+    scene_size_policy(command, scene);
+    if let Some(chains) = scene.max_effect_chains {
+        command.env(SCENE_FX_ENV, chains.to_string());
+    }
+    if let Some(passes) = scene.max_effect_passes {
+        command.env(SCENE_PASSES_ENV, passes.to_string());
+    }
+    if let Some(strict) = scene.strict {
+        command.env(SCENE_STRICT_ENV, if strict { "1" } else { "0" });
+    }
+    if let Some(clamp) = scene.clamp {
+        let mode = match clamp {
+            paper_control::SceneClamp::Clamp => "clamp",
+            paper_control::SceneClamp::Border => "border",
+            paper_control::SceneClamp::Repeat => "repeat",
+        };
+        command.env(SCENE_CLAMP_ENV, mode);
+    }
+}
+
+fn scene_size_policy(command: &mut StdCommand, scene: &ScenePolicy) {
+    if let Some(assets) = &scene.assets_dir {
+        command.env(WE_ASSETS_ENV, assets);
+    }
+    if let Some(dimension) = scene.max_dimension {
+        command.env(SCENE_MAX_ENV, dimension.to_string());
+    }
+}
+
 fn apply_policy(command: &mut Command, policy: &RendererPolicy) {
     if let Some(timeout) = policy.load_timeout_ms {
-        command.env("SKWD_PAPER_LOAD_TIMEOUT_MS", timeout.to_string());
+        command.env(LOAD_TIMEOUT_ENV, timeout.to_string());
     }
     if let Some(surface) = &policy.surface {
         command.env("SKWD_VK_INPUT", "passthrough");
         command.env_remove("SKWD_VK_LAYER");
-        command.env("SKWD_PAPER_NAMESPACE", &surface.namespace);
-        command.env("SKWD_PAPER_DYNAMIC_EFFECTS", "1");
-        command.env("SKWD_PAPER_BLUR", surface.blur.to_string());
-        command.env("SKWD_PAPER_DIM", surface.dim.to_string());
+        command.env(NAMESPACE_ENV, &surface.namespace);
+        command.env(DYNAMIC_EFFECTS_ENV, "1");
+        command.env(BLUR_ENV, surface.blur.to_string());
+        command.env(DIM_ENV, surface.dim.to_string());
         command.arg("--namespace").arg(&surface.namespace);
         command.arg("--blur").arg(surface.blur.to_string());
         command.arg("--dim").arg(surface.dim.to_string());
     }
     if let Some(seconds) = policy.idle_seconds {
-        command.env("SKWD_PAPER_IDLE_SEC", seconds.to_string());
+        command.env(IDLE_SEC_ENV, seconds.to_string());
     }
     if let Some(enabled) = policy.transitions_enabled {
-        command.env("SKWD_PAPER_TRANSITIONS", if enabled { "1" } else { "0" });
+        command.env(TRANSITIONS_ENV, if enabled { "1" } else { "0" });
     }
     if let Some(fps) = policy.transition_fps {
-        command.env("SKWD_PAPER_TRANSITION_FPS", fps.to_string());
+        command.env(TRANSITION_FPS_ENV, fps.to_string());
     }
     if let Some(sand) = &policy.sand {
         if let Some(quality) = sand.quality {
-            command.env("SKWD_PAPER_SAND_QUALITY", sand_quality(quality));
+            command.env(SAND_QUALITY_ENV, sand_quality(quality));
         }
         if let Some(scope) = sand.scope {
-            command.env("SKWD_PAPER_SAND_SCOPE", sand_scope(scope));
+            command.env(SAND_SCOPE_ENV, sand_scope(scope));
         }
         if let Some(primary) = &sand.primary {
-            command.env("SKWD_PAPER_SAND_PRIMARY", primary);
+            command.env(SAND_PRIMARY_ENV, primary);
         }
         if let Some(sharp) = sand.sharp {
-            command.env("SKWD_PAPER_SAND_SHARP", if sharp { "1" } else { "0" });
+            command.env(SAND_SHARP_ENV, if sharp { "1" } else { "0" });
         }
         if let Some(fps) = sand.fps {
-            command.env("SKWD_PAPER_SAND_FPS", fps.to_string());
+            command.env(SAND_FPS_ENV, fps.to_string());
         }
     }
     if let Some(scene) = &policy.scene {
-        if let Some(fps) = scene.fps {
-            command.env("SKWD_PAPER_WE_FPS", fps.to_string());
-        }
-        if let Some(disabled) = scene.disable_particles {
-            command.env("SKWD_PAPER_WE_DISABLE_PARTICLES", if disabled { "1" } else { "0" });
-        }
-        if let Some(assets) = &scene.assets_dir {
-            command.env("SKWD_WE_ASSETS", assets);
-        }
-        if let Some(dimension) = scene.max_dimension {
-            command.env("SKWD_VK_SCENE_MAX", dimension.to_string());
-        }
-        if let Some(chains) = scene.max_effect_chains {
-            command.env("SKWD_VK_SCENE_FX", chains.to_string());
-        }
-        if let Some(passes) = scene.max_effect_passes {
-            command.env("SKWD_VK_FX_PASSES", passes.to_string());
-        }
-        if let Some(strict) = scene.strict {
-            command.env("SKWD_VK_SCENE_STRICT", if strict { "1" } else { "0" });
-        }
-        if let Some(clamp) = scene.clamp {
-            let mode = match clamp {
-                paper_control::SceneClamp::Clamp => "clamp",
-                paper_control::SceneClamp::Border => "border",
-                paper_control::SceneClamp::Repeat => "repeat",
-            };
-            command.env("SKWD_VK_SCENE_CLAMP", mode);
-        }
+        apply_scene_policy(command.as_std_mut(), scene);
+    }
+    if policy.software_decode == Some(true) {
+        command.env(paper_control::DECODE_ENV, paper_control::SOFTWARE_DECODE);
     }
     if !policy.output_fps.is_empty() {
         let output_fps = policy
@@ -1057,7 +1468,7 @@ fn apply_policy(command: &mut Command, policy: &RendererPolicy) {
             .map(|(output, fps)| format!("{output}={fps}"))
             .collect::<Vec<_>>()
             .join(";");
-        command.env("SKWD_PAPER_OUTPUT_FPS", output_fps);
+        command.env(OUTPUT_FPS_ENV, output_fps);
     }
 }
 
@@ -1401,13 +1812,18 @@ pub(crate) fn drawing_source<'a>(
     transition.drawing_source.as_deref().unwrap_or(Path::new(&logical.source.path))
 }
 
-pub(crate) fn static_transition(assignment: &Assignment) -> bool {
-    (assignment.source.kind == SourceKind::Static
-        || assignment.transition.as_ref().is_some_and(|transition| transition.drawing.is_some()))
-        && assignment.transition.as_ref().is_some_and(|transition| {
-            transition
-                .from
-                .as_ref()
-                .is_some_and(|from| from != &assignment.source.path || transition.drawing.is_some())
-        })
+pub(crate) fn overlay_transition(assignment: &Assignment) -> bool {
+    let held = assignment.held_take();
+    (assignment.source.kind == SourceKind::Static || held)
+        && assignment
+            .transition
+            .as_ref()
+            .and_then(|transition| transition.from.as_ref())
+            .is_some_and(|from| held || *from != assignment.source.path)
+}
+
+pub(crate) fn plain_static_transition(assignment: &Assignment) -> bool {
+    assignment.source.kind == SourceKind::Static
+        && assignment.transition.as_ref().is_some_and(|transition| !transition.takes_photos())
+        && overlay_transition(assignment)
 }

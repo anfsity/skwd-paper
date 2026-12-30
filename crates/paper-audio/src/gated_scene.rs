@@ -1,13 +1,21 @@
 use crate::gated::wants_pipeline;
 use crate::mixer::{SceneConfig, SceneMixer, Voice, VoiceOp};
 
+enum Output {
+    Idle,
+    Running(SceneMixer),
+    Failed,
+}
+
 pub struct GatedScene {
     voices: Vec<Voice>,
     mute: bool,
     volume: u32,
     paused: bool,
     ducked: bool,
-    mixer: Option<SceneMixer>,
+    output: Output,
+    #[cfg(test)]
+    fault_opens: Option<usize>,
     wake: Option<paper_runtime::wake::Pipe>,
     tap: Option<crate::spectrum::PlaybackTap>,
 }
@@ -22,7 +30,9 @@ impl GatedScene {
             volume: volume.min(100),
             paused: false,
             ducked: false,
-            mixer: None,
+            output: Output::Idle,
+            #[cfg(test)]
+            fault_opens: None,
             wake,
             tap,
         };
@@ -32,10 +42,14 @@ impl GatedScene {
 
     fn sync(&mut self) {
         let inaudible = self.ducked || !wants_pipeline(self.mute, self.volume);
-        if let Some(mixer) = &self.mixer {
-            mixer.set_mute(inaudible);
-            mixer.set_volume(self.volume);
-            return;
+        match &self.output {
+            Output::Running(mixer) => {
+                mixer.set_mute(inaudible);
+                mixer.set_volume(self.volume);
+                return;
+            }
+            Output::Failed => return,
+            Output::Idle => {}
         }
         if inaudible || self.paused || self.voices.is_empty() {
             return;
@@ -46,31 +60,57 @@ impl GatedScene {
             wake: self.wake.clone(),
             tap: self.tap.clone(),
         };
-        match SceneMixer::new(&self.voices, config) {
+        match self.open(config) {
             Ok(Some(mixer)) => {
                 mixer.set_pause(self.paused);
                 tracing::info!(voices = mixer.voice_count(), "scene mixer started");
-                self.mixer = Some(mixer);
+                self.output = Output::Running(mixer);
             }
             Ok(None) => tracing::info!("scene declares no decodable audio"),
-            Err(error) => tracing::info!("scene audio unavailable: {error:?}"),
+            Err(error) => {
+                tracing::info!("scene audio unavailable: {error:?}");
+                self.output = Output::Failed;
+            }
         }
     }
 
+    fn open(&mut self, config: SceneConfig) -> anyhow::Result<Option<SceneMixer>> {
+        #[cfg(test)]
+        if let Some(opens) = &mut self.fault_opens {
+            *opens += 1;
+            anyhow::bail!("output fault");
+        }
+        SceneMixer::new(&self.voices, config)
+    }
+
+    fn mixer(&self) -> Option<&SceneMixer> {
+        match &self.output {
+            Output::Running(mixer) => Some(mixer),
+            Output::Idle | Output::Failed => None,
+        }
+    }
+
+    fn retry(&mut self) {
+        if matches!(self.output, Output::Failed) {
+            self.output = Output::Idle;
+        }
+        self.sync();
+    }
+
     pub fn poll(&self) {
-        if let Some(mixer) = &self.mixer {
+        if let Some(mixer) = self.mixer() {
             mixer.poll();
         }
     }
 
     pub fn set_mute(&mut self, mute: bool) {
         self.mute = mute;
-        self.sync();
+        self.retry();
     }
 
     pub fn set_volume(&mut self, volume: u32) {
         self.volume = volume.min(100);
-        self.sync();
+        self.retry();
     }
 
     pub fn set_duck(&mut self, ducked: bool) {
@@ -85,11 +125,11 @@ impl GatedScene {
 
     pub fn set_pause(&mut self, paused: bool) {
         self.paused = paused;
-        if let Some(mixer) = &self.mixer {
+        if let Some(mixer) = self.mixer() {
             mixer.set_pause(paused);
         }
         if !paused {
-            self.sync();
+            self.retry();
         }
     }
 
@@ -102,7 +142,7 @@ impl GatedScene {
             VoiceOp::Stop | VoiceOp::Pause => voice.autostart = false,
             VoiceOp::Gain(gain) => voice.gain = gain.max(0.0),
         }
-        match &self.mixer {
+        match self.mixer() {
             Some(mixer) => mixer.voice(id, op),
             None => {
                 self.sync();
@@ -111,13 +151,33 @@ impl GatedScene {
         }
     }
 
+    pub fn add_voice(&mut self, voice: Voice) {
+        if self.voices.iter().any(|known| known.id == voice.id) {
+            return;
+        }
+        if let Output::Running(mixer) = &mut self.output
+            && let Err(error) = mixer.add(&voice)
+        {
+            tracing::info!("scene voice {} unavailable: {error:?}", voice.id);
+        }
+        self.voices.push(voice);
+        self.sync();
+    }
+
+    pub fn remove_voice(&mut self, id: &str) {
+        self.voices.retain(|voice| voice.id != id);
+        if let Output::Running(mixer) = &mut self.output {
+            mixer.remove(id);
+        }
+    }
+
     pub fn voice_playing(&self, id: &str) -> bool {
-        match &self.mixer {
-            Some(mixer) => mixer.voice_playing(id),
-            None if self.ducked || !wants_pipeline(self.mute, self.volume) => {
-                self.voices.iter().any(|voice| voice.id == id && voice.autostart)
-            }
-            None => false,
+        let intent = || self.voices.iter().any(|voice| voice.id == id && voice.autostart);
+        match &self.output {
+            Output::Running(mixer) => mixer.voice_playing(id),
+            Output::Failed => intent(),
+            Output::Idle if self.ducked || !wants_pipeline(self.mute, self.volume) => intent(),
+            Output::Idle => false,
         }
     }
 
@@ -131,18 +191,23 @@ impl GatedScene {
         self.volume = config.volume.min(100);
         self.wake = config.wake;
         self.tap = config.tap;
-        self.mixer = None;
+        self.output = Output::Idle;
         self.sync();
     }
 
     #[must_use]
+    pub fn tapped(&self) -> bool {
+        self.tap.is_some()
+    }
+
+    #[must_use]
     pub fn voice_count(&self) -> usize {
-        self.mixer.as_ref().map_or(0, SceneMixer::voice_count)
+        self.mixer().map_or(0, SceneMixer::voice_count)
     }
 
     #[must_use]
     pub fn pipeline_running(&self) -> bool {
-        self.mixer.is_some()
+        self.mixer().is_some()
     }
 }
 

@@ -250,6 +250,20 @@ fn bc_fallback_edges() {
 }
 
 #[test]
+fn unorm16_grey_rgba() {
+    let pixels = Pixels {
+        format: PixelFormat::R16,
+        levels: vec![MipLevel {
+            width: 2,
+            height: 1,
+            data: [0u16, u16::MAX].iter().flat_map(|word| word.to_le_bytes()).collect(),
+        }],
+    };
+    assert_eq!(PixelFormat::R16.level_bytes(2, 1), Some(4));
+    assert_eq!(pixels.base_rgba().unwrap(), [0, 0, 0, 255, 255, 0, 0, 255]);
+}
+
+#[test]
 fn variant_selects_payload() {
     let bytes = build_variant_tex(
         &[
@@ -316,4 +330,55 @@ fn floor_sums_mip_chain() {
 fn floor_skips_streamable_sprite() {
     let bytes = super::stream::tests::sprite(&super::stream::tests::FRAMES, true);
     assert_eq!(decoded_floor(&bytes), 0);
+}
+
+#[derive(Default)]
+struct HashedBytes(usize);
+
+impl std::hash::Hasher for HashedBytes {
+    fn write(&mut self, bytes: &[u8]) {
+        self.0 += bytes.len();
+    }
+
+    fn finish(&self) -> u64 {
+        0
+    }
+}
+
+#[test]
+fn hashes_few_bytes() {
+    let pixels = Pixels::rgba(2048, 1024, vec![7; 2048 * 1024 * 4]);
+    let mut hashed = HashedBytes::default();
+    std::hash::Hash::hash(&pixels, &mut hashed);
+    assert!(hashed.0 < 64 * 1024, "hashed {} bytes", hashed.0);
+}
+
+#[test]
+fn every_byte_compares() {
+    let plain = Pixels::rgba(16, 16, vec![7; 16 * 16 * 4]);
+    let wide = Pixels::rgba(512, 512, vec![7; 512 * 512 * 4]);
+    for base in [plain, wide] {
+        for at in (0..base.bytes()).step_by(997).chain([base.bytes() - 1]) {
+            let mut changed = base.clone();
+            changed.levels[0].data[at] ^= 1;
+            let distinct = std::collections::HashSet::from([base.clone(), changed]);
+            assert_eq!(distinct.len(), 2, "byte {at}");
+        }
+    }
+}
+
+#[test]
+fn volume_slices_stack() {
+    let mut bytes = b"TEXV0005\0TEXI0001\0".to_vec();
+    for value in [0i32, 0x42, 2, 2, 2, 2, 2, 0] {
+        bytes.extend(value.to_le_bytes());
+    }
+    bytes.extend(b"TEXB0003\0");
+    for value in [1i32, -1, 1, 2, 2, 2, 0, 0, 32] {
+        bytes.extend(value.to_le_bytes());
+    }
+    bytes.extend((0..32u8).collect::<Vec<_>>());
+    let mip = &parse(&bytes, None).unwrap().images[0][0];
+    assert_eq!((mip.width, mip.height), (2, 4));
+    assert_eq!(mip.data.len(), 32);
 }

@@ -2,6 +2,7 @@ use std::path::Path;
 
 pub const VIDEO_EXTS: &[&str] =
     &["mp4", "mkv", "webm", "mov", "avi", "m4v", "flv", "wmv", "h264", "ivf"];
+pub const STILL_EXTS: &[&str] = &["jpg", "jpeg", "png", "webp", "bmp", "gif", "tiff", "tif"];
 
 pub fn is_video_path(path: &str) -> bool {
     Path::new(path).extension().and_then(|extension| extension.to_str()).is_some_and(|extension| {

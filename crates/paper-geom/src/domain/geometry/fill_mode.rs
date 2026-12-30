@@ -26,6 +26,10 @@ impl FillMode {
             Self::Span => "span",
         }
     }
+
+    pub const fn keeps_pixel_size(self) -> bool {
+        matches!(self, Self::Center | Self::Tile)
+    }
 }
 
 impl std::str::FromStr for FillMode {
@@ -33,6 +37,18 @@ impl std::str::FromStr for FillMode {
 
     fn from_str(name: &str) -> Result<Self, ()> {
         Self::ALL.into_iter().find(|mode| mode.as_str() == name).ok_or(())
+    }
+}
+
+pub const FILL_PLAIN: i32 = 0;
+pub const FILL_LETTERBOX: i32 = 1;
+pub const FILL_TILE: i32 = 2;
+
+pub const fn fill_flag(mode: FillMode) -> i32 {
+    match mode {
+        FillMode::Fit | FillMode::Center => FILL_LETTERBOX,
+        FillMode::Tile => FILL_TILE,
+        FillMode::Fill | FillMode::Stretch | FillMode::Span => FILL_PLAIN,
     }
 }
 

@@ -169,6 +169,7 @@ impl ReceiverHarness {
         });
         let outputs = vec![VoiceOutput {
             consumer,
+            stop: stop.clone(),
             gain: gain.clone(),
             hold: hold.clone(),
             flush: flush.clone(),
@@ -622,20 +623,20 @@ fn once_completion(churn: bool) {
             while mixer.voice_playing("once") {
                 assert!(std::time::Instant::now() < deadline);
                 assert!(mixer.voice("once", VoiceOp::Gain(1.0)));
-                mixer.events.notify();
+                mixer.transport.events.notify();
                 mixer.poll();
                 std::thread::sleep(Duration::from_millis(1));
             }
         } else {
             read_signal(wake.read_fd());
-            assert!(mixer.events.pending.load(Ordering::Acquire));
+            assert!(mixer.transport.events.pending.load(Ordering::Acquire));
         }
         wake.drain();
         assert!(!mixer.voice_playing("once"));
         assert!(!mixer.voices[0].eof_pending.load(Ordering::Acquire));
         assert!(!mixer.voices[0].needs_output());
         mixer.poll();
-        assert!(!mixer.events.pending.load(Ordering::Acquire));
+        assert!(!mixer.transport.events.pending.load(Ordering::Acquire));
         audio_checkpoint("paused");
     }
     drop(mixer);
@@ -726,7 +727,7 @@ fn buffer_duration_rounds_up() {
 #[test]
 #[ignore = "requires isolated output, monitor capture and stdin handshake"]
 fn real_player_lifecycle() {
-    let player = crate::AudioPlayer::new(&tone(0).expect("audio fixture required"), true, 100)
+    let player = crate::AudioPlayer::new(&tone(0).expect("audio fixture required"), true, 100, 0.0)
         .unwrap()
         .unwrap();
     audio_checkpoint("ready");

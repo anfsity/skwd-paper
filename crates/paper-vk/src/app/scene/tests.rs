@@ -17,6 +17,7 @@ fn flat_scene_rebuild() -> Result<()> {
         layer.center = (canvas * 0.5, canvas * 0.5);
         layer.size = (canvas, canvas);
         let mut model = SceneModel {
+            shortcuts: None,
             reflection: paper_scene::model::ReflectionUse::default(),
             clear_enabled: true,
             unreflected: BTreeSet::new(),
@@ -40,6 +41,7 @@ fn flat_scene_rebuild() -> Result<()> {
             perspective_fov: 95.0,
             camera_view: paper_scene::model::CameraView::UNIT,
             camera: None,
+            spatial: false,
             projection: paper_scene::model::ProjectionMode::Orthographic,
             clear: [0.0; 3],
             ambient: [1.0; 3],
@@ -108,6 +110,33 @@ fn texture_interning_uses_exact_payload_and_sampler_identity() {
     let mut linear = texture_key(&[1, 2, 3, 4, 5, 6, 7, 8], true, false);
     linear.sampling = vk::MipSampling::Linear;
     assert_eq!(slots.get(&linear), None);
+}
+
+#[test]
+#[ignore = "requires a Vulkan device"]
+fn media_slot_per_placeholder() -> Result<()> {
+    let shared = crate::shared::test_device();
+    let mut renderer = shared_renderer(&shared, 4, 4)?;
+    let mut textures = SceneTextures::default();
+    let mut interner = TextureInterner::new(None);
+    let current = paper_scene::model::MediaTexture::Current;
+    let mut placed = |rgba: [u8; 4]| {
+        let mut authored = paper_scene::model::solid_texture();
+        authored.pixels = std::sync::Arc::new(paper_scene::tex::Pixels::rgba(1, 1, rgba.to_vec()));
+        let mut texture = current.placeholder(Some(authored));
+        interner.intern_texture(
+            &mut renderer,
+            &mut textures,
+            &mut texture,
+            vk::MipSampling::Disabled,
+        )
+    };
+    let slots = [placed([255, 0, 0, 255])?, placed([0, 255, 0, 255])?, placed([255, 0, 0, 255])?];
+    for texture in textures {
+        renderer.destroy_scene_texture(texture);
+    }
+    assert_eq!(slots, [0, 1, 0]);
+    Ok(())
 }
 
 #[test]
@@ -239,6 +268,29 @@ fn configured_scene_limit_still_bounds_output_raster() {
         scene_dimensions_for_outputs((3840.0, 2160.0), 2048, &[(3840, 2160)], FillMode::Fill);
 
     assert_eq!(dimensions.raster, (2048, 1152));
+}
+
+#[test]
+fn scene_reports_fixed_size() {
+    crate::fill::use_test_mode(FillMode::Center);
+    for (canvas, shown) in [((800, 450), (800, 450)), ((7680, 4320), (4096, 2304))] {
+        let (width, height) = canvas;
+        let root = tempfile::tempdir().unwrap();
+        let scene = serde_json::json!({
+            "general":{"orthogonalprojection":{"width":width,"height":height}},
+            "objects":[{"id":1,"image":"models/flat.json","origin":"8 8 0","size":"16 16"}],
+        })
+        .to_string();
+        let package = super::effect_lifetime_tests::package_bytes(&[
+            ("scene.json", scene.as_bytes()),
+            ("models/flat.json", br#"{"material":"materials/flat.json"}"#),
+            ("materials/flat.json", br#"{"passes":[{"shader":"flat"}]}"#),
+        ]);
+        std::fs::write(root.path().join("scene.pkg"), package).unwrap();
+        let dir = root.path().to_str().unwrap();
+        let properties = paper_scene::model::Properties::default();
+        assert_eq!(fixed_size(dir, &properties, (1280, 720)).unwrap(), Some(shown), "{canvas:?}");
+    }
 }
 
 #[test]
@@ -396,11 +448,14 @@ fn passive_target_quad_crops_padded_texture_at_layer_extent() {
         fullscreen: false,
         geometry: None,
         composition_size: None,
+        effect_gated: false,
         copy_background: false,
         compose_depth: false,
         solid: false,
         base_scene_input: false,
         effects: Vec::new(),
+        composite: None,
+        text_composite: None,
     };
 
     let quad = passive_target_quad(&layer, 7, ash::vk::Extent2D { width: 300, height: 500 });
@@ -458,11 +513,14 @@ fn active_and_passive_duplicate_ids_remain_ambiguous() {
         fullscreen: false,
         geometry: None,
         composition_size: None,
+        effect_gated: false,
         copy_background: false,
         compose_depth: false,
         solid: false,
         base_scene_input: false,
         effects: Vec::new(),
+        composite: None,
+        text_composite: None,
     };
     let layers = [layer("active"), layer("passive")];
     let active_layers = BTreeSet::from([0]);
@@ -573,6 +631,14 @@ fn strict_startup_rejects_pipeline_fallback_but_best_effort_accepts_it() {
     assert!(error.contains("shader compile failed"));
 }
 
+fn extract_audio(
+    pkg: &paper_scene::pkg::Package,
+    properties: &paper_scene::model::Properties,
+) -> Result<Option<SceneAudio>> {
+    paper_runtime::testing::remove_scratch_at_exit();
+    SceneAudio::extract(pkg, properties)
+}
+
 pub(super) fn sound_package(files: &[(&str, &[u8])]) -> paper_scene::pkg::Package {
     let mut bytes = Vec::new();
     let push = |bytes: &mut Vec<u8>, text: &str| {
@@ -615,7 +681,7 @@ fn preset_sound_visibility_and_user_override_share_scene_defaults() {
     let defaults = paper_scene::model::Properties::new();
     let properties = super::properties::resolved(preset.to_str().unwrap(), &defaults);
     assert!(paper_scene::sound::scene_sounds(&package, &properties).unwrap().is_empty());
-    let overrides = paper_scene::model::Properties::from([("music".into(), vec![1.0])]);
+    let overrides = paper_scene::model::Properties::from([("music".into(), vec![1.0].into())]);
     let properties = super::properties::resolved(preset.to_str().unwrap(), &overrides);
     assert_eq!(paper_scene::sound::scene_sounds(&package, &properties).unwrap().len(), 1);
     let properties = super::properties::resolved(parent.to_str().unwrap(), &defaults);
@@ -638,7 +704,7 @@ fn every_scene_sound_is_staged_as_its_own_voice_with_the_authored_playback() {
         ("s/b.ogg", b"b"),
         ("s/hit.ogg", b"hit"),
     ]);
-    let audio = SceneAudio::extract(&pkg, &paper_scene::model::Properties::new())
+    let audio = extract_audio(&pkg, &paper_scene::model::Properties::new())
         .unwrap()
         .expect("scene declares sounds");
     let voices = audio.voices();
@@ -669,7 +735,7 @@ fn a_scene_without_playable_sounds_produces_no_audio() {
         "scene.json",
         br#"{"objects":[{"sound":"s/missing.ogg"},{"image":"models/bg.json"}]}"#,
     )]);
-    assert!(SceneAudio::extract(&pkg, &paper_scene::model::Properties::new()).unwrap().is_none());
+    assert!(extract_audio(&pkg, &paper_scene::model::Properties::new()).unwrap().is_none());
 }
 
 #[test]
@@ -678,12 +744,12 @@ fn a_user_bound_sound_volume_follows_the_scene_property() {
         "volume":{"user":"music_volume","value":0.9}}]}"#;
     let pkg = sound_package(&[("scene.json", scene), ("s/theme.ogg", b"theme")]);
     let baked =
-        SceneAudio::extract(&pkg, &paper_scene::model::Properties::new()).unwrap().expect("sound");
+        extract_audio(&pkg, &paper_scene::model::Properties::new()).unwrap().expect("sound");
     assert!((baked.voices()[0].gain - 0.9).abs() < f32::EPSILON);
 
     let mut properties = paper_scene::model::Properties::new();
-    properties.insert("music_volume".into(), vec![0.2]);
-    let tuned = SceneAudio::extract(&pkg, &properties).unwrap().expect("sound");
+    properties.insert("music_volume".into(), vec![0.2].into());
+    let tuned = extract_audio(&pkg, &properties).unwrap().expect("sound");
     assert!((tuned.voices()[0].gain - 0.2).abs() < f32::EPSILON);
 }
 
@@ -775,6 +841,21 @@ fn scene_perspective_keeps_the_centre_and_depth_in_range() {
     assert!(right[0] / right[3] > 0.0);
     let up = transform(&m, [960.0, 1000.0, 0.0, 1.0]);
     assert!(up[1] / up[3] < 0.0);
+}
+
+#[test]
+fn object_depth_reverses() {
+    for (height, fov, far) in [(1080.0, 95.0, 15_000.0), (8000.0, 21.0, 22_582.07)] {
+        let source = [0.0, 0.0, height, height];
+        let [x, y, eye] = perspective_eye(source, fov);
+        let matrix = scene_perspective(source, fov, true);
+        let near = transform(&matrix, [x, y, eye - 5.0, 1.0]);
+        let back = transform(&matrix, [x, y, eye - far, 1.0]);
+        assert!((near[2] / near[3] - 1.0).abs() < 1e-6, "{near:?}");
+        assert!((back[2] / back[3]).abs() < 1e-3, "{back:?}");
+        let edge = transform(&matrix, [x, y + 100.0, 0.0, 1.0]);
+        assert!((edge[1] / edge[3] - camera_scale(fov) * 100.0 / eye).abs() < 1e-6);
+    }
 }
 
 #[test]
@@ -894,6 +975,56 @@ fn camera_depth_reverses() {
     assert!(far[2].abs() < 0.000_001);
     let above = transform(&matrix, [0.0, 1.0, -5.0, 1.0]);
     assert!(above[1] > 0.0);
+}
+
+fn near_fade(matrix: &Mat4, point: [f32; 3], plane: [f32; 4]) -> f32 {
+    let clip = transform(matrix, [point[0], point[1], point[2], 1.0]);
+    clip.iter().zip(plane).map(|(value, weight)| value * weight).sum()
+}
+
+#[test]
+fn authored_near_fade() {
+    let camera = Camera {
+        eye: [1.0, 2.0, 3.0],
+        center: [1.0, 2.0, 2.0],
+        up: [0.0, 1.0, 0.0],
+        fov: 50.0,
+        near: 0.01,
+        far: 10000.0,
+    };
+    for (object, d3d_clip) in [(None, false), (Some(object_depth(500.0)), true)] {
+        let (matrix, ..) = authored_perspective(camera, (1280.0, 720.0), d3d_clip);
+        let plane = particle_near_fade(Some(camera), object);
+        for (depth, fade) in [(camera.near, 0.0), (camera.near + NEAR_FADE_DEPTH, 1.0)] {
+            let point = [1.1, 1.9, camera.eye[2] - depth];
+            assert!((near_fade(&matrix, point, plane) - fade).abs() < 1e-3, "{depth}");
+        }
+    }
+}
+
+#[test]
+fn perspective_near_fade() {
+    let source = [0.0, 0.0, 1920.0, 1080.0];
+    let [x, y, eye] = perspective_eye(source, 95.0);
+    let plane = particle_near_fade(None, Some(object_depth(eye)));
+    for d3d_clip in [false, true] {
+        let matrix = scene_perspective(source, 95.0, d3d_clip);
+        for (depth, fade) in
+            [(PERSPECTIVE_PARTICLE_NEAR, 0.0), (PERSPECTIVE_PARTICLE_NEAR + NEAR_FADE_DEPTH, 1.0)]
+        {
+            let point = [x + 0.5, y - 0.5, eye - depth];
+            assert!((near_fade(&matrix, point, plane) - fade).abs() < 1e-3, "{depth}");
+        }
+    }
+}
+
+#[test]
+fn ortho_never_fades() {
+    let plane = particle_near_fade(None, None);
+    let matrix = scene_ortho((1920.0, 1080.0), true);
+    for point in [[0.0, 0.0, 0.0], [960.0, 540.0, -2000.0], [10.0, 20.0, 1999.0]] {
+        assert_eq!(near_fade(&matrix, point, plane), 1.0);
+    }
 }
 
 #[test]
@@ -1039,11 +1170,14 @@ fn layer_model_matrix_composes_origin_rotation_and_scale_without_size() {
         fullscreen: false,
         geometry: None,
         composition_size: None,
+        effect_gated: false,
         copy_background: false,
         compose_depth: false,
         solid: false,
         base_scene_input: false,
         effects: Vec::new(),
+        composite: None,
+        text_composite: None,
     };
     let (model, inv) = layer_model_matrix(LayerPose::from(&layer), (1920.0, 1080.0));
     let x_axis = transform(&model, [1.0, 0.0, 0.0, 0.0]);
@@ -1224,6 +1358,7 @@ pub(super) fn test_layer(visible: bool, effects: usize) -> paper_scene::model::L
         fullscreen: false,
         geometry: None,
         composition_size: None,
+        effect_gated: false,
         copy_background: false,
         compose_depth: false,
         solid: false,
@@ -1233,6 +1368,8 @@ pub(super) fn test_layer(visible: bool, effects: usize) -> paper_scene::model::L
         kind: paper_scene::model::LayerKind::Image,
         mouse: paper_scene::mouse::LayerMouse::default(),
         effects: Vec::new(),
+        composite: None,
+        text_composite: None,
     };
     layer.effects = (0..effects)
         .map(|_| paper_scene::effects::Effect {
@@ -1272,10 +1409,8 @@ pub(super) struct DynamicParticleFixture {
 impl DynamicParticleFixture {
     pub(super) fn new() -> Result<Self> {
         let package = particle_package();
-        let mut model = paper_scene::model::load_with(
-            &package,
-            &paper_scene::effects::Assets::discover(Some("/nonexistent")),
-        )?;
+        let mut model =
+            paper_scene::model::load_with(&package, &paper_scene::effects::Assets::new(None))?;
         anyhow::ensure!(model.skipped.is_empty(), "particle fixture skipped: {:?}", model.skipped);
         model.particles.clear();
         let mut backdrop = test_layer(false, 0);
@@ -1302,10 +1437,8 @@ impl DynamicParticleFixture {
     }
 
     pub(super) fn layer(&self, id: &str) -> Result<paper_scene::model::ParticleLayer> {
-        let mut scene = paper_scene::model::load_with(
-            &self.package,
-            &paper_scene::effects::Assets::discover(Some("/nonexistent")),
-        )?;
+        let mut scene =
+            paper_scene::model::load_with(&self.package, &paper_scene::effects::Assets::new(None))?;
         let mut layer = scene.particles.pop().context("particle fixture missing")?;
         anyhow::ensure!(layer.system.pass.is_some(), "particle fixture shader pass unavailable");
         anyhow::ensure!(
@@ -1331,8 +1464,7 @@ impl DynamicParticleFixture {
 
     fn media_layer(&self, id: &str) -> Result<paper_scene::model::ParticleLayer> {
         let mut layer = self.layer(id)?;
-        layer.system.texture.as_mut().context("particle texture missing")?.system_texture =
-            Some(paper_scene::model::MediaTexture::Current);
+        layer.system.texture = Some(paper_scene::model::MediaTexture::Current.texture());
         Ok(layer)
     }
 }
@@ -1356,12 +1488,152 @@ fn scripted_particle_model(script: &str) -> Result<SceneModel> {
         })
         .collect();
     let package = sound_package(&files);
-    let model = paper_scene::model::load_with(
-        &package,
-        &paper_scene::effects::Assets::discover(Some("/nonexistent")),
-    )?;
+    let model = paper_scene::model::load_with(&package, &paper_scene::effects::Assets::new(None))?;
     assert!(model.skipped.is_empty(), "{:?}", model.skipped);
     Ok(model)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum FadeShader {
+    Legacy,
+    Declared,
+    DepthOffset,
+}
+
+fn fade_shaders(shader: FadeShader) -> [String; 3] {
+    let vertex = "attribute vec3 a_Position;\nattribute vec4 a_TexCoordVec4;\nattribute vec4 a_TexCoordVec4C1;\nattribute vec4 a_Color;\nvarying vec4 v_Color;\nvoid main(){gl_Position=vec4(a_Position,a_TexCoordVec4.w);v_Color=a_Color;}\n";
+    let (uniform, fade, alpha) = match shader {
+        FadeShader::Legacy => ("", "1.0", ""),
+        FadeShader::Declared => (
+            "#if GS_ENABLED\nuniform vec4 g_ParticleNearFadePlane;\n#endif\n",
+            "dot(v.gl_Position,g_ParticleNearFadePlane)",
+            "#if GS_ENABLED\ncolor.a*=smoothstep(0.0,1.0,v_TexCoord.z);\n#endif\n",
+        ),
+        FadeShader::DepthOffset => (
+            "uniform vec4 g_ParticleNearFadePlane;\n#if DEPTHOFFSET\nuniform mat4 g_ViewProjectionMatrix;\nuniform vec3 g_ViewForward;\nuniform float g_DepthOffset; // {\"material\":\"depthoffset\",\"default\":1.0}\n#endif\n",
+            "dot(v.gl_Position-mul(vec4(g_ViewForward*g_DepthOffset,0.0),g_ViewProjectionMatrix),g_ParticleNearFadePlane)",
+            "color.a*=smoothstep(0.0,1.0,v_TexCoord.z);\n",
+        ),
+    };
+    let geometry = format!(
+        "uniform mat4 g_ModelViewProjectionMatrix;\n{uniform}in vec4 v_Color;\nin vec4 gl_Position;\nout vec3 v_TexCoord;\nout vec4 v_Color;\nout vec4 gl_Position;\nPS_INPUT corner(vec2 offset, in VS_OUTPUT IN){{\nPS_INPUT v;\nvec3 position=IN.gl_Position.xyz+vec3((offset-0.5)*IN.gl_Position.w,0.0);\nv.gl_Position=mul(vec4(position,1.0),g_ModelViewProjectionMatrix);\nv.v_TexCoord=vec3(offset,{fade});\nv.v_Color=IN.v_Color;\nreturn v;\n}}\n[maxvertexcount(4)]\nvoid main() {{\nOUT.Append(corner(vec2(0,0),IN[0]));\nOUT.Append(corner(vec2(0,1),IN[0]));\nOUT.Append(corner(vec2(1,0),IN[0]));\nOUT.Append(corner(vec2(1,1),IN[0]));\n}}\n"
+    );
+    let fragment = format!(
+        "varying vec3 v_TexCoord;\nvarying vec4 v_Color;\nvoid main(){{\nvec4 color=vec4(1.0,0.0,0.0,1.0);\n{alpha}gl_FragColor=color;\n}}\n"
+    );
+    [vertex.to_owned(), geometry, fragment]
+}
+
+fn fade_red(scene: &serde_json::Value, flags: u32, shader: FadeShader) -> Result<u8> {
+    let tex = effect_lifetime_tests::texture_levels(&[paper_scene::tex::MipLevel {
+        width: 1,
+        height: 1,
+        data: vec![255; 4],
+    }]);
+    let mut scene = scene.clone();
+    scene["objects"] =
+        serde_json::json!([{"id":1,"particle":"particles/p.json","origin":"128 128 0"}]);
+    let scene = serde_json::to_vec(&scene)?;
+    let particle = serde_json::to_vec(&serde_json::json!({
+        "flags":flags,
+        "renderer":[{"name":"sprite"}],
+        "material":"materials/p.json",
+        "emitter":[{"name":"boxrandom","rate":20}],
+        "initializer":[{"name":"lifetimerandom","min":10,"max":10},{"name":"sizerandom","min":64,"max":64}]
+    }))?;
+    let [vertex, geometry, fragment] = fade_shaders(shader);
+    let material = if shader == FadeShader::DepthOffset {
+        br#"{"passes":[{"shader":"fade","textures":["mask"],"blending":"translucent","combos":{"DEPTHOFFSET":1}}]}"#.as_slice()
+    } else {
+        br#"{"passes":[{"shader":"fade","textures":["mask"],"blending":"translucent"}]}"#.as_slice()
+    };
+    let package = sound_package(&[
+        ("scene.json", &scene),
+        ("particles/p.json", &particle),
+        ("materials/p.json", material),
+        ("materials/mask.tex", &tex),
+        ("shaders/fade.vert", vertex.as_bytes()),
+        ("shaders/fade.geom", geometry.as_bytes()),
+        ("shaders/fade.frag", fragment.as_bytes()),
+    ]);
+    let mut model =
+        paper_scene::model::load_with(&package, &paper_scene::effects::Assets::new(None))?;
+    anyhow::ensure!(model.skipped.is_empty(), "{:?}", model.skipped);
+    let shared = crate::shared::test_device();
+    let mut group = build_group(&shared, &mut model, true, &[(256, 256)], FillMode::Fit)?;
+    anyhow::ensure!(
+        !group.particles.is_empty()
+            && group.particles.iter().all(|particle| particle
+                .engines
+                .first()
+                .is_some_and(|engine| engine.mesh == vk::ParticleMesh::SpritePoints)),
+        "geometry pipeline missing"
+    );
+    group.compose(0.5, 0.5)?;
+    let (width, height, pixels) = group.read_canvas()?;
+    group.destroy();
+    let centre = ((height / 2 * width + width / 2) * 4) as usize;
+    Ok(pixels[centre])
+}
+
+fn fade_scenes() -> [(serde_json::Value, u32, bool); 4] {
+    let ortho = serde_json::json!({"general":{"orthogonalprojection":{"width":256,"height":256}}});
+    let camera = |eye: &str| {
+        serde_json::json!({
+            "camera":{"eye":eye,"center":"128 128 0","up":"0 1 0"},
+            "general":{"nearz":0.01,"farz":10000,"fov":50}
+        })
+    };
+    [
+        (ortho.clone(), 0, true),
+        (ortho, 4, true),
+        (camera("128 128 300"), 0, true),
+        (camera("128 128 0.011"), 0, false),
+    ]
+}
+
+const FADE_LIT: u8 = 240;
+const FADE_DARK: u8 = 32;
+
+#[test]
+#[ignore = "requires a Vulkan device"]
+fn near_fade_draws() -> Result<()> {
+    for (scene, flags, visible) in fade_scenes() {
+        let drawn = fade_red(&scene, flags, FadeShader::Declared)?;
+        let expected = if visible { drawn >= FADE_LIT } else { drawn <= FADE_DARK };
+        assert!(expected, "{scene} flags {flags}: {drawn}");
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a Vulkan device"]
+fn depth_offset_fades() -> Result<()> {
+    let camera = |eye: &str| {
+        serde_json::json!({
+            "camera":{"eye":eye,"center":"128 128 0","up":"0 1 0"},
+            "general":{"nearz":0.01,"farz":10000,"fov":50}
+        })
+    };
+    let ortho = serde_json::json!({"general":{"orthogonalprojection":{"width":256,"height":256}}});
+    for (scene, flags, visible) in
+        [(camera("128 128 1.012"), 0, false), (camera("128 128 300"), 0, true), (ortho, 4, true)]
+    {
+        let drawn = fade_red(&scene, flags, FadeShader::DepthOffset)?;
+        let expected = if visible { drawn >= FADE_LIT } else { drawn <= FADE_DARK };
+        assert!(expected, "{scene} flags {flags}: {drawn}");
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a Vulkan device"]
+fn legacy_particles_draw() -> Result<()> {
+    for (scene, flags, _) in fade_scenes() {
+        let drawn = fade_red(&scene, flags, FadeShader::Legacy)?;
+        assert!(drawn >= FADE_LIT, "{scene} flags {flags}: {drawn}");
+    }
+    Ok(())
 }
 
 #[test]
@@ -1754,7 +2026,7 @@ fn sprite_trail_pixels() -> Result<()> {
     let package = paper_scene::pkg::Package::parse(std::fs::read(path)?)?;
     let mut model = paper_scene::model::load_with(
         &package,
-        &paper_scene::effects::Assets::discover(Some(&assets)),
+        &paper_scene::effects::Assets::discover(Some(&assets), None),
     )?;
     assert!(model.skipped.is_empty(), "{:?}", model.skipped);
     assert_eq!(model.particles.len(), 6);
@@ -1815,7 +2087,7 @@ fn clock_pixels(prewarm: bool) -> Result<(image::RgbaImage, image::RgbaImage)> {
     let package = paper_scene::pkg::Package::parse(std::fs::read(path)?)?;
     let mut model = paper_scene::model::load_with(
         &package,
-        &paper_scene::effects::Assets::discover(Some(&assets)),
+        &paper_scene::effects::Assets::discover(Some(&assets), None),
     )?;
     assert!(model.skipped.is_empty(), "{:?}", model.skipped);
     assert_eq!(model.particles.len(), 6);
@@ -1836,7 +2108,7 @@ fn clock_pixels(prewarm: bool) -> Result<(image::RgbaImage, image::RgbaImage)> {
         particle.followers = paper_scene::particles::Followers::default();
     }
     if prewarm {
-        prewarm_particles(&mut group.particles, 0, particle_clock(0.0));
+        prewarm_particles(&mut group.particles, 0, super::DEFAULT_SCENE_FPS, particle_clock(0.0));
     }
     group.step_particles(particle_clock(clock[0]))?;
     for (particle, rate) in group.particles.iter_mut().zip(scripted_rates) {
@@ -1934,7 +2206,7 @@ fn rope_history_pixels() -> Result<()> {
     let package = paper_scene::pkg::Package::parse(std::fs::read(path)?)?;
     let mut model = paper_scene::model::load_with(
         &package,
-        &paper_scene::effects::Assets::discover(Some(&assets)),
+        &paper_scene::effects::Assets::discover(Some(&assets), None),
     )?;
     assert!(model.skipped.is_empty(), "{:?}", model.skipped);
     assert_eq!(model.particles.len(), 6);
@@ -1966,7 +2238,7 @@ fn rope_buffer_demand() -> Result<()> {
     let package = paper_scene::pkg::Package::parse(std::fs::read(path)?)?;
     let mut model = paper_scene::model::load_with(
         &package,
-        &paper_scene::effects::Assets::discover(Some(&assets)),
+        &paper_scene::effects::Assets::discover(Some(&assets), None),
     )?;
     anyhow::ensure!(model.skipped.is_empty(), "{:?}", model.skipped);
     model
@@ -2041,7 +2313,7 @@ fn dynamic_media_retires() -> Result<()> {
     let mut fixture = DynamicParticleFixture::new()?;
     let baseline = fixture.group.textures.len();
     let textures = vk::Renderer::scene_texture_live_allocations();
-    let kind = paper_scene::model::MediaTexture::Current;
+    let kind = MediaKey::of(&paper_scene::model::MediaTexture::Current.texture()).unwrap();
     for id in ["@dynamic-media-1", "@dynamic-media-2"] {
         let layer = fixture.media_layer(id)?;
         fixture.group.add_dynamic_particle(layer)?;
@@ -2132,14 +2404,13 @@ fn dynamic_video_retires() -> Result<()> {
 #[ignore = "requires a Vulkan device"]
 fn static_media_survives() -> Result<()> {
     let fixture = DynamicParticleFixture::new()?;
-    let kind = paper_scene::model::MediaTexture::Current;
-    let mut model = paper_scene::model::load_with(
-        &fixture.package,
-        &paper_scene::effects::Assets::discover(Some("/nonexistent")),
-    )?;
+    let current = paper_scene::model::MediaTexture::Current;
+    let kind = MediaKey::of(&current.texture()).unwrap();
+    let mut model =
+        paper_scene::model::load_with(&fixture.package, &paper_scene::effects::Assets::new(None))?;
     let mut static_layer = test_layer(true, 0);
     static_layer.id = "static-media".into();
-    static_layer.texture = kind.texture();
+    static_layer.texture = current.texture();
     model.layers.push(static_layer);
     model.particles.clear();
     model.canvas = (256.0, 256.0);
@@ -2384,9 +2655,16 @@ pub(super) fn mesh_sampler_model(scene: &[u8], material: &[u8], fragment: &[u8])
         height: 1,
         data: vec![255; 4],
     }]);
+    let mips =
+        effect_lifetime_tests::texture_levels(&[4, 2, 1].map(|side| paper_scene::tex::MipLevel {
+            width: side,
+            height: side,
+            data: vec![255; (side * side) as usize * 4],
+        }));
     let package = sound_package(&[
         ("scene.json", scene),
         ("materials/textures/white.tex", &white),
+        ("materials/textures/mips.tex", &mips),
         ("models/mesh.mdl", &mesh),
         ("models/reader.mdl", &reader),
         ("materials/look.json", br#"{"passes":[{"shader":"look","textures":["_rt_Reflection"],"blending":"normal"}]}"#),
@@ -2401,11 +2679,8 @@ pub(super) fn mesh_sampler_model(scene: &[u8], material: &[u8], fragment: &[u8])
         ("shaders/mesh.vert", b"#include \"common.h\"\nattribute vec3 a_Position;\nuniform mat4 g_ModelViewProjectionMatrix;\nvoid main(){gl_Position=mul(vec4(a_Position,1.0),g_ModelViewProjectionMatrix);}"),
         ("shaders/mesh.frag", b"void main(){gl_FragColor=vec4(1.0,0.0,0.0,1.0);}"),
     ]);
-    let model = paper_scene::model::load_with(
-        &package,
-        &paper_scene::effects::Assets::discover(Some("/nonexistent")),
-    )
-    .unwrap();
+    let model =
+        paper_scene::model::load_with(&package, &paper_scene::effects::Assets::new(None)).unwrap();
     assert!(model.skipped.is_empty(), "{:?}", model.skipped);
     model
 }
@@ -2438,7 +2713,7 @@ fn background_only_scenes_distinguish_hidden_content_from_failed_content() {
         let scene = json!({"general":{"clearcolor":"0 1 0"},"objects":objects}).to_string();
         let package = sound_package(&[("scene.json", scene.as_bytes()), ("broken.json", b"{}")]);
         let model =
-            paper_scene::model::load_with(&package, &paper_scene::effects::Assets::discover(None))
+            paper_scene::model::load_with(&package, &paper_scene::effects::Assets::new(None))
                 .unwrap();
         assert!(model.layers.is_empty() && model.particles.is_empty());
         assert_eq!(validate_scene_content(&model).is_ok(), expected, "{scene}");
@@ -2446,8 +2721,7 @@ fn background_only_scenes_distinguish_hidden_content_from_failed_content() {
     }
     let package = sound_package(&[("scene.json", b"{}")]);
     let model =
-        paper_scene::model::load_with(&package, &paper_scene::effects::Assets::discover(None))
-            .unwrap();
+        paper_scene::model::load_with(&package, &paper_scene::effects::Assets::new(None)).unwrap();
     assert!(validate_scene_content(&model).is_err());
 }
 
@@ -2615,7 +2889,7 @@ fn matching_scene_pixels(groups: &mut [Group; 2], phase: &str) -> Vec<u8> {
 #[ignore = "requires Vulkan"]
 fn sorting_changes_native_overlap() {
     let mut scene = serde_json::json!({"general":{"orthogonalprojection":{"width":16,"height":16}},"objects":[
-        {"id":10,"name":"red","origin":"8 8 0","size":"16 16","color":"1 0 0","alpha":{"value":1,"script":"export function init(){thisScene.sortLayer(thisLayer,2);} export function update(){if(engine.runtime>0)thisScene.sortLayer(thisLayer,engine.runtime<2?0:2);return 1;}"}},
+        {"id":10,"name":"red","origin":"8 8 0","size":"16 16","color":"1 0 0","alpha":{"value":1,"script":"export function init(){thisScene.sortLayer(thisLayer,2);} export function update(){if(engine.runtime>=1)thisScene.sortLayer(thisLayer,engine.runtime<2?0:2);return 1;}"}},
         {"id":15,"name":"unused"},
         {"id":20,"name":"green","origin":"8 8 0","size":"16 16","color":"0 1 0"}
     ]});
@@ -2642,6 +2916,7 @@ fn sorting_changes_native_overlap() {
         })
         .collect();
     let mut model = SceneModel {
+        shortcuts: None,
         reflection: paper_scene::model::ReflectionUse::default(),
         clear_enabled: true,
         unreflected: BTreeSet::new(),
@@ -2665,6 +2940,7 @@ fn sorting_changes_native_overlap() {
         perspective_fov: 95.0,
         camera_view: paper_scene::model::CameraView::UNIT,
         camera: None,
+        spatial: false,
         projection: paper_scene::model::ProjectionMode::Orthographic,
         clear: [0.0; 3],
         ambient: [1.0; 3],
@@ -2846,7 +3122,7 @@ fn material_failure_releases_resources() -> Result<()> {
         ("shaders/good.frag", b"uniform sampler2D g_Texture0;\nvoid main(){gl_FragColor=texSample2D(g_Texture0,vec2(0.5,0.5));}"),
         ("shaders/bad.frag", b"uniform sampler2D g_Texture1;\nvoid main(){gl_FragColor=texSample2D(g_Texture1,vec2(0.5,0.5));}"),
     ]);
-    let assets = paper_scene::effects::Assets::discover(Some("/nonexistent"));
+    let assets = paper_scene::effects::Assets::new(None);
     for _ in 0..16 {
         let mut model = paper_scene::model::load_with(&package, &assets)?;
         for name in ["good", "bad"] {
@@ -2878,6 +3154,7 @@ fn material_failure_releases_resources() -> Result<()> {
                 values: BTreeMap::new(),
                 target: None,
                 binds: Vec::new(),
+                writes_alpha: false,
             };
             layer.material = Some(paper_scene::effects::material::Material {
                 state: paper_scene::effects::material::ImageState::default(),
@@ -2886,6 +3163,7 @@ fn material_failure_releases_resources() -> Result<()> {
                 pass,
                 blend: paper_scene::effects::PassBlend::Copy,
                 texture_copy: false,
+                fog: false,
             });
             model.layers.push(layer);
         }
@@ -2895,7 +3173,8 @@ fn material_failure_releases_resources() -> Result<()> {
             false,
             vk::MipSampling::Disabled,
         )?;
-        let mut textures = vec![texture];
+        let mut textures = SceneTextures::default();
+        textures.push(texture);
         let mut interner = TextureInterner {
             device: Some(&shared),
             media_slots: HashMap::new(),
@@ -3323,7 +3602,7 @@ fn automatic_output_presentation() -> Result<()> {
     let mut presenter = build_presenter(&shared, SIZE.0, SIZE.1, 1, None)?;
     let bytes = u64::from(SIZE.0) * u64::from(SIZE.1) * RGBA_CHANNELS as u64;
     let readback = presenter.renderer.create_readback_buf(bytes)?;
-    presenter.present(&group.target, 0)?;
+    presenter.present(&group.target, &group.look(), 0)?;
     presenter.wait_render()?;
     presenter.read_export_to(0, &readback)?;
     presenter.wait_render()?;
@@ -3557,16 +3836,16 @@ fn text_resize_reallocates() -> Result<()> {
     let old = group.fx[0].ping.get(&group.fx_pool).extent;
     let extent = (old.width, old.height);
     let before = group.effect_target_allocation_bytes();
-    group.resize_text_effect(layer, (extent.0 / 2, extent.1))?;
+    group.resize_text_effect(layer, (extent.0 / 2, extent.1), [1.0; 2])?;
     assert!(group.effect_target_allocation_bytes() < before);
-    group.resize_text_effect(layer, extent)?;
+    group.resize_text_effect(layer, extent, [1.0; 2])?;
     assert_eq!(group.effect_target_allocation_bytes(), before);
     let view = group.fx[0].ping.get(&group.fx_pool).view;
     for effect in &mut group.fx[0].effects {
         effect.visible = false;
     }
     let allocations = group.renderer.scene_image_allocations();
-    group.resize_text_effect(layer, (8192, 8192))?;
+    group.resize_text_effect(layer, (8192, 8192), [1.0; 2])?;
     assert_eq!(group.renderer.scene_image_allocations(), allocations);
     assert_eq!(group.fx[0].ping.get(&group.fx_pool).view, view);
     group.destroy();
@@ -3707,7 +3986,7 @@ fn remap_noise_pixels() -> Result<()> {
     let package = paper_scene::pkg::Package::parse(std::fs::read(path)?)?;
     let mut model = paper_scene::model::load_with(
         &package,
-        &paper_scene::effects::Assets::discover(Some(&assets)),
+        &paper_scene::effects::Assets::discover(Some(&assets), None),
     )?;
     assert!(model.skipped.is_empty(), "{:?}", model.skipped);
     assert_eq!(model.particles.len(), 6);
@@ -3858,14 +4137,151 @@ fn uncopyable_provider_gate() {
         br#"{"passes":[{"shader":"sample","textures":["textures/white"]}]}"#,
         b"uniform sampler2D g_Texture0;\nvoid main(){gl_FragColor=texSample2D(g_Texture0,vec2(0.5));}",
     );
-    let referenced = BTreeSet::from(["2".to_string()]);
-    assert_eq!(
-        uncopyable_provider(&model.layers, &referenced).map(|layer| layer.id.as_str()),
-        Some("2")
-    );
-    assert!(uncopyable_provider(&model.layers, &BTreeSet::new()).is_none());
+    assert_eq!(uncopyable_provider(&model.layers, &[0]).map(|layer| layer.id.as_str()), Some("2"));
+    assert!(uncopyable_provider(&model.layers, &[]).is_none());
     model.layers[0].material.as_mut().unwrap().texture_copy = true;
-    assert!(uncopyable_provider(&model.layers, &referenced).is_none());
+    assert!(uncopyable_provider(&model.layers, &[0]).is_none());
+}
+
+fn provider_centre(provider_effects: &serde_json::Value) -> [u8; 3] {
+    let scene = serde_json::json!({
+        "general":{"orthogonalprojection":{"width":64,"height":64},"clearcolor":"0 0 0"},
+        "objects":[
+            {"id":2,"image":"models/lit.json","origin":"32 32 0","size":"64 64","visible":false,"effects":provider_effects},
+            {"id":1,"image":"models/plain.json","origin":"32 32 0","size":"64 64","dependencies":[2],"effects":[{"file":"effects/consume.json"}]}
+        ]
+    })
+    .to_string();
+    let white = effect_lifetime_tests::texture_levels(&[paper_scene::tex::MipLevel {
+        width: 1,
+        height: 1,
+        data: vec![u8::MAX; RGBA_CHANNELS],
+    }]);
+    let package = sound_package(&[
+        ("scene.json", scene.as_bytes()),
+        ("materials/textures/white.tex", &white),
+        ("models/lit.json", br#"{"material":"materials/lit.json"}"#),
+        ("materials/lit.json", br#"{"passes":[{"shader":"lit","textures":["textures/white"]}]}"#),
+        ("shaders/lit.vert", super::effect_space_tests::PASS_VERTEX),
+        ("shaders/lit.frag", b"uniform sampler2D g_Texture0;\nvarying vec2 v_TexCoord;\nvoid main(){gl_FragColor=texSample2D(g_Texture0,v_TexCoord)*vec4(0.0,1.0,0.0,1.0);}"),
+        ("models/plain.json", br#"{"material":"materials/plain.json"}"#),
+        ("materials/plain.json", br#"{"passes":[{"shader":"genericimage2","textures":["textures/white"]}]}"#),
+        ("effects/consume.json", br#"{"passes":[{"material":"materials/consume.json"}]}"#),
+        ("materials/consume.json", br#"{"passes":[{"shader":"consume","textures":[null,"_rt_imageLayerComposite_2_a"]}]}"#),
+        ("shaders/consume.vert", super::effect_space_tests::PASS_VERTEX),
+        ("shaders/consume.frag", b"uniform sampler2D g_Texture0;\nuniform sampler2D g_Texture1;\nvarying vec2 v_TexCoord;\nvoid main(){gl_FragColor=texSample2D(g_Texture1,v_TexCoord)+texSample2D(g_Texture0,v_TexCoord)*0.0;}"),
+        ("effects/copy.json", br#"{"passes":[{"material":"materials/copy.json"}]}"#),
+        ("materials/copy.json", br#"{"passes":[{"shader":"copy"}]}"#),
+        ("shaders/copy.vert", super::effect_space_tests::PASS_VERTEX),
+        ("shaders/copy.frag", b"uniform sampler2D g_Texture0;\nvarying vec2 v_TexCoord;\nvoid main(){gl_FragColor=texSample2D(g_Texture0,v_TexCoord);}"),
+    ]);
+    let mut model =
+        paper_scene::model::load_with(&package, &paper_scene::effects::Assets::new(None)).unwrap();
+    assert!(model.skipped.is_empty(), "{:?}", model.skipped);
+    let shared = crate::shared::test_device();
+    let mut group = build_group(&shared, &mut model, true, &[(64, 64)], FillMode::Fill).unwrap();
+    group.compose(0.0, 0.1).unwrap();
+    let (width, height, rgba) = group.read_canvas().unwrap();
+    let centre = ((height / 2 * width + width / 2) as usize) * RGBA_CHANNELS;
+    let pixel = rgba[centre..centre + 3].try_into().unwrap();
+    group.destroy();
+    pixel
+}
+
+#[test]
+#[ignore = "requires a Vulkan device"]
+fn custom_provider_renders() {
+    for effects in [serde_json::json!([]), serde_json::json!([{"file":"effects/copy.json"}])] {
+        assert_eq!(provider_centre(&effects), [0, 255, 0], "{effects}");
+    }
+}
+
+#[test]
+#[ignore = "requires a Vulkan device"]
+fn scripted_text_composite() {
+    let script = "export function update(){return engine.runtime>=1?'MMMM':' ';}";
+    let scene = serde_json::json!({
+        "general":{"orthogonalprojection":{"width":64,"height":64},"clearcolor":"0 0 0"},
+        "objects":[
+            {"id":2,"text":{"value":" ","script":script},"font":"fonts/Latin.ttf","pointsize":24,"origin":"32 32 0","visible":false},
+            {"id":1,"image":"models/plain.json","origin":"32 32 0","size":"64 64","dependencies":[2],"effects":[{"file":"effects/consume.json"}]}
+        ]
+    })
+    .to_string();
+    let white = effect_lifetime_tests::texture_levels(&[paper_scene::tex::MipLevel {
+        width: 1,
+        height: 1,
+        data: vec![u8::MAX; RGBA_CHANNELS],
+    }]);
+    let package = sound_package(&[
+        ("scene.json", scene.as_bytes()),
+        ("fonts/Latin.ttf", effect_lifetime_tests::TEXT_FONT),
+        ("materials/textures/white.tex", &white),
+        ("models/plain.json", br#"{"material":"materials/plain.json"}"#),
+        ("materials/plain.json", br#"{"passes":[{"shader":"genericimage2","textures":["textures/white"]}]}"#),
+        ("effects/consume.json", br#"{"passes":[{"material":"materials/consume.json"}]}"#),
+        ("materials/consume.json", br#"{"passes":[{"shader":"consume","textures":[null,"_rt_imageLayerComposite_2_a"]}]}"#),
+        ("shaders/consume.vert", super::effect_space_tests::PASS_VERTEX),
+        ("shaders/consume.frag", b"uniform sampler2D g_Texture0;\nuniform sampler2D g_Texture1;\nvarying vec2 v_TexCoord;\nvoid main(){gl_FragColor=texSample2D(g_Texture1,v_TexCoord)+texSample2D(g_Texture0,v_TexCoord)*0.0;}"),
+    ]);
+    let mut model =
+        paper_scene::model::load_with(&package, &paper_scene::effects::Assets::new(None)).unwrap();
+    assert!(model.skipped.is_empty(), "{:?}", model.skipped);
+    let shared = crate::shared::test_device();
+    let mut group = build_group(&shared, &mut model, true, &[(64, 64)], FillMode::Fill).unwrap();
+    let mut lit = |time: f32| {
+        group.compose(time, 0.5).unwrap();
+        let rgba = group.read_canvas().unwrap().2;
+        rgba.chunks_exact(RGBA_CHANNELS).filter(|pixel| pixel[0] > u8::MAX / 2).count()
+    };
+    assert_eq!(lit(0.5), 0);
+    assert!(lit(1.5) > 0);
+    group.destroy();
+}
+
+#[test]
+#[ignore = "requires a Vulkan device"]
+fn text_composite_resizes() {
+    let script = "export function update(){return engine.runtime>=1?'MMMM':' ';}";
+    let scene = serde_json::json!({
+        "general":{"orthogonalprojection":{"width":64,"height":64},"clearcolor":"0 0 0"},
+        "objects":[
+            {"id":2,"text":{"value":" ","script":script},"font":"fonts/Latin.ttf","pointsize":24,"origin":"32 32 0","visible":false},
+            {"id":1,"image":"models/plain.json","origin":"32 32 0","size":"64 64","dependencies":[2],"effects":[{"file":"effects/consume.json"}]}
+        ]
+    })
+    .to_string();
+    let white = effect_lifetime_tests::texture_levels(&[paper_scene::tex::MipLevel {
+        width: 1,
+        height: 1,
+        data: vec![u8::MAX; RGBA_CHANNELS],
+    }]);
+    let package = sound_package(&[
+        ("scene.json", scene.as_bytes()),
+        ("fonts/Latin.ttf", effect_lifetime_tests::TEXT_FONT),
+        ("materials/textures/white.tex", &white),
+        ("models/plain.json", br#"{"material":"materials/plain.json"}"#),
+        ("materials/plain.json", br#"{"passes":[{"shader":"genericimage2","textures":["textures/white"]}]}"#),
+        ("effects/consume.json", br#"{"passes":[{"material":"materials/consume.json"}]}"#),
+        ("materials/consume.json", br#"{"passes":[{"shader":"consume","textures":[null,"_rt_imageLayerComposite_2_a"]}]}"#),
+        ("shaders/consume.vert", super::effect_space_tests::PASS_VERTEX),
+        ("shaders/consume.frag", b"uniform sampler2D g_Texture0;\nuniform sampler2D g_Texture1;\nvarying vec2 v_TexCoord;\nvoid main(){gl_FragColor=texSample2D(g_Texture1,v_TexCoord)+texSample2D(g_Texture0,v_TexCoord)*0.0;}"),
+    ]);
+    let mut model =
+        paper_scene::model::load_with(&package, &paper_scene::effects::Assets::new(None)).unwrap();
+    assert!(model.skipped.is_empty(), "{:?}", model.skipped);
+    let shared = crate::shared::test_device();
+    let mut group = build_group(&shared, &mut model, true, &[(64, 64)], FillMode::Fill).unwrap();
+    let mut extents = |time: f32| {
+        group.compose(time, 0.5).unwrap();
+        let text = group.textures[group.passive_live_targets[0].1.texture].extent;
+        [text, group.passive_scene_targets[0].extent, group.base_scene_targets[0].extent]
+            .map(|extent| (extent.width, extent.height))
+    };
+    let [blank, wide] = [extents(0.5), extents(1.5)];
+    group.destroy();
+    assert_ne!([blank[0], blank[1]], [wide[0], wide[1]]);
+    assert_eq!(wide[1], wide[2]);
 }
 
 #[test]
@@ -3913,11 +4329,9 @@ fn mesh_samples_dependency() {
             ("shaders/mesh.vert", b"attribute vec3 a_Position;\nuniform mat4 g_ModelViewProjectionMatrix;\nvoid main(){gl_Position=mul(vec4(a_Position,1.0),g_ModelViewProjectionMatrix);}"),
             ("shaders/mesh.frag", b"uniform sampler2D g_Texture0;\nvoid main(){gl_FragColor=texSample2D(g_Texture0,vec2(0.5,0.5));}"),
         ]);
-        let mut model = paper_scene::model::load_with(
-            &package,
-            &paper_scene::effects::Assets::discover(Some("/nonexistent")),
-        )
-        .unwrap();
+        let mut model =
+            paper_scene::model::load_with(&package, &paper_scene::effects::Assets::new(None))
+                .unwrap();
         assert!(model.skipped.is_empty(), "{effects}: {:?}", model.skipped);
         let shared = crate::shared::test_device();
         let mut group =
@@ -3957,11 +4371,9 @@ fn wide_indices_render() {
             ("shaders/mesh.vert", b"attribute vec3 a_Position;\nuniform mat4 g_ModelViewProjectionMatrix;\nvoid main(){gl_Position=mul(vec4(a_Position,1.0),g_ModelViewProjectionMatrix);}"),
             ("shaders/mesh.frag", b"void main(){gl_FragColor=vec4(1.0,0.0,0.0,1.0);}"),
         ]);
-        let mut model = paper_scene::model::load_with(
-            &package,
-            &paper_scene::effects::Assets::discover(Some("/nonexistent")),
-        )
-        .unwrap();
+        let mut model =
+            paper_scene::model::load_with(&package, &paper_scene::effects::Assets::new(None))
+                .unwrap();
         assert!(model.skipped.is_empty(), "{:?}", model.skipped);
         let mut group =
             build_group(&shared, &mut model, true, &[(64, 64)], FillMode::Fill).unwrap();
@@ -3995,11 +4407,9 @@ fn mounted_mesh_follows() {
             ("shaders/mesh.vert", b"attribute vec3 a_Position;\nuniform mat4 g_ModelViewProjectionMatrix;\nvoid main(){gl_Position=mul(vec4(a_Position,1.0),g_ModelViewProjectionMatrix);}"),
             ("shaders/mesh.frag", b"void main(){gl_FragColor=vec4(1.0,0.0,0.0,1.0);}"),
         ]);
-        let mut model = paper_scene::model::load_with(
-            &package,
-            &paper_scene::effects::Assets::discover(Some("/nonexistent")),
-        )
-        .unwrap();
+        let mut model =
+            paper_scene::model::load_with(&package, &paper_scene::effects::Assets::new(None))
+                .unwrap();
         assert!(model.skipped.is_empty(), "{:?}", model.skipped);
         let mut group =
             build_group(&shared, &mut model, true, &[(64, 64)], FillMode::Fill).unwrap();
@@ -4021,6 +4431,54 @@ fn mounted_mesh_follows() {
 
 #[test]
 #[ignore = "requires Vulkan"]
+fn mounted_particle_follows() {
+    const SPARK_STEP: f32 = 0.1;
+    let shared = crate::shared::test_device();
+    let tex = effect_lifetime_tests::texture_levels(&[paper_scene::tex::MipLevel {
+        width: 1,
+        height: 1,
+        data: vec![255, 0, 0, 255],
+    }]);
+    let render = |spark: &str, time: f32| {
+        let scene = format!(
+            r#"{{"camera":{{"eye":"0 0 -4","center":"0 0 0","up":"0 1 0"}},"general":{{"fov":60,"nearz":0.1,"farz":100,"clearcolor":"0 0 0"}},"objects":[{{"id":10,"model":"models/rig.mdl","origin":"-1 -1 0","animationlayers":[{{"id":5,"animation":1,"rate":1.0,"blend":1.0,"visible":true}}]}},{{"id":1,"particle":"particles/p.json",{spark}}}]}}"#
+        );
+        let package = sound_package(&[
+            ("scene.json", scene.as_bytes()),
+            ("models/rig.mdl", include_bytes!("../../../../paper-scene/src/fixtures/mounted.mdl")),
+            ("materials/a.json", br#"{"passes":[{"shader":"skin","cullmode":"nocull"}]}"#),
+            ("shaders/skin.vert", b"uniform mat4x3 g_Bones[BONECOUNT];\nuniform mat4 g_ModelViewProjectionMatrix;\nattribute vec3 a_Position;\nattribute uvec4 a_BlendIndices;\nattribute vec4 a_BlendWeights;\nvoid main(){gl_Position=mul(vec4(mul(vec4(a_Position,1.0),g_Bones[a_BlendIndices.x])*a_BlendWeights.x,1.0),g_ModelViewProjectionMatrix);}"),
+            ("shaders/skin.frag", b"void main(){gl_FragColor=vec4(0.0,0.0,1.0,1.0);}"),
+            ("particles/p.json", br#"{"renderer":[{"name":"sprite"}],"material":"materials/p.json","maxcount":1,"emitter":[{"name":"sphererandom","rate":100,"distancemin":0,"distancemax":0}],"initializer":[{"name":"lifetimerandom","min":10,"max":10},{"name":"sizerandom","min":0.5,"max":0.5}]}"#),
+            ("materials/p.json", br#"{"passes":[{"shader":"particle","textures":["mask"],"blending":"translucent"}]}"#),
+            ("materials/mask.tex", &tex),
+            ("shaders/particle.vert", b"attribute vec3 a_Position;\nattribute vec4 a_TexCoordVec4;\nuniform mat4 g_ModelViewProjectionMatrix;\nvarying vec2 v_TexCoord;\nvoid main(){vec3 position=a_Position+vec3((a_TexCoordVec4.xy*2.0-1.0)*a_TexCoordVec4.w,0.0);gl_Position=mul(vec4(position,1.0),g_ModelViewProjectionMatrix);v_TexCoord=a_TexCoordVec4.xy;}\n"),
+            ("shaders/particle.frag", b"uniform sampler2D g_Texture0;\nvarying vec2 v_TexCoord;\nvoid main(){gl_FragColor=texSample2D(g_Texture0,v_TexCoord);}\n"),
+        ]);
+        let mut model =
+            paper_scene::model::load_with(&package, &paper_scene::effects::Assets::new(None))
+                .unwrap();
+        assert!(model.skipped.is_empty(), "{:?}", model.skipped);
+        let mut group =
+            build_group(&shared, &mut model, true, &[(64, 64)], FillMode::Fill).unwrap();
+        group.compose(0.0, 0.0).unwrap();
+        group.compose(time, SPARK_STEP).unwrap();
+        let (_, _, rgba) = group.read_canvas().unwrap();
+        group.destroy();
+        rgba
+    };
+    let mounted = r#""parent":10,"attachment":"Grip""#;
+    let rest = render(mounted, 0.0);
+    assert!(rest.chunks_exact(4).any(|pixel| pixel[0] > 0), "spark drawn");
+    assert!(rest == render(r#""origin":"-1 -1 0""#, 0.0), "rest mount");
+    assert!(
+        render(mounted, 1.0 / 30.0) == render(r#""origin":"0 -1 0""#, 1.0 / 30.0),
+        "moved mount"
+    );
+}
+
+#[test]
+#[ignore = "requires Vulkan"]
 fn mesh_frame_buffer_empty() {
     let scene = br#"{"camera":{"eye":"0 0 -4","center":"0 0 0","up":"0 1 0"},"general":{"fov":60,"nearz":0.1,"farz":100,"clearcolor":"1 1 1"},"objects":[{"id":1,"model":"models/mesh.mdl","origin":"0.5 0.5 0"}]}"#;
     let mesh = triangle_mdl();
@@ -4031,11 +4489,8 @@ fn mesh_frame_buffer_empty() {
         ("shaders/mesh.vert", b"attribute vec3 a_Position;\nuniform mat4 g_ModelViewProjectionMatrix;\nvoid main(){gl_Position=mul(vec4(a_Position,1.0),g_ModelViewProjectionMatrix);}"),
         ("shaders/mesh.frag", b"uniform sampler2D g_Texture2;\nvoid main(){gl_FragColor=vec4(texSample2D(g_Texture2,vec2(0.5,0.5)).rgb,1.0);}"),
     ]);
-    let mut model = paper_scene::model::load_with(
-        &package,
-        &paper_scene::effects::Assets::discover(Some("/nonexistent")),
-    )
-    .unwrap();
+    let mut model =
+        paper_scene::model::load_with(&package, &paper_scene::effects::Assets::new(None)).unwrap();
     assert!(model.skipped.is_empty(), "{:?}", model.skipped);
     let shared = crate::shared::test_device();
     let mut group = build_group(&shared, &mut model, true, &[(64, 64)], FillMode::Fill).unwrap();
@@ -4064,11 +4519,8 @@ fn mesh_samples_history() {
         ("shaders/mesh.vert", b"attribute vec3 a_Position;\nuniform mat4 g_ModelViewProjectionMatrix;\nvoid main(){gl_Position=mul(vec4(a_Position,1.0),g_ModelViewProjectionMatrix);}"),
         ("shaders/mesh.frag", b"uniform sampler2D g_Texture0;\nuniform sampler2D g_Texture1;\nvoid main(){gl_FragColor=vec4(texSample2D(g_Texture0,vec2(0.5,0.5)).r,texSample2DLod(g_Texture1,vec2(0.5,0.5),0.0).r,0.0,1.0);}"),
     ]);
-    let mut model = paper_scene::model::load_with(
-        &package,
-        &paper_scene::effects::Assets::discover(Some("/nonexistent")),
-    )
-    .unwrap();
+    let mut model =
+        paper_scene::model::load_with(&package, &paper_scene::effects::Assets::new(None)).unwrap();
     assert!(model.skipped.is_empty(), "{:?}", model.skipped);
     let shared = crate::shared::test_device();
     let mut group = build_group(&shared, &mut model, true, &[(64, 64)], FillMode::Fill).unwrap();
@@ -4084,6 +4536,146 @@ fn mesh_samples_history() {
     assert_eq!(vk::Renderer::scene_history_live_allocations(), 0);
 }
 
+#[test]
+#[ignore = "requires Vulkan"]
+fn mesh_history_mipinfo() {
+    let scene = br#"{"camera":{"eye":"0 0 -4","center":"0 0 0","up":"0 1 0"},"general":{"fov":60,"nearz":0.1,"farz":100,"clearcolor":"0 0 0"},"objects":[{"id":1,"model":"models/mesh.mdl","origin":"0.5 0.5 0"}]}"#;
+    let package = sound_package(&[
+        ("scene.json", scene),
+        ("models/mesh.mdl", &triangle_mdl()),
+        ("materials/mesh.json", br#"{"passes":[{"shader":"mesh","textures":["_rt_MipMappedFrameBuffer"],"cullmode":"nocull","blending":"normal"}]}"#),
+        ("shaders/mesh.vert", b"attribute vec3 a_Position;\nuniform mat4 g_ModelViewProjectionMatrix;\nvoid main(){gl_Position=mul(vec4(a_Position,1.0),g_ModelViewProjectionMatrix);}"),
+        ("shaders/mesh.frag", b"uniform sampler2D g_Texture0;\nuniform float g_Texture0MipMapInfo;\nvoid main(){gl_FragColor=vec4(0.25*g_Texture0MipMapInfo,0.0,0.0,1.0)+0.0*texSample2D(g_Texture0,vec2(0.5,0.5));}"),
+    ]);
+    let mut model =
+        paper_scene::model::load_with(&package, &paper_scene::effects::Assets::new(None)).unwrap();
+    let shared = crate::shared::test_device();
+    let mut group = build_group(&shared, &mut model, true, &[(64, 64)], FillMode::Fill).unwrap();
+    for time in [0.0, 0.1] {
+        group.compose(time, 0.1).unwrap();
+    }
+    let (width, height, rgba) = group.read_canvas().unwrap();
+    let centre = ((height / 2 * width + width / 2) as usize) * RGBA_CHANNELS;
+    assert!(rgba[centre].abs_diff(191) <= 1, "{:?}", &rgba[centre..centre + 4]);
+    group.destroy();
+}
+
+#[test]
+#[ignore = "requires Vulkan"]
+fn gated_passthrough_hides() {
+    let shared = crate::shared::test_device();
+    let mut model = effect_lifetime_tests::model_files(&[
+        ("scene.json", br#"{"general":{"orthogonalprojection":{"width":64,"height":64},"clearcolor":"0 0 0.4"},"objects":[{"id":1,"name":"post","image":"models/util/fullscreenlayer.json","colorBlendMode":31,"effects":[{"file":"effects/invert.json","visible":false}]},{"id":2,"alpha":{"value":1,"script":"export function update(value){thisScene.getLayer('post').getEffect(0).visible=engine.runtime>=1;return value;}"}}]}"#),
+        ("models/util/fullscreenlayer.json", br#"{"material":"materials/util/fullscreenlayer.json","fullscreen":true,"passthrough":true}"#),
+        ("materials/util/fullscreenlayer.json", br#"{"passes":[{"shader":"passthrough","depthtest":"disabled","depthwrite":"disabled","blending":"translucent","cullmode":"nocull","textures":["_rt_FullFrameBuffer"]}]}"#),
+        ("effects/invert.json", br#"{"passes":[{"material":"materials/invert.json"}]}"#),
+        ("materials/invert.json", br#"{"passes":[{"shader":"invert"}]}"#),
+        ("shaders/invert.vert", effect_space_tests::PASS_VERTEX),
+        ("shaders/invert.frag", b"uniform sampler2D g_Texture0;\nvarying vec2 v_TexCoord;\nvoid main(){gl_FragColor=vec4(1.0-texSample2D(g_Texture0,v_TexCoord).rgb,1.0);}"),
+    ]);
+    assert_eq!(model.layers.len(), 1, "{:?}", model.skipped);
+    let mut group = build_group(&shared, &mut model, true, &[(64, 64)], FillMode::Fit).unwrap();
+    let mut seen = Vec::new();
+    for time in [0.0, 0.5, 1.5] {
+        group.compose(time, 0.1).unwrap();
+        let (_, _, pixels) = group.read_canvas().unwrap();
+        seen.push(pixels[..3].to_vec());
+    }
+    group.destroy();
+    assert_eq!(seen[0], [0, 0, 102]);
+    assert_eq!(seen[1], [0, 0, 102]);
+    assert!(seen[2][0] > 200, "{seen:?}");
+}
+
+#[test]
+#[ignore = "requires a Vulkan device"]
+fn fullscreen_fits_output() {
+    let shared = crate::shared::test_device();
+    let mut model = effect_lifetime_tests::model_files(&[
+        ("scene.json", br#"{"camera":{"eye":"0 0 2","center":"0 0 0","up":"0 1 0"},"general":{"fov":50,"nearz":0.1,"farz":100},"objects":[{"id":1,"name":"post","image":"models/util/fullscreenlayer.json","effects":[{"file":"effects/invert.json"}]}]}"#),
+        ("models/util/fullscreenlayer.json", br#"{"material":"materials/util/fullscreenlayer.json","fullscreen":true,"passthrough":true}"#),
+        ("materials/util/fullscreenlayer.json", br#"{"passes":[{"shader":"passthrough","blending":"translucent","textures":["_rt_FullFrameBuffer"]}]}"#),
+        ("effects/invert.json", br#"{"passes":[{"material":"materials/invert.json"}]}"#),
+        ("materials/invert.json", br#"{"passes":[{"shader":"invert"}]}"#),
+        ("shaders/invert.vert", effect_space_tests::PASS_VERTEX),
+        ("shaders/invert.frag", b"uniform sampler2D g_Texture0;\nuniform float g_Time;\nvarying vec2 v_TexCoord;\nvoid main(){gl_FragColor=vec4(1.0-texSample2D(g_Texture0,v_TexCoord).rgb,1.0)+vec4(g_Time*0.0);}"),
+    ]);
+    assert_eq!(model.canvas, (1920.0, 1080.0));
+    let group = build_group(&shared, &mut model, true, &[(64, 36)], FillMode::Fit).unwrap();
+    let fx = &group.fx[0];
+    let target = fx.ping.get(&group.fx_pool);
+    let fitted = ((target.extent.width, target.extent.height), group.quads[fx.quad].rect);
+    group.destroy();
+    assert_eq!(fitted, ((64, 36), [32.0, 18.0, 64.0, 36.0]));
+}
+
+#[test]
+#[ignore = "requires a Vulkan device"]
+fn fullscreen_crops_canvas() {
+    let shared = crate::shared::test_device();
+    let mut model = effect_lifetime_tests::model_files(&[
+        ("scene.json", br#"{"general":{"orthogonalprojection":{"width":3840,"height":720}},"objects":[{"id":1,"name":"post","image":"models/util/fullscreenlayer.json","alpha":{"value":1,"script":"export function update(){return 1;}"},"effects":[{"file":"effects/invert.json"}]}]}"#),
+        ("models/util/fullscreenlayer.json", br#"{"material":"materials/util/fullscreenlayer.json","fullscreen":true,"passthrough":true}"#),
+        ("materials/util/fullscreenlayer.json", br#"{"passes":[{"shader":"passthrough","blending":"translucent","textures":["_rt_FullFrameBuffer"]}]}"#),
+        ("effects/invert.json", br#"{"passes":[{"material":"materials/invert.json"}]}"#),
+        ("materials/invert.json", br#"{"passes":[{"shader":"invert"}]}"#),
+        ("shaders/invert.vert", effect_space_tests::PASS_VERTEX),
+        ("shaders/invert.frag", b"uniform sampler2D g_Texture0;\nuniform float g_Time;\nvarying vec2 v_TexCoord;\nvoid main(){gl_FragColor=vec4(1.0-texSample2D(g_Texture0,v_TexCoord).rgb,1.0)+vec4(g_Time*0.0);}"),
+    ]);
+    let mut group = build_group(&shared, &mut model, true, &[(1280, 720)], FillMode::Fill).unwrap();
+    let quad = group.fx[0].quad;
+    let target = group.fx[0].ping.get(&group.fx_pool).extent;
+    let built = group.quads[quad].rect;
+    group.compose(0.1, 0.1).unwrap();
+    let scripted = group.quads[quad].rect;
+    group.destroy();
+    assert_eq!((target.width, target.height), (1280, 720));
+    assert_eq!([built, scripted], [[1920.0, 360.0, 1280.0, 720.0]; 2]);
+}
+
+#[test]
+fn solid_composite_authored() {
+    let dimensions = SceneDimensions { logical: [1920.0, 1080.0], raster: (1280, 720) };
+    let mut layer = test_layer(false, 0);
+    for size in [(8.0, 8.0), (12.0, 20.0)] {
+        layer.size = size;
+        assert_eq!(layer_effect_dimensions(&layer, dimensions), (size.0 as u32, size.1 as u32));
+    }
+}
+
+#[test]
+fn blended_solid_screen_sized() {
+    let dimensions = SceneDimensions { logical: [1920.0, 1080.0], raster: (1280, 720) };
+    let mut layer = test_layer(false, 1);
+    layer.effects[0].name = paper_scene::effects::COLOR_BLEND_EFFECT.into();
+    layer.size = (5000.0, 2500.0);
+    layer.scale = (1000.0, 500.0);
+    assert_eq!(layer_effect_dimensions(&layer, dimensions), (3333, 1667));
+}
+
+#[test]
+fn cursor_far_plane() {
+    let camera = paper_scene::model::Camera {
+        eye: [0.0, 0.0, 5.0],
+        center: [0.0; 3],
+        up: [0.0, 1.0, 0.0],
+        fov: 50.0,
+        near: 0.01,
+        far: 1000.0,
+    };
+    for (screen, expected) in [
+        ([0.5, 0.5], [0.0, 0.0, -995.0]),
+        ([1000.0 / 1280.0, 600.0 / 720.0], [466.25, -310.875, -995.0]),
+        ([200.0 / 1280.0, 150.0 / 720.0], [-569.9375, 272.0, -995.0]),
+    ] {
+        let world = far_point(camera, (1280.0, 720.0), screen).unwrap();
+        assert!(
+            world.iter().zip(expected).all(|(got, want)| (got - want).abs() < 0.1),
+            "{world:?}"
+        );
+    }
+}
+
 fn container_groups(mut root: serde_json::Value, child: &[u8]) -> Vec<ParticleGroup> {
     let scene = br#"{"objects":[{"id":1,"name":"Sparks","origin":"100 50 0","particle":"particles/root.json"}]}"#;
     root["children"] = serde_json::json!([{"name":"particles/child.json","origin":"10 0 0"}]);
@@ -4093,11 +4685,8 @@ fn container_groups(mut root: serde_json::Value, child: &[u8]) -> Vec<ParticleGr
         ("particles/root.json", root.as_bytes()),
         ("particles/child.json", child),
     ]);
-    let mut model = paper_scene::model::load_with(
-        &package,
-        &paper_scene::effects::Assets::discover(Some("/nonexistent")),
-    )
-    .unwrap();
+    let mut model =
+        paper_scene::model::load_with(&package, &paper_scene::effects::Assets::new(None)).unwrap();
     let layer = model.particles.remove(0);
     let mut parent = layer.system;
     let child = parent.children.remove(0);
@@ -4153,6 +4742,7 @@ fn step_containers(groups: &mut [ParticleGroup], dt: f32) {
         groups,
         &ParticleStep {
             dt,
+            fps: (1.0 / dt).round() as u32,
             frame: 0,
             clock: particle_clock(dt),
             mouse: None,
@@ -4289,7 +4879,7 @@ fn reshow_skips_prewarm() {
     let mut groups = container_groups(root, STREAM);
     groups[0].prewarm_dt = groups[0].system.prewarm_step();
     groups[0].prewarm_steps = groups[0].system.prewarm_steps(groups[0].prewarm_dt);
-    prewarm_particles(&mut groups, 0, particle_clock(0.0));
+    prewarm_particles(&mut groups, 0, super::DEFAULT_SCENE_FPS, particle_clock(0.0));
     assert!(oldest(&groups[0]) > 1.0);
     groups[0].visible = false;
     step_containers(&mut groups, 0.1);
@@ -4382,4 +4972,354 @@ fn output_fade_origins() -> Result<()> {
     drop(presenter);
     group.destroy();
     Ok(())
+}
+
+#[test]
+fn system_font_sandboxed() {
+    let root = tempfile::tempdir().unwrap();
+    let assets = root.path().join("assets");
+    std::fs::create_dir_all(assets.join("shaders")).unwrap();
+    let layers = crate::sandbox::tests::sandboxed(move || {
+        if !paper_scene::text::fixture_fonts() {
+            return None;
+        }
+        let scene =
+            r#"{"objects":[{"id":1,"text":"夜明け","font":"systemfont_Noto Sans CJK JP"}]}"#;
+        let package = sound_package(&[("scene.json", scene.as_bytes())]);
+        let assets = paper_scene::effects::Assets::discover(assets.to_str(), None);
+        Some(paper_scene::model::load_with(&package, &assets).unwrap().layers.len())
+    });
+    let Some(layers) = layers else { return };
+    assert_eq!(layers, 1, "system font text layer");
+}
+
+const SKIN_VERTEX: &str = "#if SKINNING\nuniform mat4x3 g_Bones[BONECOUNT];\n#endif\nuniform mat4 g_ModelViewProjectionMatrix;\nattribute vec3 a_Position;\nattribute uvec4 a_BlendIndices;\nattribute vec4 a_BlendWeights;\nvoid main(){gl_Position=mul(vec4(mul(vec4(a_Position,1.0),g_Bones[a_BlendIndices.x])*a_BlendWeights.x,1.0),g_ModelViewProjectionMatrix);}";
+const SKIN_FRAGMENT: &str = "void main(){gl_FragColor=vec4(1.0,1.0,1.0,1.0);}";
+const SPLAT_FRAGMENT: &str = "void main(){gl_FragColor=vec4(1.0);}";
+
+fn skinned_model(fragment: &str) -> SceneModel {
+    let scene = serde_json::json!({"general":{"orthogonalprojection":{"width":64,"height":64}},
+        "objects":[{"id":1,"name":"puppet","image":"models/image.json","size":"32 32",
+        "origin":"32 32 0","animationlayers":[{"animation":220,"rate":1,"blend":1}]}]})
+    .to_string();
+    let texture = effect_lifetime_tests::texture_levels(&[paper_scene::tex::MipLevel {
+        width: 1,
+        height: 1,
+        data: vec![u8::MAX; 4],
+    }]);
+    let package = effect_lifetime_tests::package_files(&[
+        ("scene.json", scene.as_bytes()),
+        ("models/image.json", br#"{"material":"materials/skin.json","puppet":"models/skin.mdl"}"#),
+        (
+            "models/skin.mdl",
+            include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../paper-scene/src/fixtures/a02/clock-step.mdl"
+            )),
+        ),
+        ("materials/skin.json", br#"{"passes":[{"shader":"skin","textures":["skin"]}]}"#),
+        ("materials/skin.tex", &texture),
+        ("shaders/skin.vert", SKIN_VERTEX.as_bytes()),
+        ("shaders/skin.frag", fragment.as_bytes()),
+    ]);
+    let assets = paper_scene::effects::Assets::new(None).with_hlsl(|| true);
+    paper_scene::model::load_with(&package, &assets).unwrap()
+}
+
+#[test]
+fn unqualified_skin_dropped() {
+    let mut model = skinned_model(SKIN_FRAGMENT);
+    assert!(model.layers[0].material.as_ref().is_some_and(|material| material.skin.is_some()));
+    drop_unqualified_skins(&mut model, false, |_| false).unwrap();
+    assert!(model.layers.is_empty());
+    assert_eq!(model.skipped, [format!("puppet: {UNQUALIFIED_SKIN}")]);
+}
+
+#[test]
+fn strict_skin_rejected() {
+    let mut model = skinned_model(SKIN_FRAGMENT);
+    let error = drop_unqualified_skins(&mut model, true, |_| false).unwrap_err();
+    assert!(error.to_string().contains("strict native scene startup rejected"));
+    assert_eq!(model.layers.len(), 1);
+}
+
+#[test]
+#[ignore = "requires Vulkan and DXC"]
+fn hlsl_fallback_skin_dropped() {
+    let shared = crate::shared::test_device();
+    let mut model = skinned_model(SKIN_FRAGMENT);
+    let group = build_group(&shared, &mut model, true, &[(64, 64)], FillMode::Fit).unwrap();
+    assert_eq!(group.materials.len(), 1);
+    group.destroy();
+    let mut model = skinned_model(SPLAT_FRAGMENT);
+    let group = build_group(&shared, &mut model, false, &[(64, 64)], FillMode::Fit).unwrap();
+    assert!(group.materials.is_empty());
+    assert_eq!(model.skipped, [format!("puppet: {UNQUALIFIED_SKIN}")]);
+    group.destroy();
+    let mut model = skinned_model(SPLAT_FRAGMENT);
+    let Err(error) = build_group(&shared, &mut model, true, &[(64, 64)], FillMode::Fit) else {
+        panic!("strict build accepted");
+    };
+    assert!(error.to_string().contains(UNQUALIFIED_SKIN), "{error:#}");
+}
+
+pub(super) const MULTIPLY_BLENDING: &[u8] = b"vec3 ApplyBlending(const int mode, in vec3 A, in vec3 B, in float opacity) { return mix(A, A * B, opacity); }\n";
+const DEPTH_PROBE_FRAGMENT: &[u8] = b"uniform vec4 g_Color4;\nvoid main(){gl_FragColor=g_Color4;}";
+const GREEN_FRAGMENT: &[u8] = b"uniform sampler2D g_Texture0;\nvarying vec2 v_TexCoord;\nvoid main(){gl_FragColor=texSample2D(g_Texture0,v_TexCoord)*vec4(0.0,1.0,0.0,1.0);}";
+const SCENE_READ_FRAGMENT: &[u8] = b"uniform sampler2D g_Texture0;\nuniform sampler2D g_Texture1;\nvarying vec2 v_TexCoord;\nvoid main(){gl_FragColor=texSample2D(g_Texture0,v_TexCoord)+texSample2D(g_Texture1,v_TexCoord)*0.0;}";
+
+pub(super) fn depth_probe_model(objects: &serde_json::Value, blends: [&str; 2]) -> SceneModel {
+    let scene = serde_json::json!({
+        "camera":{"eye":"0 0 2","center":"0 0 0","up":"0 1 0"},
+        "general":{"fov":50,"nearz":0.1,"farz":100,"clearcolor":"0 0 0"},
+        "objects":objects
+    })
+    .to_string();
+    let material = |blend: &str| {
+        format!(
+            r#"{{"passes":[{{"shader":"probe","textures":["textures/white"],"blending":"{blend}","depthtest":"enabled","depthwrite":"enabled","cullmode":"nocull"}}]}}"#
+        )
+    };
+    let (front, back) = (material(blends[0]), material(blends[1]));
+    let white = effect_lifetime_tests::texture_levels(&[paper_scene::tex::MipLevel {
+        width: 1,
+        height: 1,
+        data: vec![u8::MAX; RGBA_CHANNELS],
+    }]);
+    let package = sound_package(&[
+        ("scene.json", scene.as_bytes()),
+        ("materials/textures/white.tex", &white),
+        ("models/probe1.json", br#"{"material":"materials/probe1.json"}"#),
+        ("models/probe2.json", br#"{"material":"materials/probe2.json"}"#),
+        ("materials/probe1.json", front.as_bytes()),
+        ("materials/probe2.json", back.as_bytes()),
+        ("shaders/probe.vert", super::effect_space_tests::PASS_VERTEX),
+        ("shaders/probe.frag", DEPTH_PROBE_FRAGMENT),
+        ("models/plain.json", br#"{"material":"materials/plain.json"}"#),
+        (
+            "materials/plain.json",
+            br#"{"passes":[{"shader":"genericimage2","textures":["textures/white"]}]}"#,
+        ),
+        ("effects/read.json", br#"{"passes":[{"material":"materials/read.json"}]}"#),
+        (
+            "materials/read.json",
+            br#"{"passes":[{"shader":"read","textures":[null,"_rt_FullFrameBuffer"]}]}"#,
+        ),
+        ("shaders/read.vert", super::effect_space_tests::PASS_VERTEX),
+        ("shaders/read.frag", SCENE_READ_FRAGMENT),
+        ("effects/green.json", br#"{"passes":[{"material":"materials/green.json"}]}"#),
+        ("materials/green.json", br#"{"passes":[{"shader":"green"}]}"#),
+        ("shaders/green.vert", super::effect_space_tests::PASS_VERTEX),
+        ("shaders/green.frag", GREEN_FRAGMENT),
+        ("shaders/common_blending.h", MULTIPLY_BLENDING),
+        ("models/solid.json", br#"{"material":"materials/solid.json","solidlayer":true}"#),
+        ("materials/solid.json", br#"{"passes":[{"shader":"probe","depthtest":"enabled"}]}"#),
+    ]);
+    let model =
+        paper_scene::model::load_with(&package, &paper_scene::effects::Assets::new(None)).unwrap();
+    assert!(model.skipped.is_empty(), "{:?}", model.skipped);
+    model
+}
+
+pub(super) fn depth_probe_canvas(objects: &serde_json::Value, blends: [&str; 2]) -> Vec<u8> {
+    let mut model = depth_probe_model(objects, blends);
+    let shared = crate::shared::test_device();
+    let mut group = build_group(&shared, &mut model, true, &[(64, 64)], FillMode::Fill).unwrap();
+    for time in [0.0, 0.1, 0.2] {
+        group.compose(time, 0.1).unwrap();
+    }
+    let rgba = group.read_canvas().unwrap().2;
+    group.destroy();
+    rgba
+}
+
+pub(super) fn probe_layer(id: u32, z: f32, color: &str) -> serde_json::Value {
+    serde_json::json!({
+        "id": id,
+        "image": format!("models/probe{id}.json"),
+        "origin": format!("0 0 {z}"),
+        "size": "300 300",
+        "scale": "0.003 0.003 0.003",
+        "color": color,
+    })
+}
+
+pub(super) fn probe_pixel(rgba: &[u8], x: usize, y: usize) -> [u8; 3] {
+    const WIDTH: usize = 64;
+    let at = (y * WIDTH + x) * RGBA_CHANNELS;
+    rgba[at..at + 3].try_into().unwrap()
+}
+
+fn depth_pair_centre(front: &str, back: &str, effects: &serde_json::Value) -> [u8; 3] {
+    let mut back_layer = probe_layer(2, 0.0, "0 0 1");
+    back_layer["effects"] = effects.clone();
+    let objects = serde_json::json!([probe_layer(1, 0.5, "1 0 0"), back_layer]);
+    probe_pixel(&depth_probe_canvas(&objects, [front, back]), 32, 32)
+}
+
+#[test]
+#[ignore = "requires a Vulkan device"]
+fn composite_depth_tested() {
+    let read = serde_json::json!([{"file":"effects/read.json"}]);
+    assert_eq!(depth_pair_centre("normal", "normal", &read), [255, 0, 0]);
+    assert_eq!(depth_pair_centre("normal", "translucent", &read), [255, 0, 0]);
+}
+
+#[test]
+#[ignore = "requires a Vulkan device"]
+fn translucent_skips_depth() {
+    let none = serde_json::json!([]);
+    assert_eq!(depth_pair_centre("normal", "translucent", &none), [255, 0, 0]);
+    assert_eq!(depth_pair_centre("translucent", "translucent", &none), [0, 0, 255]);
+}
+
+#[test]
+#[ignore = "requires a Vulkan device"]
+fn multiply_alpha_blends() {
+    let mut front = probe_layer(2, 0.5, "0.5 1 0.25");
+    front["alpha"] = serde_json::json!(0.5);
+    let objects = serde_json::json!([probe_layer(1, 0.0, "0.8 0.6 0.4"), front]);
+    let pixel = probe_pixel(&depth_probe_canvas(&objects, ["translucent", "multiply"]), 32, 32);
+    for (got, want) in pixel.into_iter().zip([204_u8, 230, 77]) {
+        assert!(got.abs_diff(want) <= 1, "{pixel:?}");
+    }
+}
+
+#[test]
+#[ignore = "requires a Vulkan device"]
+fn blended_skips_depth() {
+    let none = serde_json::json!([]);
+    for front in ["additive", "screen", "multiply"] {
+        assert_eq!(depth_pair_centre(front, "normal", &none), [0, 0, 255], "{front}");
+    }
+    assert_eq!(depth_pair_centre("alphatocoverage", "normal", &none), [255, 0, 0]);
+}
+
+#[test]
+fn frame_dt_clamps() {
+    for (seconds, dt) in [(0.25, 0.1), (0.05, 0.05), (0.000_01, 0.0001)] {
+        assert_eq!(super::frame_dt(std::time::Duration::from_secs_f32(seconds)), dt, "{seconds}");
+    }
+}
+
+#[test]
+fn rate_dt_clamps() {
+    for (seconds, rate, dt) in [(0.08, 2.0, 0.1), (0.05, 0.1, 0.005), (0.0005, 0.1, 0.0001)] {
+        let elapsed = std::time::Duration::from_secs_f32(seconds);
+        assert!((super::rate_dt(elapsed, rate) - dt).abs() < 1e-6, "{seconds} at {rate}");
+    }
+}
+
+#[test]
+fn scene_clock_sums() {
+    let mut clock = super::SceneClock::default();
+    for _ in 0..3 {
+        clock.advance(0.1);
+    }
+    assert!((clock.now() - 0.3).abs() < 1e-6);
+    let mut late = super::SceneClock::starting(Some(std::time::Duration::from_secs(431_999)));
+    assert_eq!(late.advance(0.1), 431_999.1);
+    assert_eq!(late.advance(1.0), 0.0);
+}
+
+#[test]
+#[ignore = "requires a Vulkan device"]
+fn world_chain_authored() {
+    let mut layer = probe_layer(2, 0.0, "1 1 1");
+    layer["image"] = serde_json::json!("models/solid.json");
+    layer["effects"] = serde_json::json!([{"file": "effects/green.json"}]);
+    let script = "export function update(value){return value;}";
+    let objects = serde_json::json!([layer, {"id":3,"alpha":{"value":1,"script":script}}]);
+    let mut model = depth_probe_model(&objects, ["normal", "normal"]);
+    let shared = crate::shared::test_device();
+    let group = build_group(&shared, &mut model, true, &[(64, 64)], FillMode::Fill).unwrap();
+    let chain = group.fx[0].base_quad.rect;
+    group.destroy();
+    assert_eq!(chain[2..], [300.0, 300.0]);
+}
+
+#[test]
+#[ignore = "requires a Vulkan device"]
+fn screen_blend_crisp() {
+    let mut back = probe_layer(1, 0.0, "1 0 0");
+    back["origin"] = serde_json::json!("-0.5 0 0");
+    let mut front = probe_layer(2, 0.5, "0.5 0.5 0.5");
+    front["size"] = serde_json::json!("4 4");
+    front["scale"] = serde_json::json!("0.8 0.8 0.8");
+    front["colorBlendMode"] = serde_json::json!(9);
+    let objects = serde_json::json!([back, front]);
+    let rgba = depth_probe_canvas(&objects, ["normal", "translucent"]);
+    let row: Vec<u8> = (0..64).map(|x| probe_pixel(&rgba, x, 32)[0]).collect();
+    let blurred = row.iter().filter(|red| (16..112).contains(*red)).count();
+    assert!(row[4].abs_diff(128) <= 2 && blurred <= 2, "{row:?}");
+}
+
+const FOG_VERTEX: &[u8] = b"attribute vec3 a_Position;\nattribute vec2 a_TexCoord;\nuniform mat4 g_ModelViewProjectionMatrix;\nuniform mat4 g_ModelMatrix;\nuniform vec3 g_EyePosition;\nvarying vec4 v_ViewDir;\nvoid main(){gl_Position=mul(vec4(a_Position,1.0),g_ModelViewProjectionMatrix);\n#if FOG_COMPUTED && FOG_DIST\nv_ViewDir=vec4(g_EyePosition-mul(vec4(a_Position,1.0),g_ModelMatrix).xyz,1.0);\n#else\nv_ViewDir=vec4(0.0);\n#endif\n}";
+const FOG_FRAGMENT: &[u8] = b"// [COMBO] {\"combo\":\"FOG\",\"default\":1}\nvarying vec4 v_ViewDir;\nvoid main(){gl_FragColor=vec4(log2(max(v_ViewDir.z,1.0))/16.0,length(v_ViewDir.xy)/256.0,v_ViewDir.w,1.0);}";
+const COPY_FRAGMENT: &[u8] = b"uniform sampler2D g_Texture0;\nvarying vec2 v_TexCoord;\nvoid main(){gl_FragColor=texSample2D(g_Texture0,v_TexCoord);}";
+
+fn fog_pixel(
+    camera: &serde_json::Value,
+    general: &serde_json::Value,
+    layer: &serde_json::Value,
+) -> [u8; 3] {
+    let mut general = general.clone();
+    general["fogdistance"] = serde_json::json!(true);
+    general["clearcolor"] = serde_json::json!("0 0 0");
+    let scene =
+        serde_json::json!({"camera":camera,"general":general,"objects":[layer]}).to_string();
+    let white = effect_lifetime_tests::texture_levels(&[paper_scene::tex::MipLevel {
+        width: 1,
+        height: 1,
+        data: vec![u8::MAX; RGBA_CHANNELS],
+    }]);
+    let package = sound_package(&[
+        ("scene.json", scene.as_bytes()),
+        ("materials/textures/white.tex", &white),
+        ("models/fog.json", br#"{"material":"materials/fog.json"}"#),
+        (
+            "materials/fog.json",
+            br#"{"passes":[{"shader":"genericimage4","textures":["textures/white"]}]}"#,
+        ),
+        ("shaders/genericimage4.vert", FOG_VERTEX),
+        ("shaders/genericimage4.frag", FOG_FRAGMENT),
+        ("effects/copy.json", br#"{"passes":[{"material":"materials/copy.json"}]}"#),
+        ("materials/copy.json", br#"{"passes":[{"shader":"copy"}]}"#),
+        ("shaders/copy.vert", super::effect_space_tests::PASS_VERTEX),
+        ("shaders/copy.frag", COPY_FRAGMENT),
+    ]);
+    let mut model =
+        paper_scene::model::load_with(&package, &paper_scene::effects::Assets::new(None)).unwrap();
+    assert!(model.skipped.is_empty(), "{:?}", model.skipped);
+    let shared = crate::shared::test_device();
+    let mut group = build_group(&shared, &mut model, true, &[(64, 64)], FillMode::Fill).unwrap();
+    group.compose(0.0, 0.1).unwrap();
+    let rgba = group.read_canvas().unwrap().2;
+    group.destroy();
+    probe_pixel(&rgba, 32, 32)
+}
+
+#[test]
+#[ignore = "requires a Vulkan device"]
+fn fog_reaches_layers() {
+    let camera = serde_json::json!({"eye":"0 0 2","center":"0 0 0","up":"0 1 0"});
+    let perspective = serde_json::json!({"fov":50,"nearz":0.1,"farz":100});
+    let mut layer = probe_layer(1, 0.0, "1 1 1");
+    layer["image"] = serde_json::json!("models/fog.json");
+    let flat = serde_json::json!({"eye":"32 32 1","center":"32 32 0","up":"0 1 0"});
+    let ortho = serde_json::json!({"orthogonalprojection":{"width":64,"height":64}});
+    let canvas =
+        serde_json::json!({"id":1,"image":"models/fog.json","origin":"32 32 0","size":"64 64"});
+    let mut chained = layer.clone();
+    chained["effects"] = serde_json::json!([{"file":"effects/copy.json"}]);
+    for (label, camera, general, layer, want) in [
+        ("perspective", &camera, &perspective, &layer, [16, 0, 255]),
+        ("offscreen", &camera, &perspective, &chained, [16, 0, 255]),
+        ("orthographic", &flat, &ortho, &canvas, [175, 0, 255]),
+    ] {
+        let pixel = fog_pixel(camera, general, layer);
+        for (got, want) in pixel.into_iter().zip(want) {
+            assert!(got.abs_diff(want) <= 2, "{label}: {pixel:?}");
+        }
+    }
 }

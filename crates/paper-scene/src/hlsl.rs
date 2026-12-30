@@ -562,16 +562,19 @@ thread_local! {
     static DXC: std::cell::OnceCell<Option<hassle_rs::Dxc>> = const { std::cell::OnceCell::new() };
 }
 
+const BUNDLED_DXC: [&str; 3] =
+    ["libdxcompiler.so", "../lib/libdxcompiler.so", "../lib/skwd-paper/libdxcompiler.so"];
+
+fn bundled_dxc(exe_dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    BUNDLED_DXC.iter().map(|relative| exe_dir.join(relative)).find(|path| path.is_file())
+}
+
 fn load_dxc() -> Option<hassle_rs::Dxc> {
     if std::env::var("SKWD_PAPER_SHADER_BACKEND").as_deref() == Ok("glsl") {
         return None;
     }
-    let beside_exe = std::env::current_exe().ok().and_then(|exe| {
-        let dir = exe.parent()?;
-        [dir.join("libdxcompiler.so"), dir.join("../lib/libdxcompiler.so")]
-            .into_iter()
-            .find(|path| path.is_file())
-    });
+    let beside_exe =
+        std::env::current_exe().ok().and_then(|exe| exe.parent().and_then(bundled_dxc));
     let candidates: Vec<Option<std::path::PathBuf>> = match std::env::var_os("SKWD_DXC_PATH") {
         Some(path) => vec![Some(std::path::PathBuf::from(path))],
         None => vec![

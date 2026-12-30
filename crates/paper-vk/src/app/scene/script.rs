@@ -1,4 +1,4 @@
-use super::{Group, SceneModel, sampling};
+use super::{Group, SceneModel, far_point, sampling};
 use anyhow::Result;
 use paper_scene::model::script::{Layout, frames};
 use paper_scene::script::SceneScripts;
@@ -29,7 +29,11 @@ fn effect_objects(
     indexed
 }
 
-fn puppet_attachments(puppets: &[super::PuppetGroup]) -> paper_scene::model::Attachments<'_> {
+fn scene_attachments<'a>(
+    puppets: &'a [super::PuppetGroup],
+    meshes: &'a [super::mesh::MeshActor],
+    time: f32,
+) -> Result<paper_scene::model::Attachments<'a>> {
     let mut attachments = paper_scene::model::Attachments::new();
     for puppet in puppets {
         for (attachment, pose) in
@@ -38,7 +42,15 @@ fn puppet_attachments(puppets: &[super::PuppetGroup]) -> paper_scene::model::Att
             attachments.entry((puppet.id.as_str(), attachment.name.as_str())).or_insert(*pose);
         }
     }
-    attachments
+    for actor in meshes {
+        if attachments.keys().any(|(owner, _)| *owner == actor.id) {
+            continue;
+        }
+        for (name, pose) in actor.attachment_poses(time)? {
+            attachments.insert((actor.id.as_str(), name), pose);
+        }
+    }
+    Ok(attachments)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -66,6 +78,12 @@ struct TextBackdrop {
     padding: Option<[f32; 2]>,
 }
 
+pub(super) enum ScriptSound {
+    Op(String, paper_audio::VoiceOp),
+    Add(paper_audio::Voice),
+    Remove(String),
+}
+
 pub(super) struct Scripts {
     pub host: Option<SceneScripts>,
     keyframes: paper_scene::keyframe::Bindings,
@@ -79,7 +97,9 @@ pub(super) struct Scripts {
     spare_backdrops: std::collections::BTreeMap<usize, usize>,
     pub(super) pending: bool,
     images: std::collections::BTreeMap<usize, (usize, usize)>,
+    rendered: std::collections::BTreeMap<usize, images::Rendered>,
     particles: std::collections::BTreeMap<usize, String>,
+    sounds: std::collections::BTreeMap<usize, (String, Vec<tempfile::NamedTempFile>)>,
     spare_images: Vec<(usize, usize)>,
     models: std::collections::BTreeMap<usize, models::Model>,
     spare_model_quads: Vec<usize>,
@@ -156,7 +176,9 @@ impl Scripts {
             pending: true,
             images,
             particles: std::collections::BTreeMap::new(),
+            sounds: std::collections::BTreeMap::new(),
             spare_images: Vec::new(),
+            rendered: std::collections::BTreeMap::new(),
             models: std::collections::BTreeMap::new(),
             spare_model_quads: Vec::new(),
             discard_warned: std::collections::HashSet::new(),
@@ -172,7 +194,7 @@ impl Scripts {
         renderer: &mut crate::vk::Renderer,
         quads: &mut Vec<crate::vk::SceneQuad>,
         order: &mut Vec<usize>,
-        textures: &mut Vec<crate::vk::SceneTexture>,
+        textures: &mut super::SceneTextures,
     ) -> Result<()> {
         let staged = if self.text.is_empty() { None } else { self.stage_backdrop(renderer)? };
         self.accept_backdrop(staged, textures);
@@ -215,7 +237,7 @@ impl Scripts {
     fn accept_backdrop(
         &mut self,
         staged: Option<crate::vk::SceneTexture>,
-        textures: &mut Vec<crate::vk::SceneTexture>,
+        textures: &mut super::SceneTextures,
     ) {
         if let Some(texture) = staged {
             self.backdrop_texture = Some(textures.len());
@@ -394,7 +416,12 @@ impl Group {
             "fov" => {
                 if let Some(fov) = scalar {
                     let (min, max) = paper_scene::model::FOV_RANGE;
-                    self.mouse.set_fov(fov.clamp(min, max));
+                    let fov = fov.clamp(min, max);
+                    self.mouse.set_fov(fov);
+                    self.camera_source.set_fov(fov);
+                    if let Some(rest) = self.camera_rest.filter(|rest| rest.fov != fov) {
+                        self.orient_camera(rest.eye, rest.center, rest.up, Some(fov));
+                    }
                 }
             }
             "cameraparallax"
@@ -427,9 +454,8 @@ impl Group {
     fn script_frame(&mut self, scripts: &mut Scripts, time: f32, dt: f32) -> Result<()> {
         let mut changed = match &mut scripts.host {
             Some(host) => {
-                let changed = scripts.keyframes.apply(&mut host.scene, time);
-                host.sync_keyframes(&scripts.keyframes);
-                changed
+                scripts.keyframes.apply(&mut host.scene, time)
+                    | host.sync_keyframes(&scripts.keyframes)
             }
             None => scripts.keyframes.apply(&mut scripts.native.as_mut().unwrap().0, time),
         };
@@ -441,7 +467,7 @@ impl Group {
                 .chain(self.image_videos.iter().map(|(&object, video)| video.state(object)))
                 .collect::<Vec<_>>();
             host.set_videos(&videos, false);
-            let attachments = puppet_attachments(&self.puppets);
+            let attachments = scene_attachments(&self.puppets, &self.meshes, time)?;
             host.set_attachment_poses(&attachments);
             if scripts.particle_state_ready {
                 let states = self
@@ -467,7 +493,16 @@ impl Group {
             } else {
                 Vec::new()
             };
+            host.set_cursor(paper_scene::script::Cursor {
+                screen: Some(self.mouse.screen),
+                world: self
+                    .camera
+                    .and_then(|camera| far_point(camera, self.canvas, self.mouse.screen)),
+            });
             host.pointer(pointer, self.mouse.buttons, hits)?;
+            if matches!(scripts.startup, Startup::Pending) {
+                host.start_clock();
+            }
             if script_update_due(&mut scripts.startup, time) {
                 changed |= host.tick(time, dt, self.mouse.position)?;
             }
@@ -504,7 +539,19 @@ impl Group {
                         }
                     }
                     paper_scene::script::ScriptCommand::Shortcut { name } => {
-                        if let Some(action) = super::media::Shortcut::named(&name) {
+                        if let Some(shortcuts) =
+                            self.shortcuts.as_ref().filter(|shortcuts| shortcuts.bound(&name))
+                        {
+                            let directory = shortcuts.directory.clone();
+                            tracing::info!(%name, "scene: user shortcut");
+                            std::thread::spawn(move || {
+                                if let Err(error) =
+                                    paper_control::signal_paper_shortcut(&directory, &name)
+                                {
+                                    tracing::warn!(%name, %error, "user shortcut not sent");
+                                }
+                            });
+                        } else if let Some(action) = super::media::Shortcut::named(&name) {
                             if self.media.is_none() {
                                 self.media = Some(super::media::Media::start()?);
                             }
@@ -580,7 +627,7 @@ impl Group {
                             SoundOp::Pause => paper_audio::VoiceOp::Pause,
                             SoundOp::Gain(gain) => paper_audio::VoiceOp::Gain(gain),
                         };
-                        self.script_sounds.push((id, op));
+                        self.script_sounds.push(ScriptSound::Op(id, op));
                     }
                     paper_scene::script::ScriptCommand::Particle { id, op } => {
                         let Some(index) = self.particles.iter().position(|group| group.id == id)
@@ -682,6 +729,7 @@ impl Group {
             }
         };
         changed |= self.puppets.iter().any(|puppet| !puppet.pose.attachments.is_empty());
+        changed |= self.meshes.iter().any(super::mesh::MeshActor::moves_attachments);
         changed |= self.camera_source.play_paths(scene, properties, dt);
         if !changed && !std::mem::take(&mut scripts.pending) {
             return Ok(());
@@ -705,7 +753,7 @@ impl Group {
         if view != self.scene_view {
             self.set_scene_view(view);
         }
-        let attachments = puppet_attachments(&self.puppets);
+        let attachments = scene_attachments(&self.puppets, &self.meshes, time)?;
         let particle_states = paper_scene::model::script::particle_frames(
             scene,
             self.particles.iter().map(|group| group.id.as_str()),
@@ -783,7 +831,10 @@ impl Group {
             }
             #[cfg(test)]
             tests::text_raster_attempt();
-            let Some(rendered) = text.render(wanted) else {
+            let rendered = text.render(wanted);
+            #[cfg(test)]
+            let rendered = rendered.filter(|_| tests::fault(tests::Fault::Text).is_ok());
+            let Some(rendered) = rendered else {
                 text.reject(wanted, None);
                 if let Some(style) = previous_style {
                     text.restore(style);
@@ -823,7 +874,10 @@ impl Group {
                     return Err(error);
                 }
             };
-            if let Err(error) = self.resize_text_effect(*index, (texture.width, texture.height)) {
+            let layout = rendered.layout();
+            if let Err(error) =
+                self.resize_text_effect(*index, (texture.width, texture.height), layout.0)
+            {
                 tracing::warn!("skwd-wall-vk: text effect resize failed: {error:#}");
                 self.renderer.destroy_scene_texture(replacement);
                 text.reject(wanted, resources.as_ref().map(|resources| resources.revision()));
@@ -843,7 +897,8 @@ impl Group {
             }
             let previous = std::mem::replace(&mut self.textures[*slot], replacement);
             self.renderer.destroy_scene_texture(previous);
-            (scripts.layouts[*index].size, scripts.layouts[*index].offset) = rendered.layout();
+            self.resize_text_composite(*slot, rendered.composite, (texture.width, texture.height))?;
+            (scripts.layouts[*index].size, scripts.layouts[*index].offset) = layout;
             text.accepted(rendered.bounds);
             if let Some(backdrop) =
                 scripts.backdrops.iter_mut().find(|backdrop| backdrop.layer == *index)
@@ -856,7 +911,7 @@ impl Group {
             text_layout_changed = true;
         }
         if text_layout_changed {
-            let attachments = puppet_attachments(&self.puppets);
+            let attachments = scene_attachments(&self.puppets, &self.meshes, time)?;
             states = frames(scene, &scripts.layouts, self.canvas, properties, &attachments);
         }
         for &TextBackdrop { layer, quad: backdrop, bounds, padding } in &scripts.backdrops {
@@ -876,17 +931,19 @@ impl Group {
         }
         for (layer, effect) in &mut self.unavailable_effects {
             if let Some(object) = objects.get(layer) {
+                let was_visible = effect.visible;
                 effect.apply_object(object, properties);
-                if effect.visible {
-                    return Err(anyhow::anyhow!(
-                        "effect {:?} on layer {layer} is unavailable",
-                        effect.source
-                    ));
+                if effect.visible && !was_visible {
+                    tracing::warn!(
+                        %layer,
+                        effect = ?effect.source,
+                        "skwd-wall-vk: script showed an unavailable effect, rendering without it"
+                    );
                 }
             }
         }
         for puppet in &mut self.puppets {
-            if !puppet.puppet.mesh.springs.is_empty()
+            if puppet.puppet.mesh.simulated()
                 && let Some(Some(state)) = states.get(puppet.layer)
             {
                 puppet.puppet.planar_owner = state.planar_owner;
@@ -911,13 +968,16 @@ impl Group {
                 custom_base.as_ref().is_some_and(|material| material.skin_source().is_some());
             if let Some(material) = custom_base {
                 material.update(&state, self.canvas, self.camera.is_some());
+                if let Some(object) = objects.get(scripts.layouts[index].id.as_str()) {
+                    material.apply_object(object, properties);
+                }
             }
             let quad = &mut self.quads[index];
             quad.rect = state.rect;
             quad.angle = state.angle;
             quad.projection = state.geometry.map(|geometry| geometry.projection(self.canvas));
             if state.geometry.is_some() {
-                self.layer_poses.insert(index, super::LayerPose::from(&state));
+                self.layer_poses.insert(index, (super::LayerPose::from(&state), self.canvas));
             }
             if state.geometry.is_some()
                 && let Some(camera) = self.camera
@@ -956,9 +1016,10 @@ impl Group {
                     skinned,
                     fx.passthrough.then_some(fx.copy_background),
                 );
+                let alpha = if fx.writes_alpha() { f32::from(state.visible) } else { tints.alpha };
                 fx.base_quad.tint = tints.base;
                 fx.fallback_tint = tints.fallback;
-                quad.tint = [1.0, 1.0, 1.0, tints.alpha];
+                quad.tint = [1.0, 1.0, 1.0, alpha];
                 if let Some(node) = objects.get(&fx.layer_id) {
                     for (pass, values) in fx.passes.iter_mut().zip(&fx.material_values) {
                         pass.apply_object_values(node, properties);

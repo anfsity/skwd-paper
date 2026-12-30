@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::ops::Range;
 
 use paper_text::{Font, script_runs};
@@ -16,14 +17,29 @@ impl super::Face {
         if text.chars().all(|ch| charmap.map(ch) != 0 || ch.is_whitespace()) {
             return;
         }
-        let bytes = assets
-            .system_fonts
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .fallbacks(assets);
+        let bytes = assets.fonts().fallbacks(assets);
         self.fallbacks =
             bytes.into_iter().filter_map(|bytes| Font::parse(bytes, self.font.em())).collect();
         self.fallback_loaded = true;
+    }
+
+    pub fn load_system_fallbacks(&mut self, text: &str) {
+        self.load_missing(text, super::system_font::font_for);
+    }
+
+    fn load_missing(&mut self, text: &str, mut font_for: impl FnMut(char) -> Option<Vec<u8>>) {
+        let charmap = self.font.face().charmap();
+        let missing: BTreeSet<_> =
+            text.chars().filter(|&ch| !ch.is_whitespace() && charmap.map(ch) == 0).collect();
+        for ch in missing {
+            if self.fallbacks.iter().any(|font| font.face().charmap().map(ch) != 0) {
+                continue;
+            }
+            let font = font_for(ch).and_then(|bytes| Font::parse(bytes, self.font.em()));
+            if let Some(font) = font.filter(|font| font.face().charmap().map(ch) != 0) {
+                self.fallbacks.push(font);
+            }
+        }
     }
 
     fn runs(&self, text: &str) -> Vec<(Range<usize>, usize)> {
@@ -107,3 +123,7 @@ impl super::Face {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "font_tests.rs"]
+mod tests;

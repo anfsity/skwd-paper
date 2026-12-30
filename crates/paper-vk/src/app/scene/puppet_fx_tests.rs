@@ -14,11 +14,13 @@ const CYAN: [u8; 4] = [0, 255, 255, 255];
 const ADD_MODE: u32 = 9;
 const ADD_BLEND: &[u8] = b"vec3 ApplyBlending(const int mode, in vec3 A, in vec3 B, in float opacity) { return mix(A, min(A + B, vec3(1.0)), opacity); }\n";
 const MISSING: &[u8] = b"void main(){gl_FragColor=missing;}";
+const MISSING_SOURCE: &str = "void main(){gl_FragColor=missing;}";
 const TIMED: &[u8] =
     b"uniform float g_Time;\nvoid main(){gl_FragColor=vec4(1.0,0.0,0.0,1.0+g_Time*0.0);}";
 const YELLOW: [u8; 4] = [255, 255, 0, 255];
 const SOFT_OVER_BLUE: [u8; 4] = [64, 0, 255, 255];
 const CLOCK_ANIMATION: u32 = 220;
+const PROBE_EDGE: u32 = 32;
 const CUSTOM: &[u8] = b"uniform sampler2D g_Texture0;\nuniform vec4 g_Color4;\nvarying vec2 v_TexCoord;\nvoid main(){gl_FragColor=texSample2D(g_Texture0,v_TexCoord)*g_Color4;}";
 const COPY: &[u8] = b"uniform sampler2D g_Texture0;\nvarying vec2 v_TexCoord;\nvoid main(){gl_FragColor=texSample2D(g_Texture0,v_TexCoord);}";
 
@@ -75,7 +77,12 @@ fn with_materials(objects: &serde_json::Value, shader: &[u8]) -> SceneModel {
     let solid = |rgba: [u8; 4]| {
         texture_levels(&[paper_scene::tex::MipLevel { width: 1, height: 1, data: rgba.to_vec() }])
     };
-    let (texture, green, blue) = (solid(RED), solid(GREEN), solid(BLUE));
+    let texture = texture_levels(&[paper_scene::tex::MipLevel {
+        width: PROBE_EDGE,
+        height: PROBE_EDGE,
+        data: RED.repeat((PROBE_EDGE * PROBE_EDGE) as usize),
+    }]);
+    let (green, blue) = (solid(GREEN), solid(BLUE));
     let soft = solid([255, 0, 0, 128]);
     let edge = texture_levels(&[paper_scene::tex::MipLevel {
         width: 2,
@@ -171,10 +178,14 @@ fn blended_objects(
 fn blend_effect(mesh: bool) -> paper_scene::effects::Effect {
     paper_scene::effects::color_blend_effect(
         &package_files(&[("shaders/common_blending.h", ADD_BLEND)]),
-        &paper_scene::effects::Assets::discover(None),
+        &paper_scene::effects::Assets::new(None),
         ADD_MODE,
         None,
-        mesh,
+        if mesh {
+            paper_scene::effects::BlendRoute::Mesh
+        } else {
+            paper_scene::effects::BlendRoute::Chain
+        },
     )
     .unwrap()
 }
@@ -439,6 +450,26 @@ fn blend_after_effect() {
     assert_eq!(row[40], MAGENTA, "masked half");
     assert_eq!(row[56], CYAN, "other half");
     group.destroy();
+}
+
+#[test]
+#[ignore = "requires Vulkan"]
+fn failed_blend_skipped() {
+    for effects in [false, true] {
+        let before = live();
+        let mut model =
+            blended_scene(TIMED, "models/flat.json", effects, puppet(16.0, 48.0, Vec::new()));
+        let blend = model.layers.last_mut().unwrap().effects.last_mut().unwrap();
+        blend.passes[0].fragment.source = MISSING_SOURCE.into();
+        let shared = crate::shared::test_device();
+        let mut group =
+            build_group(&shared, &mut model, false, &[(64, 64)], FillMode::Fit).unwrap();
+        assert!(group.fx.iter().all(|fx| fx.mesh_blend.is_none()), "{effects}");
+        group.compose(1.0, 0.1).unwrap();
+        assert_eq!(model.skipped.len(), 1, "{:?}", model.skipped);
+        group.destroy();
+        assert_eq!(live(), before, "{effects}");
+    }
 }
 
 #[test]

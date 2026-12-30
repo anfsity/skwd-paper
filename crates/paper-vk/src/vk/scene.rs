@@ -1,5 +1,5 @@
 use crate::vk::Renderer;
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, ensure};
 use ash::vk;
 use paper_scene::tex::{PixelFormat, Pixels};
 
@@ -7,6 +7,7 @@ pub(super) mod clip;
 #[cfg(feature = "shared-device")]
 pub(crate) mod overlay;
 pub(super) mod text;
+pub(super) mod uploads;
 
 const SCENE_POOL_SETS: u32 = 64;
 
@@ -17,6 +18,7 @@ const UV_PADDING: u32 = 8;
 const TEXT_MASK: u32 = 16;
 const NO_UV_TRANSFORM: [f32; 4] = [0.0; 4];
 const RGBA_CHANNELS: usize = 4;
+pub(super) const STAMPS: u32 = 2;
 pub(super) const CLEAR_COLOR: [f32; RGBA_CHANNELS] = [0.0; RGBA_CHANNELS];
 const SCENE_COLOR_RANGE: vk::ImageSubresourceRange = vk::ImageSubresourceRange {
     aspect_mask: vk::ImageAspectFlags::COLOR,
@@ -187,6 +189,10 @@ impl SceneEffect {
         )
     }
 
+    pub fn grabbing(self, grab: SceneGrab) -> Self {
+        Self { grab: Some(grab), ..self }
+    }
+
     pub fn remove_padding(&mut self) {
         if let EffectGeometry::Quad { offset, .. } = &mut self.geometry {
             *offset = super::effect::UNPADDED_MODEL_QUAD_OFFSET;
@@ -211,7 +217,7 @@ impl SceneEffect {
             return Err(anyhow!("clipped puppet effect geometry"));
         }
         let geometry = EffectGeometry::Puppet(PuppetDraw::of(mesh));
-        Ok(Self { grab: Some(grab), ..Self::for_geometry(pipe, geometry, projection)? })
+        Ok(Self::for_geometry(pipe, geometry, projection)?.grabbing(grab))
     }
 
     fn for_geometry(
@@ -273,6 +279,12 @@ pub(super) fn scene_blend_state(blend: SceneBlend) -> vk::PipelineColorBlendAtta
             vk::BlendFactor::ZERO,
             vk::BlendFactor::ONE,
         ),
+        SceneBlend::Multiply => (
+            vk::BlendFactor::DST_COLOR,
+            vk::BlendFactor::ONE_MINUS_SRC_ALPHA,
+            vk::BlendFactor::ZERO,
+            vk::BlendFactor::ONE,
+        ),
     };
     state
         .blend_enable(true)
@@ -286,6 +298,7 @@ pub(super) fn scene_blend_state(blend: SceneBlend) -> vk::PipelineColorBlendAtta
 
 pub struct SceneTexture {
     pub extent: vk::Extent2D,
+    pub levels: u32,
     device: Option<ash::Device>,
     image: vk::Image,
     memory: vk::DeviceMemory,
@@ -302,6 +315,8 @@ pub struct SceneTexture {
     text_mesh: Option<SceneMesh>,
     text_atlas: Option<Box<SceneTexture>>,
     empty_text: bool,
+    text_coloured: bool,
+    upload: Option<uploads::Batch>,
 }
 
 impl SceneTexture {
@@ -323,6 +338,7 @@ impl SceneTexture {
     pub fn vacant() -> Self {
         Self {
             extent: vk::Extent2D::default(),
+            levels: 1,
             device: None,
             image: vk::Image::null(),
             memory: vk::DeviceMemory::null(),
@@ -339,6 +355,8 @@ impl SceneTexture {
             text_mesh: None,
             text_atlas: None,
             empty_text: false,
+            text_coloured: false,
+            upload: None,
         }
     }
 }
@@ -362,6 +380,13 @@ struct SceneDepth {
     initialized: std::cell::Cell<bool>,
     color_append: vk::RenderPass,
     order: super::DepthOrder,
+}
+
+pub struct SceneReadback {
+    buffer: super::ReadbackBuf,
+    converted: Option<SceneTarget>,
+    extent: vk::Extent2D,
+    format: vk::Format,
 }
 
 pub struct SceneTarget {
@@ -487,11 +512,19 @@ pub enum SceneBlend {
     Screen,
     CopyRgb,
     AlphaCoverage,
+    Multiply,
 }
 
 impl SceneBlend {
-    pub(super) const ALL: [Self; 6] =
-        [Self::Alpha, Self::Add, Self::Copy, Self::Screen, Self::CopyRgb, Self::AlphaCoverage];
+    pub(super) const ALL: [Self; 7] = [
+        Self::Alpha,
+        Self::Add,
+        Self::Copy,
+        Self::Screen,
+        Self::CopyRgb,
+        Self::AlphaCoverage,
+        Self::Multiply,
+    ];
 }
 
 pub struct LayerProjection {
@@ -821,32 +854,30 @@ impl Renderer {
         rendered
     }
 
-    pub(super) fn device_local_index(&self, reqs: vk::MemoryRequirements) -> Result<u32> {
+    pub(super) fn memory_index(
+        &self,
+        reqs: vk::MemoryRequirements,
+        flags: vk::MemoryPropertyFlags,
+    ) -> Option<u32> {
         let props = unsafe { self.instance.get_physical_device_memory_properties(self.phys) };
-        (0..props.memory_type_count)
-            .find(|&i| {
-                reqs.memory_type_bits & (1 << i) != 0
-                    && props.memory_types[i as usize]
-                        .property_flags
-                        .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
-            })
-            .or_else(|| {
-                (0..props.memory_type_count).find(|&i| reqs.memory_type_bits & (1 << i) != 0)
-            })
+        (0..props.memory_type_count).find(|&i| {
+            reqs.memory_type_bits & (1 << i) != 0
+                && props.memory_types[i as usize].property_flags.contains(flags)
+        })
+    }
+
+    pub(super) fn device_local_index(&self, reqs: vk::MemoryRequirements) -> Result<u32> {
+        self.memory_index(reqs, vk::MemoryPropertyFlags::DEVICE_LOCAL)
+            .or_else(|| self.memory_index(reqs, vk::MemoryPropertyFlags::empty()))
             .ok_or_else(|| anyhow!("no device-local memory type"))
     }
 
     pub(super) fn host_visible_index(&self, reqs: vk::MemoryRequirements) -> Result<u32> {
-        let props = unsafe { self.instance.get_physical_device_memory_properties(self.phys) };
-        (0..props.memory_type_count)
-            .find(|&i| {
-                reqs.memory_type_bits & (1 << i) != 0
-                    && props.memory_types[i as usize].property_flags.contains(
-                        vk::MemoryPropertyFlags::HOST_VISIBLE
-                            | vk::MemoryPropertyFlags::HOST_COHERENT,
-                    )
-            })
-            .ok_or_else(|| anyhow!("no host-visible memory type"))
+        self.memory_index(
+            reqs,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+        )
+        .ok_or_else(|| anyhow!("no host-visible memory type"))
     }
 
     pub(super) fn host_memory_info(
@@ -900,6 +931,27 @@ impl Renderer {
         Ok((pool, sets[0]))
     }
 
+    pub(crate) const fn texture_format(format: PixelFormat) -> vk::Format {
+        match format {
+            PixelFormat::Rgba8 => vk::Format::R8G8B8A8_UNORM,
+            PixelFormat::Bc1 => vk::Format::BC1_RGBA_UNORM_BLOCK,
+            PixelFormat::Bc2 => vk::Format::BC2_UNORM_BLOCK,
+            PixelFormat::Bc3 => vk::Format::BC3_UNORM_BLOCK,
+            PixelFormat::Bc7 => vk::Format::BC7_UNORM_BLOCK,
+            PixelFormat::Bc6h => vk::Format::BC6H_UFLOAT_BLOCK,
+            PixelFormat::R8 => vk::Format::R8_UNORM,
+            PixelFormat::R16 => vk::Format::R16_UNORM,
+            PixelFormat::Rg8 => vk::Format::R8G8_UNORM,
+            PixelFormat::Rgba16f => vk::Format::R16G16B16A16_SFLOAT,
+            PixelFormat::Rgba16 => vk::Format::R16G16B16A16_UNORM,
+            PixelFormat::Rgba16Snorm => vk::Format::R16G16B16A16_SNORM,
+            PixelFormat::Rg16f => vk::Format::R16G16_SFLOAT,
+            PixelFormat::R16f => vk::Format::R16_SFLOAT,
+            PixelFormat::Rgb565 => vk::Format::R5G6B5_UNORM_PACK16,
+            PixelFormat::Rgba1010102 => vk::Format::A2B10G10R10_UNORM_PACK32,
+        }
+    }
+
     pub fn create_scene_texture(
         &mut self,
         width: u32,
@@ -943,23 +995,7 @@ impl Renderer {
         if width == 0 || height == 0 || pixels.levels.is_empty() {
             return Err(anyhow!("empty texture"));
         }
-        let format = match pixels.format {
-            PixelFormat::Rgba8 => vk::Format::R8G8B8A8_UNORM,
-            PixelFormat::Bc1 => vk::Format::BC1_RGBA_UNORM_BLOCK,
-            PixelFormat::Bc2 => vk::Format::BC2_UNORM_BLOCK,
-            PixelFormat::Bc3 => vk::Format::BC3_UNORM_BLOCK,
-            PixelFormat::Bc7 => vk::Format::BC7_UNORM_BLOCK,
-            PixelFormat::Bc6h => vk::Format::BC6H_UFLOAT_BLOCK,
-            PixelFormat::R8 => vk::Format::R8_UNORM,
-            PixelFormat::Rg8 => vk::Format::R8G8_UNORM,
-            PixelFormat::Rgba16f => vk::Format::R16G16B16A16_SFLOAT,
-            PixelFormat::Rgba16 => vk::Format::R16G16B16A16_UNORM,
-            PixelFormat::Rgba16Snorm => vk::Format::R16G16B16A16_SNORM,
-            PixelFormat::Rg16f => vk::Format::R16G16_SFLOAT,
-            PixelFormat::R16f => vk::Format::R16_SFLOAT,
-            PixelFormat::Rgb565 => vk::Format::R5G6B5_UNORM_PACK16,
-            PixelFormat::Rgba1010102 => vk::Format::A2B10G10R10_UNORM_PACK32,
-        };
+        let format = Self::texture_format(pixels.format);
         let (levels, generate) = sampling.mip_layout(pixels, self.tex_mips);
         let sampler = if sampling.uses_anisotropy(nearest, self.tex_mips) {
             if clamp { self.sampler_aniso } else { self.sampler_aniso_repeat }
@@ -975,13 +1011,6 @@ impl Renderer {
                 (false, true, true) => self.sampler_mip_nearest_repeat,
             }
         };
-        let mut offsets = Vec::with_capacity(levels as usize);
-        let mut total = 0usize;
-        for level in pixels.levels.iter().take(levels as usize) {
-            total = (total + 15) & !15;
-            offsets.push(total);
-            total += level.data.len();
-        }
         let mut usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST;
         if generate {
             usage |= vk::ImageUsageFlags::TRANSFER_SRC;
@@ -1012,128 +1041,13 @@ impl Renderer {
                 None,
             )?;
             self.device.bind_image_memory(image, memory, 0).context("tex bind")?;
-
-            let staging = self.device.create_buffer(
-                &vk::BufferCreateInfo::default()
-                    .size(total.max(16) as u64)
-                    .usage(vk::BufferUsageFlags::TRANSFER_SRC)
-                    .sharing_mode(vk::SharingMode::EXCLUSIVE),
-                None,
-            )?;
-            let sreqs = self.device.get_buffer_memory_requirements(staging);
-            let smem = self.device.allocate_memory(&self.host_memory_info(sreqs)?, None)?;
-            self.device.bind_buffer_memory(staging, smem, 0)?;
-            let ptr = self
-                .device
-                .map_memory(smem, 0, sreqs.size, vk::MemoryMapFlags::empty())
-                .context("tex map")?
-                .cast::<u8>();
-            for (level, offset) in pixels.levels.iter().zip(&offsets) {
-                std::ptr::copy_nonoverlapping(
-                    level.data.as_ptr(),
-                    ptr.add(*offset),
-                    level.data.len(),
-                );
-            }
-            self.device.unmap_memory(smem);
-
-            self.begin_frame_cmd()?;
-            let range = |base: u32, count: u32| vk::ImageSubresourceRange {
-                aspect_mask: vk::ImageAspectFlags::COLOR,
-                base_mip_level: base,
-                level_count: count,
-                base_array_layer: 0,
-                layer_count: 1,
-            };
-            let barrier = |old: vk::ImageLayout,
-                           new: vk::ImageLayout,
-                           src: vk::AccessFlags,
-                           dst: vk::AccessFlags,
-                           range: vk::ImageSubresourceRange| {
-                vk::ImageMemoryBarrier::default()
-                    .image(image)
-                    .old_layout(old)
-                    .new_layout(new)
-                    .src_access_mask(src)
-                    .dst_access_mask(dst)
-                    .subresource_range(range)
-            };
-            self.device.cmd_pipeline_barrier(
-                self.cmd,
-                vk::PipelineStageFlags::TOP_OF_PIPE,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::DependencyFlags::empty(),
-                &[],
-                &[],
-                &[barrier(
-                    vk::ImageLayout::UNDEFINED,
-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    vk::AccessFlags::empty(),
-                    vk::AccessFlags::TRANSFER_WRITE,
-                    range(0, levels),
-                )],
-            );
-            let regions: Vec<vk::BufferImageCopy> = pixels
-                .levels
-                .iter()
-                .zip(&offsets)
-                .enumerate()
-                .map(|(index, (level, offset))| {
-                    vk::BufferImageCopy::default()
-                        .buffer_offset(*offset as u64)
-                        .image_subresource(vk::ImageSubresourceLayers {
-                            aspect_mask: vk::ImageAspectFlags::COLOR,
-                            mip_level: index as u32,
-                            base_array_layer: 0,
-                            layer_count: 1,
-                        })
-                        .image_extent(vk::Extent3D {
-                            width: level.width,
-                            height: level.height,
-                            depth: 1,
-                        })
-                })
-                .collect();
-            self.device.cmd_copy_buffer_to_image(
-                self.cmd,
-                staging,
-                image,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                &regions,
-            );
-            if generate {
-                self.record_mips(image, vk::Extent2D { width, height }, levels);
-            } else {
-                self.device.cmd_pipeline_barrier(
-                    self.cmd,
-                    vk::PipelineStageFlags::TRANSFER,
-                    vk::PipelineStageFlags::VERTEX_SHADER | vk::PipelineStageFlags::FRAGMENT_SHADER,
-                    vk::DependencyFlags::empty(),
-                    &[],
-                    &[],
-                    &[barrier(
-                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                        vk::AccessFlags::TRANSFER_WRITE,
-                        vk::AccessFlags::SHADER_READ,
-                        range(0, levels),
-                    )],
-                );
-            }
-            self.device.end_command_buffer(self.cmd)?;
-            let cmds = [self.cmd];
-            self.submit_fenced(&[vk::SubmitInfo::default().command_buffers(&cmds)])
-                .context("tex submit")?;
-            self.wait_render().context("tex fence")?;
-            self.device.destroy_buffer(staging, None);
-            self.device.free_memory(smem, None);
-
+            let upload = self.upload_levels(image, pixels, levels, generate)?;
             let view = self.device.create_image_view(
                 &vk::ImageViewCreateInfo::default()
                     .image(image)
                     .view_type(vk::ImageViewType::TYPE_2D)
                     .format(format)
-                    .subresource_range(range(0, levels)),
+                    .subresource_range(super::images::color_range(0, levels)),
                 None,
             )?;
             let (pool, set) = self.scene_set()?;
@@ -1160,6 +1074,7 @@ impl Renderer {
             LIVE_TEXTURES.set(LIVE_TEXTURES.get() + 1);
             Ok(SceneTexture {
                 extent: vk::Extent2D { width, height },
+                levels,
                 device: Some(self.device.clone()),
                 image,
                 memory,
@@ -1176,6 +1091,8 @@ impl Renderer {
                 text_mesh: None,
                 text_atlas: None,
                 empty_text: false,
+                text_coloured: false,
+                upload,
             })
         }
     }
@@ -1201,6 +1118,7 @@ impl Renderer {
         let (pool, set) = self.scene_set()?;
         Ok(SceneTexture {
             extent: vk::Extent2D::default(),
+            levels: 1,
             device: Some(self.device.clone()),
             image: vk::Image::null(),
             memory: vk::DeviceMemory::null(),
@@ -1217,6 +1135,8 @@ impl Renderer {
             text_mesh: None,
             text_atlas: None,
             empty_text: false,
+            text_coloured: false,
+            upload: None,
         })
     }
 
@@ -1247,6 +1167,17 @@ impl Renderer {
     pub fn destroy_scene_texture(&self, mut texture: SceneTexture) {
         texture.device = None;
         texture.release(&self.device);
+    }
+
+    pub fn detach_scene_texture(&self, texture: &mut SceneTexture) -> Result<()> {
+        self.wait_render()?;
+        if texture.set != vk::DescriptorSet::null() {
+            unsafe { self.device.free_descriptor_sets(texture.pool, &[texture.set]) }?;
+        }
+        texture.set = vk::DescriptorSet::null();
+        texture.pool = vk::DescriptorPool::null();
+        texture.upload = None;
+        Ok(())
     }
 
     pub fn scene_format(&self) -> vk::Format {
@@ -1575,18 +1506,7 @@ impl Renderer {
         self.ensure_scene_pipelines()?;
         self.begin_frame_cmd()?;
         self.scene_gpu_time_ns = None;
-        if self.scene_timestamp_active {
-            let pool = self.scene_query_pool.expect("timestamp pool checked");
-            unsafe {
-                self.device.cmd_reset_query_pool(self.cmd, pool, 0, 2);
-                self.device.cmd_write_timestamp(
-                    self.cmd,
-                    vk::PipelineStageFlags::TOP_OF_PIPE,
-                    pool,
-                    0,
-                );
-            }
-        }
+        self.stamp_start();
         Ok(())
     }
 
@@ -2033,8 +1953,8 @@ impl Renderer {
                         | (u32::from(texture.premultiplied) * ALPHA_UNPREMULTIPLY)
                         | (u32::from(quad.uv_axes.is_some()) * UV_TRANSFORM)
                         | (u32::from(quad.uv_padding) * UV_PADDING)
-                        | (u32::from(texture.text_mesh.is_some()) * TEXT_MASK))
-                        as f32,
+                        | (u32::from(texture.text_mesh.is_some() && !texture.text_coloured)
+                            * TEXT_MASK)) as f32,
                     projection: quad.projection.unwrap_or([[0.0; 4]; 3]),
                     uv_axes: quad.uv_axes.unwrap_or(NO_UV_TRANSFORM),
                 };
@@ -2080,36 +2000,16 @@ impl Renderer {
     }
 
     pub fn submit_scene_batch(&mut self) -> Result<()> {
+        self.stamp_end();
         unsafe {
-            if self.scene_timestamp_active {
-                self.device.cmd_write_timestamp(
-                    self.cmd,
-                    vk::PipelineStageFlags::BOTTOM_OF_PIPE,
-                    self.scene_query_pool.expect("timestamp pool checked"),
-                    1,
-                );
-            }
             self.device.end_command_buffer(self.cmd)?;
             let cmds = [self.cmd];
             self.submit_fenced(&[vk::SubmitInfo::default().command_buffers(&cmds)])?;
-            self.wait_render()?;
-            if self.scene_timestamp_active {
-                let mut values = [0u64; 2];
-                self.device.get_query_pool_results(
-                    self.scene_query_pool.expect("timestamp pool checked"),
-                    0,
-                    &mut values,
-                    vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
-                )?;
-                let elapsed = timestamp_delta_ns(
-                    values[0],
-                    values[1],
-                    self.scene_timestamp_valid_bits,
-                    self.scene_timestamp_period,
-                );
-                self.scene_gpu_time_ns =
-                    Some(self.scene_gpu_time_ns.unwrap_or(0).saturating_add(elapsed));
-            }
+        }
+        self.wait_render()?;
+        if let Some(elapsed) = self.stamped_ns()? {
+            self.scene_gpu_time_ns =
+                Some(self.scene_gpu_time_ns.unwrap_or(0).saturating_add(elapsed));
         }
         Ok(())
     }
@@ -2124,6 +2024,68 @@ impl Renderer {
 
     pub fn take_scene_gpu_time_ns(&mut self) -> Option<u64> {
         self.scene_gpu_time_ns.take()
+    }
+
+    pub(super) fn stamp_start(&self) {
+        let Some(pool) = self.scene_query_pool.filter(|_| self.scene_timestamp_active) else {
+            return;
+        };
+        unsafe {
+            self.device.cmd_reset_query_pool(self.cmd, pool, 0, STAMPS);
+            self.device.cmd_write_timestamp(self.cmd, vk::PipelineStageFlags::TOP_OF_PIPE, pool, 0);
+        }
+    }
+
+    pub(super) fn stamp_end(&self) {
+        let Some(pool) = self.scene_query_pool.filter(|_| self.scene_timestamp_active) else {
+            return;
+        };
+        unsafe {
+            self.device.cmd_write_timestamp(
+                self.cmd,
+                vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                pool,
+                1,
+            );
+        }
+    }
+
+    pub(super) fn stamped_ns(&self) -> Result<Option<u64>> {
+        let Some(pool) = self.scene_query_pool.filter(|_| self.scene_timestamp_active) else {
+            return Ok(None);
+        };
+        let mut values = [0u64; STAMPS as usize];
+        unsafe {
+            self.device.get_query_pool_results(
+                pool,
+                0,
+                &mut values,
+                vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
+            )?;
+        }
+        let [start, end] = values;
+        Ok(Some(timestamp_delta_ns(
+            start,
+            end,
+            self.scene_timestamp_valid_bits,
+            self.scene_timestamp_period,
+        )))
+    }
+
+    #[cfg(test)]
+    pub(super) fn enable_gpu_timestamps(&mut self) -> Result<()> {
+        if self.scene_query_pool.is_none() {
+            self.scene_query_pool = Some(unsafe {
+                self.device.create_query_pool(
+                    &vk::QueryPoolCreateInfo::default()
+                        .query_type(vk::QueryType::TIMESTAMP)
+                        .query_count(STAMPS),
+                    None,
+                )?
+            });
+        }
+        self.scene_timestamp_active = true;
+        Ok(())
     }
 }
 
@@ -2143,34 +2105,43 @@ impl Renderer {
     }
 
     pub fn read_scene_target(&mut self, target: &SceneTarget) -> Result<(u32, u32, Vec<u8>)> {
+        let readback = self.create_scene_readback(target)?;
+        let pixels = self.read_scene_into(&readback, target).map(<[u8]>::to_vec);
+        self.destroy_scene_readback(readback);
+        Ok((target.extent.width, target.extent.height, pixels?))
+    }
+
+    pub fn create_scene_readback(&mut self, target: &SceneTarget) -> Result<SceneReadback> {
+        let (width, height) = (target.extent.width, target.extent.height);
+        let size = u64::from(width) * u64::from(height) * RGBA_CHANNELS as u64;
+        let buffer = self.create_readback_buf(size)?;
         let converted = if matches!(
             target.format,
             vk::Format::R16G16B16A16_SFLOAT | vk::Format::R16G16B16A16_UNORM
         ) {
-            Some(self.create_scene_target_fmt(
-                target.extent.width,
-                target.extent.height,
-                false,
-                vk::Format::R8G8B8A8_UNORM,
-            )?)
+            Some(self.create_scene_target_fmt(width, height, false, vk::Format::R8G8B8A8_UNORM)?)
         } else {
             None
         };
-        let result = self.read_scene_pixels(target, converted.as_ref());
-        if let Some(converted) = converted {
-            self.destroy_scene_target(converted);
-        }
-        result
+        Ok(SceneReadback { buffer, converted, extent: target.extent, format: target.format })
     }
 
-    fn read_scene_pixels(
+    pub fn destroy_scene_readback(&self, readback: SceneReadback) {
+        if let Some(converted) = readback.converted {
+            self.destroy_scene_target(converted);
+        }
+    }
+
+    pub fn read_scene_into<'a>(
         &mut self,
+        readback: &'a SceneReadback,
         target: &SceneTarget,
-        converted: Option<&SceneTarget>,
-    ) -> Result<(u32, u32, Vec<u8>)> {
+    ) -> Result<&'a [u8]> {
+        ensure!(
+            (readback.extent, readback.format) == (target.extent, target.format),
+            "scene readback does not match its target"
+        );
         let (width, height) = (target.extent.width, target.extent.height);
-        let size = u64::from(width) * u64::from(height) * RGBA_CHANNELS as u64;
-        let readback = self.create_readback_buf(size)?;
         unsafe {
             self.begin_frame_cmd()?;
             let range = SCENE_COLOR_RANGE;
@@ -2189,14 +2160,14 @@ impl Renderer {
                     .dst_access_mask(vk::AccessFlags::TRANSFER_READ)
                     .subresource_range(range)],
             );
-            if let Some(converted) = converted {
+            if let Some(converted) = &readback.converted {
                 self.record_readback_conversion(target, converted);
             }
             self.device.cmd_copy_image_to_buffer(
                 self.cmd,
-                converted.unwrap_or(target).image,
+                readback.converted.as_ref().unwrap_or(target).image,
                 vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                readback.buffer,
+                readback.buffer.buffer,
                 &[vk::BufferImageCopy::default()
                     .image_subresource(SCENE_COLOR_LAYERS)
                     .image_extent(vk::Extent3D { width, height, depth: 1 })],
@@ -2220,9 +2191,7 @@ impl Renderer {
             let cmds = [self.cmd];
             self.submit_fenced(&[vk::SubmitInfo::default().command_buffers(&cmds)])?;
             self.wait_render()?;
-            let mut out = vec![0u8; size as usize];
-            std::ptr::copy_nonoverlapping(readback.ptr, out.as_mut_ptr(), size as usize);
-            Ok((width, height, out))
+            Ok(std::slice::from_raw_parts(readback.buffer.ptr, readback.buffer.size as usize))
         }
     }
 
@@ -2415,6 +2384,9 @@ impl Drop for SceneTarget {
 
 impl SceneTexture {
     fn release(&mut self, device: &ash::Device) {
+        if let Some(batch) = self.upload.take().and_then(|batch| batch.upgrade()) {
+            let _ = batch.borrow_mut().flush();
+        }
         if let Some(mut atlas) = self.text_atlas.take() {
             atlas.device = None;
             atlas.release(device);

@@ -3,11 +3,13 @@ pub use budget::{ENGINE_WATCHDOG, LOAD_BUDGET, Limits};
 mod properties;
 mod runtime;
 mod source;
+pub(crate) use source::present;
 mod storage;
 pub use storage::Storage;
 
 pub use runtime::{
-    CameraPose, CameraTransforms, Load, ParticleOp, SceneScripts, ScriptCommand, SoundOp, SpriteOp,
+    CameraPose, CameraTransforms, Cursor, Load, ParticleOp, SCENE_FRAME_DT_MAX, SCENE_FRAME_DT_MIN,
+    SceneScripts, ScriptCommand, SoundOp, SpriteOp,
 };
 
 #[cfg(test)]
@@ -24,6 +26,12 @@ mod bone_tests;
 
 #[cfg(test)]
 mod event_tests;
+
+#[cfg(test)]
+mod lifecycle_tests;
+
+#[cfg(test)]
+mod created_tests;
 
 #[cfg(test)]
 mod material_tests;

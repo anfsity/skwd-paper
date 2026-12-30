@@ -20,12 +20,27 @@ fn preset_text_binds() {
         {"text":{"user":"heading","value":"Base heading"}},
         {"text":{"user":"missing","value":"Keep me"}}
     ]});
-    bind_user_values(&mut scene, &project);
+    bind_user_values(&mut scene, &project, &Properties::new());
     assert_eq!(scene["objects"][0]["text"]["value"], "Selected caption");
     assert_eq!(scene["objects"][1]["text"]["value"], "First|Second");
     assert!(scene["objects"][1]["text"]["script"].is_string());
     assert_eq!(scene["objects"][2]["text"]["value"], "Base heading");
     assert_eq!(scene["objects"][3]["text"]["value"], "Keep me");
+}
+
+#[test]
+fn typed_text_binds() {
+    let project = serde_json::json!({"general":{"properties":{
+        "Caption":{"type":"textinput","value":"Authored"}
+    }}});
+    let raw = serde_json::json!({"caption": "1.50"});
+    let typed = crate::effects::typed_overrides(
+        crate::effects::declarations_of(&project),
+        &crate::effects::parse_property_overrides(raw.as_object().unwrap()),
+    );
+    let mut scene = serde_json::json!({"objects":[{"text":{"user":"caption","value":"Base"}}]});
+    bind_user_values(&mut scene, &project, &typed);
+    assert_eq!(scene["objects"][0]["text"]["value"], "1.50");
 }
 
 #[test]
@@ -36,7 +51,7 @@ fn notepad_lines() {
     let mut scene = serde_json::json!({"objects":[
         {"id":1,"text":{"user":"notepad","value":"-","script":"export function update(value){return thisLayer.text.toString().split('|').join('\\n');}"}}
     ]});
-    bind_user_values(&mut scene, &project);
+    bind_user_values(&mut scene, &project, &Properties::new());
     let mut host =
         crate::script::SceneScripts::load(&mut scene, &crate::model::Properties::new(), &project)
             .unwrap()
@@ -56,7 +71,7 @@ fn repeated_text_is_bounded() {
         {"text":{"user":"caption","value":"one"}},
         {"text":{"user":"caption","value":"two"}}
     ]});
-    bind_user_values(&mut scene, &project);
+    bind_user_values(&mut scene, &project, &Properties::new());
     for object in scene["objects"].as_array().unwrap() {
         let text = object["text"]["value"].as_str().unwrap();
         assert_eq!(text.chars().count(), MAX_TEXT_CHARS);
@@ -86,21 +101,21 @@ fn malformed_fonts_and_invalid_sizes_are_rejected() {
     for bytes in [&[][..], &[0, 1, 0, 0][..], b"not a font".as_slice()] {
         assert!(Face::parse(bytes, 200.0).is_none());
     }
-    let assets = crate::effects::Assets::discover(None);
+    let assets = crate::effects::Assets::new(None);
     if let Some(bytes) = assets.read_bytes(FALLBACK_FONT) {
         for em in [0.0, -1.0, f32::NAN, f32::INFINITY] {
-            assert!(Face::parse(&bytes, em).is_none());
+            assert!(Face::parse(bytes.as_slice(), em).is_none());
         }
     }
 }
 
 #[test]
 fn repeated_text_rendering_preserves_pixels_and_multiline_spacing() {
-    let assets = crate::effects::Assets::discover(None);
+    let assets = crate::effects::Assets::new(None);
     let Some(bytes) = assets.read_bytes(FALLBACK_FONT) else {
         return;
     };
-    let face = Face::parse(&bytes, 200.0).expect("font parses");
+    let face = Face::parse(bytes.as_slice(), 200.0).expect("font parses");
     let single = face.measure("J H").expect("single-line metrics");
     for align in [HAlign::Left, HAlign::Center, HAlign::Right] {
         let (metrics, first) = face.rasterize("J H\n12:34", align).expect("rasterizes");
@@ -150,11 +165,11 @@ fn text_value_reads_strings_numbers_and_script_placeholders() {
 
 #[test]
 fn noto_cap_height_matches_the_engine_probe() {
-    let assets = crate::effects::Assets::discover(None);
+    let assets = crate::effects::Assets::new(None);
     let Some(bytes) = assets.read_bytes(FALLBACK_FONT) else {
         return;
     };
-    let face = Face::parse(&bytes, 200.0).expect("font parses");
+    let face = Face::parse(bytes.as_slice(), 200.0).expect("font parses");
     let (metrics, texture) = face.rasterize("H", HAlign::Center).expect("rasterizes");
     assert!((metrics.ascent - 213.8).abs() < 1.5, "{}", metrics.ascent);
     assert!((metrics.descent - 58.6).abs() < 1.5, "{}", metrics.descent);
@@ -180,11 +195,11 @@ fn noto_cap_height_matches_the_engine_probe() {
 
 #[test]
 fn line_box_starts_at_pen_or_ink_and_ends_at_ink() {
-    let assets = crate::effects::Assets::discover(None);
+    let assets = crate::effects::Assets::new(None);
     let Some(bytes) = assets.read_bytes(FALLBACK_FONT) else {
         return;
     };
-    let face = Face::parse(&bytes, 200.0).expect("font parses");
+    let face = Face::parse(bytes.as_slice(), 200.0).expect("font parses");
     let j = face.measure("J").expect("metrics");
     assert!((j.width - 52.0).abs() < 1.5, "J spans its negative bearing: {}", j.width);
     let t = face.measure("T").expect("metrics");
@@ -214,19 +229,19 @@ fn gpos_kerns_latin_pairs() {
 }
 
 fn we_face() -> Option<Face> {
-    let assets = crate::effects::Assets::discover(None);
+    let assets = crate::effects::Assets::new(None);
     let bytes = assets.read_bytes(FALLBACK_FONT);
     if std::env::var_os(WE_FONT_TEST_ENV).is_some() {
         assert!(bytes.is_some(), "WE font asset");
     }
-    Some(Face::parse(&bytes?, 100.0).expect("font parses"))
+    Some(Face::parse(bytes?, 100.0).expect("font parses"))
 }
 
 fn oracle_face(fixture: &str) -> Option<Face> {
     let root = std::env::var_os(TEXT_ORACLE_FIXTURES_ENV)?;
     let path = std::path::Path::new(&root).join(fixture).join("fonts/Probe.ttf");
     let bytes = std::fs::read(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
-    Some(Face::parse(&bytes, 100.0).expect("oracle font parses"))
+    Some(Face::parse(bytes.as_slice(), 100.0).expect("oracle font parses"))
 }
 
 fn glyph_ids(face: &Face, text: &str) -> Vec<u16> {
@@ -272,12 +287,12 @@ fn arabic_joins_clusters() {
 }
 
 fn fallback_face(text: &str, em: f32) -> Option<Face> {
-    let assets = crate::effects::Assets::discover(None);
+    let assets = crate::effects::Assets::new(None);
     let bytes = assets.read_bytes(FALLBACK_FONT);
     if std::env::var_os(WE_FONT_TEST_ENV).is_some() {
         assert!(bytes.is_some(), "WE font asset");
     }
-    let mut face = Face::parse(&bytes?, em).unwrap();
+    let mut face = Face::parse(bytes?, em).unwrap();
     face.load_fallbacks(&assets, text);
     assert!(face.uses_fallback(text), "prefix fallback missing");
     Some(face)
@@ -326,7 +341,7 @@ fn fallback_runs_keep_direction() {
 fn primary_pixels_stay_identical() {
     let Some(mut face) = we_face() else { return };
     let before = face.rasterize("AV fi Á", HAlign::Left).unwrap();
-    let assets = crate::effects::Assets::discover(None);
+    let assets = crate::effects::Assets::new(None);
     face.load_fallbacks(&assets, "AאבB");
     assert!(face.uses_fallback("AאבB"));
     let after = face.rasterize("AV fi Á", HAlign::Left).unwrap();
@@ -366,12 +381,12 @@ fn prepared_preserves_font_caches() {
     };
     let prepared = Prepared {
         face: std::cell::RefCell::new(face),
-        assets: crate::effects::Assets::discover(None),
+        assets: crate::effects::Assets::new(None),
         halign: HAlign::Left,
         width: 400,
         height: 200,
         placeholder: String::new(),
-        raster: Raster::of(RasterMode::Direct, &Value::Null),
+        raster: Raster::of(RasterMode::Direct, &Value::Null, &Properties::new()),
         weekday: None,
         clock: None,
         date: None,
@@ -427,7 +442,7 @@ fn freetype_golden_mask() {
         format!("{:x}", Sha256::digest(&bytes)),
         "ffc549b7fc28057d624086111f1ba0b1f752d2d7ff7c5363dfa064e4dca17d47"
     );
-    let face = Face::parse(&bytes, 400.0).expect("FreeType face parses");
+    let face = Face::parse(bytes.as_slice(), 400.0).expect("FreeType face parses");
     for (text, size, expected) in [
         ("T", (176, 294), "fc451cb169d81d6c733c061f51a12013c70556d33472da4fff5564078b610c40"),
         ("E", (167, 294), "e94b839c6397b5e7e0d878f1ceb823dc027925cdfbe7e3b0e7b93cac8ed78995"),
@@ -444,7 +459,7 @@ fn freetype_golden_mask() {
 
 #[test]
 fn text_objects_become_layers_anchored_at_the_origin() {
-    let assets = crate::effects::Assets::discover(None);
+    let assets = crate::effects::Assets::new(None);
     if assets.read_bytes(FALLBACK_FONT).is_none() {
         return;
     }
@@ -494,8 +509,7 @@ fn text_blend_modes() {
             ),
         ]))
         .unwrap();
-        let model =
-            crate::model::load_with(&package, &Assets::discover(Some("/nonexistent"))).unwrap();
+        let model = crate::model::load_with(&package, &Assets::new(None)).unwrap();
         let layer = &model.layers[0];
         let blend =
             layer.effects.iter().any(|effect| effect.name == crate::effects::COLOR_BLEND_EFFECT);
@@ -660,7 +674,7 @@ fn pinned_text_font(env: &str, path: &str, hash: &str, em: f32) -> Face {
     let root = std::env::var_os(env).expect(env);
     let bytes = std::fs::read(std::path::Path::new(&root).join(path)).expect("fixture font");
     assert_eq!(format!("{:x}", Sha256::digest(&bytes)), hash);
-    Face::parse(&bytes, em).expect("fixture face")
+    Face::parse(bytes.as_slice(), em).expect("fixture face")
 }
 
 #[test]
@@ -683,7 +697,7 @@ fn blank_text_layers() {
         ("fonts/probe.ttf", &font),
     ]))
     .expect("package");
-    let model = crate::model::load_with(&package, &Assets::discover(None)).expect("model");
+    let model = crate::model::load_with(&package, &Assets::new(None)).expect("model");
     assert!(model.skipped.is_empty(), "{:?}", model.skipped);
     assert_eq!(model.layers.len(), 2);
     for layer in &model.layers {
@@ -897,7 +911,13 @@ fn native_mark_masks() {
             assert_eq!(bounds, size);
             assert_eq!(format!("{:x}", Sha256::digest(alpha)), expected);
             let texture = face
-                .rasterize_in(text, align, 400, 200, Raster::of(RasterMode::Direct, &Value::Null))
+                .rasterize_in(
+                    text,
+                    align,
+                    400,
+                    200,
+                    Raster::of(RasterMode::Direct, &Value::Null, &Properties::new()),
+                )
                 .expect("aligned mark raster");
             let (alpha, bounds) = trimmed_ink(&texture);
             assert_eq!(bounds, size);
@@ -911,7 +931,7 @@ fn native_mark_masks() {
 fn missing_text_clusters() {
     use sha2::{Digest, Sha256};
 
-    let assets = crate::effects::Assets::discover(None);
+    let assets = crate::effects::Assets::new(None);
     let emoji = assets.read_bytes("fonts/TwemojiMozilla.ttf").expect("native emoji font");
     assert_eq!(
         format!("{:x}", Sha256::digest(&emoji)),
@@ -1041,7 +1061,11 @@ fn native_effect_raster() {
     for (text, width) in [("لا", 52), ("لام", 100), ("مـ", 74)] {
         let (_, plain) = face.rasterize(text, HAlign::Center).unwrap();
         let (metrics, effect) = face
-            .rasterize_mode(text, HAlign::Center, Raster::of(RasterMode::Effect, &Value::Null))
+            .rasterize_mode(
+                text,
+                HAlign::Center,
+                Raster::of(RasterMode::Effect, &Value::Null, &Properties::new()),
+            )
             .unwrap();
         assert_eq!([effect.width, effect.height], [width, 211]);
         for y in 0..effect.height as usize {
@@ -1068,7 +1092,7 @@ fn native_effect_raster() {
             &metrics,
             HAlign::Center,
             VAlign::Center,
-            Raster::of(RasterMode::Effect, &Value::Null),
+            Raster::of(RasterMode::Effect, &Value::Null, &Properties::new()),
         );
         assert_eq!(effect_offset, (plain_offset.0 + 1.0, plain_offset.1 + 1.0));
     }
@@ -1112,7 +1136,7 @@ fn inactive_effects_keep_raster() {
             ("shaders/probe.vert", b"uniform mat4 g_ModelViewProjectionMatrix;\nattribute vec3 a_Position;\nattribute vec2 a_TexCoord;\nvarying vec2 v_TexCoord;\nvoid main(){v_TexCoord=a_TexCoord; gl_Position=mul(vec4(a_Position,1.0),g_ModelViewProjectionMatrix);}"),
             ("shaders/probe.frag", b"uniform sampler2D g_Texture0;\nvarying vec2 v_TexCoord;\nvoid main(){gl_FragColor=texSample2D(g_Texture0,v_TexCoord);}"),
         ])).unwrap();
-        let model = crate::model::load_with(&package, &Assets::discover(None)).unwrap();
+        let model = crate::model::load_with(&package, &Assets::new(None)).unwrap();
         assert_eq!(model.layers.len(), 4);
         assert_eq!(model.scripts.is_some(), scripted);
         let direct = &model.layers[0];
@@ -1165,8 +1189,13 @@ fn native_backdrop_metrics() {
         );
         face.fallbacks.push(paper_text::Font::parse(arial.clone(), em).unwrap());
         for mode in [RasterMode::Direct, RasterMode::Effect] {
-            let (metrics, texture) =
-                face.rasterize_mode(text, HAlign::Left, Raster::of(mode, &Value::Null)).unwrap();
+            let (metrics, texture) = face
+                .rasterize_mode(
+                    text,
+                    HAlign::Left,
+                    Raster::of(mode, &Value::Null, &Properties::new()),
+                )
+                .unwrap();
             let bounds = face.bounds(&metrics, HAlign::Left, VAlign::Center);
             assert_eq!(bounds.size[1], height);
             assert_eq!(bounds.offset[1], center);
@@ -1184,7 +1213,7 @@ fn native_backdrop_metrics() {
                         &metrics,
                         HAlign::Left,
                         VAlign::Center,
-                        Raster::of(mode, &Value::Null),
+                        Raster::of(mode, &Value::Null, &Properties::new()),
                     )
                     .1 - RASTER_GUARD;
                     for (pair, expected) in
@@ -1200,12 +1229,17 @@ fn native_backdrop_metrics() {
     }
 }
 
+fn configured_assets() -> Assets {
+    let configured = std::env::var(paper_control::we_project::WE_ASSETS_ENV).ok();
+    Assets::discover(configured.as_deref(), None)
+}
+
 #[test]
 #[ignore = "requires pinned dynamic text package"]
 fn padded_effect_canvas() {
     let path = std::env::var_os("SKWD_DYNAMIC_TEXT_PACKAGE").expect("pinned text package");
     let package = Package::open(std::path::Path::new(&path)).unwrap();
-    let assets = Assets::discover(Some("/nonexistent"));
+    let assets = configured_assets();
     let props = Properties::new();
     let mut object = serde_json::json!({
         "text":"A A\nA A\nA A\nA A", "font":"fonts/Probe.ttf",
@@ -1247,7 +1281,7 @@ fn padded_effect_canvas() {
 fn effect_padding_style() {
     let path = std::env::var_os("SKWD_DYNAMIC_TEXT_PACKAGE").expect("pinned text package");
     let package = Package::open(std::path::Path::new(&path)).unwrap();
-    let assets = Assets::discover(Some("/nonexistent"));
+    let assets = configured_assets();
     let props = Properties::new();
     let source = std::sync::Arc::new(script::Source::new(&package, &assets));
     let mut object = serde_json::json!({"text":"A A", "font":"fonts/Probe.ttf",
@@ -1270,7 +1304,7 @@ fn effect_padding_style() {
     object["backgroundbrightness"] = serde_json::json!(0.5);
     assert!(effect.update_style(&object, &props).is_none());
     assert!(!effect.needs_render);
-    for value in [serde_json::json!(-1), serde_json::json!("NaN"), serde_json::json!(8192)] {
+    for value in [serde_json::json!(-1), serde_json::json!("NaN")] {
         object["padding"] = value;
         let previous = effect.update_style(&object, &props).unwrap();
         assert!(effect.render(&effect.shown).is_none());
@@ -1280,6 +1314,12 @@ fn effect_padding_style() {
         assert!(effect.rejected(&shown, &object, &props, 0));
         assert_eq!(effect.render(&shown).unwrap().layout(), padded.layout());
     }
+    object["padding"] = serde_json::json!(8192);
+    assert!(effect.update_style(&object, &props).is_some());
+    let clamped = effect.render(&effect.shown).unwrap().layout();
+    object["padding"] = serde_json::json!(512);
+    assert!(effect.update_style(&object, &props).is_none());
+    assert_eq!(effect.render(&effect.shown).unwrap().layout(), clamped);
 }
 
 #[test]
@@ -1301,8 +1341,11 @@ fn padding_reads_pairs() {
         serde_json::json!([]),
     ] {
         let object = serde_json::json!({"padding":value});
-        assert!(Raster::of(RasterMode::Effect, &object).padding.is_none());
-        assert_eq!(Raster::of(RasterMode::Direct, &object).padding, Some([0.0; 2]));
+        assert!(Raster::of(RasterMode::Effect, &object, &Properties::new()).padding.is_none());
+        assert_eq!(
+            Raster::of(RasterMode::Direct, &object, &Properties::new()).padding,
+            Some([0.0; 2])
+        );
     }
 }
 
@@ -1311,13 +1354,16 @@ fn padding_reads_pairs() {
 fn effect_canvas_budget() {
     let path = std::env::var_os("SKWD_DYNAMIC_TEXT_PACKAGE").expect("pinned text package");
     let package = Package::open(std::path::Path::new(&path)).unwrap();
-    let assets = Assets::discover(Some("/nonexistent"));
+    let assets = configured_assets();
     let props = Properties::new();
     let mut object = serde_json::json!({"text":"A A", "font":"fonts/Probe.ttf",
         "pointsize":12, "padding":12});
     assert!(render(&package, &assets, &object, &props, RasterMode::Effect).is_some());
+    object["padding"] = serde_json::json!(512);
+    let widest = render(&package, &assets, &object, &props, RasterMode::Effect).unwrap();
     object["padding"] = serde_json::json!(2000);
-    assert!(render(&package, &assets, &object, &props, RasterMode::Effect).is_none());
+    let clamped = render(&package, &assets, &object, &props, RasterMode::Effect).unwrap();
+    assert_eq!(clamped.layout(), widest.layout());
     assert!(render(&package, &assets, &object, &props, RasterMode::Direct).is_some());
     let face = Face::parse(package.find("fonts/Probe.ttf").unwrap(), em_from_points(12.0)).unwrap();
     assert!(
@@ -1326,8 +1372,237 @@ fn effect_canvas_budget() {
             HAlign::Left,
             4096,
             4096,
-            Raster::of(RasterMode::Effect, &Value::Null)
+            Raster::of(RasterMode::Effect, &Value::Null, &Properties::new())
         )
         .is_none()
     );
+}
+
+#[test]
+fn outline_rings_glyph() {
+    let face = Face::parse(include_bytes!("../fixtures/fonts/latin.ttf").as_slice(), 60.0).unwrap();
+    let props = Properties::new();
+    let object = serde_json::json!({"outline":true,"outlinethickness":2,"outlinecolor":"1 0 0","color":"0 0 1"});
+    let raster = |object| Raster::of(RasterMode::Direct, object, &props);
+    let (_, plain) = face.rasterize_mode("I", HAlign::Left, raster(&Value::Null)).unwrap();
+    let (_, ringed) = face.rasterize_mode("I", HAlign::Left, raster(&object)).unwrap();
+    assert_eq!([ringed.width, ringed.height], [plain.width + 4, plain.height + 4]);
+    assert!(ringed.text_batch.is_none());
+    let row = plain.height as usize / 2;
+    let plain_row = &plain.pixels.levels[0].data[row * plain.width as usize * 4..];
+    let solid = (0..plain.width as usize).find(|x| plain_row[x * 4 + 3] == u8::MAX).unwrap() + 2;
+    let pixel = |x: usize| {
+        let at = ((row + 2) * ringed.width as usize + x) * 4;
+        &ringed.pixels.levels[0].data[at..at + 4]
+    };
+    assert_eq!(pixel(solid), [0, 0, 255, 255]);
+    let ring = pixel(solid - 2);
+    assert_eq!(ring[..3], [255, 0, 0]);
+    assert!(ring[3] >= 127, "{ring:?}");
+}
+
+#[test]
+fn path_deform_reported() {
+    for field in ["pathdeformmode", "pathdeformsource"] {
+        let scene = serde_json::json!({"objects":[{"id":1,"name":"label","text":"A",(field):1}]})
+            .to_string();
+        let package = crate::pkg::Package::parse(crate::tests::build_pkg(&[(
+            "scene.json",
+            scene.as_bytes(),
+        )]))
+        .unwrap();
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("shaders")).unwrap();
+        let assets = crate::effects::Assets::discover(root.path().to_str(), None);
+        let model = crate::model::load_with(&package, &assets).unwrap();
+        assert!(
+            model.skipped.iter().any(|reason| reason.contains("path deform")),
+            "{field} {:?}",
+            model.skipped
+        );
+    }
+}
+
+#[test]
+fn padding_clamped() {
+    for (padding, expected) in [
+        (serde_json::json!("900 40"), [512.0, 40.0]),
+        (serde_json::json!(600), [512.0; 2]),
+        (serde_json::json!(32), [32.0; 2]),
+    ] {
+        let object = serde_json::json!({ "padding": padding });
+        assert_eq!(script::padding_of(&object), Some(expected));
+    }
+}
+
+#[test]
+fn composite_drops_margins() {
+    let package = Package::parse(crate::tests::build_pkg(&[(
+        "fonts/latin.ttf",
+        include_bytes!("../fixtures/fonts/latin.ttf"),
+    )]))
+    .unwrap();
+    let assets = Assets::new(None);
+    let rendered = |outline: bool| {
+        let object = serde_json::json!({"text":"Ab\nCd\nEf","pointsize":24,"font":"fonts/latin.ttf",
+            "outline":outline,"outlinethickness":2});
+        render(&package, &assets, &object, &Properties::new(), RasterMode::Direct).unwrap()
+    };
+    let [plain, ringed] = [false, true].map(rendered);
+    let lines = (plain.metrics.line_height * 3.0).round() as u32;
+    assert_eq!(plain.composite.size, [plain.metrics.width.round() as u32, lines]);
+    assert_eq!(ringed.composite.size, plain.composite.size);
+    assert!(ringed.composite.inset[0] > plain.composite.inset[0]);
+}
+
+fn hanging_face() -> Face {
+    Face::parse(include_bytes!("../fixtures/fonts/hanging.ttf").as_slice(), 100.0).unwrap()
+}
+
+fn first_line_ink(texture: &Texture, ascent: f32) -> [usize; 2] {
+    let width = texture.width as usize;
+    let alpha = |x: usize, y: usize| texture.pixels.levels[0].data[(y * width + x) * 4 + 3];
+    let cols: Vec<usize> =
+        (0..width).filter(|&x| (0..ascent as usize).any(|y| alpha(x, y) > 0)).collect();
+    [cols[0], cols[cols.len() - 1] + 1]
+}
+
+#[test]
+fn block_shares_pen() {
+    let face = hanging_face();
+    let hang = -face.pen("j").unwrap()[0];
+    let (metrics, alone) = face.rasterize("l", HAlign::Left).unwrap();
+    let (_, block) = face.rasterize("l\nj", HAlign::Left).unwrap();
+    let [left, _] = first_line_ink(&alone, metrics.ascent);
+    assert_eq!(first_line_ink(&block, metrics.ascent)[0], left + hang as usize);
+}
+
+#[test]
+fn block_width_inked() {
+    let face = hanging_face();
+    let hang = -face.pen("j").unwrap()[0];
+    let wide = face.measure("W").unwrap().width;
+    assert_eq!(face.measure("W\nj").unwrap().width, wide + hang);
+    assert_eq!(face.measure("j\nW").unwrap().width, wide + hang);
+}
+
+#[test]
+fn overhang_clipped() {
+    let face = hanging_face();
+    let hang = -face.pen("j").unwrap()[0] as usize;
+    let (metrics, alone) = face.rasterize("l", HAlign::Right).unwrap();
+    let [left, right] = first_line_ink(&alone, metrics.ascent);
+    let (metrics, block) = face.rasterize("l\nj", HAlign::Right).unwrap();
+    let edge = (RASTER_GUARD + metrics.width).round() as usize;
+    let [clipped_left, clipped_right] = first_line_ink(&block, metrics.ascent);
+    assert_eq!(clipped_right, edge);
+    assert_eq!(clipped_right - clipped_left, right - left - hang);
+    let quads = &block.text_batch.as_ref().unwrap().quads;
+    assert!(quads.iter().all(|quad| (quad.bounds[0] + quad.bounds[2]) as usize <= edge));
+}
+
+#[test]
+fn widest_line_anchors() {
+    let face = hanging_face();
+    let ink = |align| {
+        let (metrics, texture) = face.rasterize("W\nj", align).unwrap();
+        first_line_ink(&texture, metrics.ascent)
+    };
+    assert_eq!(ink(HAlign::Right), ink(HAlign::Left));
+}
+
+#[test]
+fn effect_outline_inside() {
+    let face = hanging_face();
+    let props = Properties::new();
+    let ringed = serde_json::json!({"outline":true,"outlinethickness":2,"padding":0});
+    let plain = serde_json::json!({"padding":0});
+    let raster = |object| Raster::of(RasterMode::Effect, object, &props);
+    let (metrics, plain_texture) =
+        face.rasterize_mode("Ab\nj", HAlign::Left, raster(&plain)).unwrap();
+    let (_, ringed_texture) = face.rasterize_mode("Ab\nj", HAlign::Left, raster(&ringed)).unwrap();
+    assert_eq!(
+        [ringed_texture.width, ringed_texture.height],
+        [plain_texture.width, plain_texture.height]
+    );
+    assert_eq!(
+        render_offset(&metrics, HAlign::Left, VAlign::Top, raster(&ringed)),
+        render_offset(&metrics, HAlign::Left, VAlign::Top, raster(&plain))
+    );
+}
+
+#[test]
+fn centre_floors_half() {
+    let face = Face::parse(include_bytes!("../fixtures/fonts/latin.ttf").as_slice(), 50.0).unwrap();
+    let ink = |align| {
+        let (metrics, texture) = face.rasterize("l\nWW", align).unwrap();
+        first_line_ink(&texture, metrics.ascent)[0]
+    };
+    assert_eq!(ink(HAlign::Center), ink(HAlign::Left) + 37);
+}
+
+#[test]
+fn outline_mitres_corners() {
+    let face = Face::parse(include_bytes!("../fixtures/fonts/latin.ttf").as_slice(), 50.0).unwrap();
+    let object = serde_json::json!({"outline":true,"outlinethickness":2});
+    let raster = Raster::of(RasterMode::Direct, &object, &Properties::new());
+    let (_, texture) = face.rasterize_mode("l", HAlign::Left, raster).unwrap();
+    let width = texture.width as usize;
+    let alpha = |x: usize, y: usize| texture.pixels.levels[0].data[(y * width + x) * 4 + 3];
+    let inked: Vec<(usize, usize)> = (0..texture.height as usize)
+        .flat_map(|y| (0..width).map(move |x| (x, y)))
+        .filter(|&(x, y)| alpha(x, y) > 0)
+        .collect();
+    let left = inked.iter().map(|(x, _)| *x).min().unwrap();
+    let top = inked.iter().map(|(_, y)| *y).min().unwrap();
+    assert_eq!(alpha(left, top), u8::MAX);
+}
+
+#[test]
+fn static_effect_scales() {
+    let package = Package::parse(crate::tests::build_pkg(&[(
+        "fonts/latin.ttf",
+        include_bytes!("../fixtures/fonts/latin.ttf"),
+    )]))
+    .unwrap();
+    let assets = Assets::new(None);
+    let object = serde_json::json!({"text":"12:34","font":"fonts/latin.ttf","pointsize":240,
+        "padding":500});
+    let rendered =
+        render(&package, &assets, &object, &Properties::new(), RasterMode::Effect).unwrap();
+    let texture = &rendered.texture;
+    assert!(texture.pixels.bytes() <= MAX_RASTER_BYTES);
+    assert!(texture.pixels.levels[0].data.chunks_exact(4).any(|pixel| pixel[3] > 0));
+    let face = Face::parse(
+        include_bytes!("../fixtures/fonts/latin.ttf").as_slice(),
+        em_from_points(240.0),
+    )
+    .unwrap();
+    let full = face.measure("12:34").unwrap();
+    let lines = face.font.line_metrics().height;
+    assert_eq!(rendered.layout().0, [full.width + 1000.0, lines + 1000.0]);
+}
+
+#[test]
+fn fitted_clock_stays_live() {
+    let package = Package::parse(crate::tests::build_pkg(&[(
+        "fonts/latin.ttf",
+        include_bytes!("../fixtures/fonts/latin.ttf"),
+    )]))
+    .unwrap();
+    let assets = Assets::new(None);
+    let clock = "let delimiter = ':';\nlet showSeconds = true;\nlet use24hFormat = true;\n\
+        export function update(value) { let time = new Date();\n\
+        let hours = time.getHours(); let minutes = time.getMinutes();\n\
+        return hours + delimiter + minutes; }";
+    let object = serde_json::json!({"text":{"value":"12:34","script":clock},
+        "font":"fonts/latin.ttf","pointsize":240,"padding":500});
+    let rendered =
+        render(&package, &assets, &object, &Properties::new(), RasterMode::Effect).unwrap();
+    assert!(rendered.extent.is_some(), "fitted");
+    let live = rendered.live.as_ref().expect("live clock");
+    let next = live.rasterize("1").unwrap();
+    assert_eq!([next.width, next.height], [rendered.texture.width, rendered.texture.height]);
+    assert_ne!(next.pixels.levels[0].data, rendered.texture.pixels.levels[0].data);
+    assert!(next.pixels.bytes() <= MAX_RASTER_BYTES);
 }

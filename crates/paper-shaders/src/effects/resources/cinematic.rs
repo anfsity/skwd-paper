@@ -238,10 +238,9 @@ void main() {
     vec4 a = texture(u_tex_old, v_uv);
     vec4 b = texture(u_tex_new, v_uv);
     vec4 mixed = mix(a, b, reveal);
-    vec3 ink = vec3(0.03, 0.01, 0.06);
-    mixed.rgb = mix(mixed.rgb, ink, edge * 0.95);
+    mixed.rgb = mix(mixed.rgb, SLOT_INK, edge * 0.95);
     float fingers_pre = smoothstep(0.25, 0.05, diff) * (1.0 - reveal);
-    mixed.rgb = mix(mixed.rgb, ink, fingers_pre * fingers * 0.4);
+    mixed.rgb = mix(mixed.rgb, SLOT_INK, fingers_pre * fingers * 0.4);
     frag = mixed;
 }
 ";

@@ -62,3 +62,40 @@ fn mirror_target_shape() {
         serde_json::from_str::<StillCommand>(r#"{"path":"/w/a.png"}"#).unwrap().mirror.is_none()
     );
 }
+
+#[test]
+fn ack_shape() {
+    let command = StillCommand::new("/w/a.png").with_ack(SwapAck::new(7));
+    assert_eq!(
+        command.line(),
+        "{\"path\":\"/w/a.png\",\"ack\":{\"token\":7,\"budget_ms\":10000}}\n"
+    );
+    assert_eq!(serde_json::from_str::<StillCommand>(command.line().trim()).unwrap(), command);
+    assert_eq!(command.ack.unwrap().budget(), STILL_DECODE_BUDGET);
+}
+
+#[test]
+fn blank_reaches_both_renderers() {
+    let line = StillCommand::blank().line();
+    assert_eq!(line, "{\"path\":\"\",\"blank\":true}\n");
+    assert!(serde_json::from_str::<StillCommand>(&line).unwrap().blank);
+    assert_eq!(serde_json::from_str::<crate::PaperCommand>(&line).unwrap().blank, Some(true));
+}
+
+#[test]
+fn reveal_budget_follows_decode() {
+    let rows = [
+        (0, 2_000),
+        (500, 2_000),
+        (1_000, 3_000),
+        (2_500, 7_500),
+        (3_333, 9_999),
+        (3_334, 10_000),
+        (4_000, 10_000),
+        (10_000, 10_000),
+    ];
+    for (decoded, budget) in rows {
+        let decoded = std::time::Duration::from_millis(decoded);
+        assert_eq!(reveal_budget(decoded).as_millis(), budget);
+    }
+}

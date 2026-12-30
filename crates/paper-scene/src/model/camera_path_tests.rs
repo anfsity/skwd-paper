@@ -140,7 +140,7 @@ fn hidden_camera_holds() {
 fn degenerate_camera_moves() {
     let object = json!({"camera":"default","path":"p.json","scale":"0 0 0",
         "origin":{"user":"spot","value":"0 0 0"}});
-    let props = Properties::from([("spot".into(), vec![9.0, 9.0, 9.0])]);
+    let props = Properties::from([("spot".into(), vec![9.0, 9.0, 9.0].into())]);
     let (mut scene, mut loaded) = load(&object, &json!({"paths":[single(0.0)]}), &props, true);
     assert!(loaded.play(&mut scene, &props, 0.55));
     assert!(camera(&scene)[ORIGIN_FIELD].get(USER_FIELD).is_none());
@@ -153,8 +153,8 @@ fn sequential_rechecks_visibility() {
     let mut toggled = single(10.0);
     toggled[VISIBLE_FIELD] = json!({"user":"show","value":true});
     let doc = json!({"paths":[single(0.0), toggled]});
-    let shown = Properties::from([("show".into(), vec![1.0])]);
-    let hidden = Properties::from([("show".into(), vec![0.0])]);
+    let shown = Properties::from([("show".into(), vec![1.0].into())]);
+    let hidden = Properties::from([("show".into(), vec![0.0].into())]);
     let object = json!({"camera":"default","path":"p.json","queuemode":"sequential"});
     let (mut scene, mut loaded) = load(&object, &doc, &shown, true);
     loaded.play(&mut scene, &hidden, 1.0);

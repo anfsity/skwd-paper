@@ -1,8 +1,8 @@
 #![cfg(feature = "shared-device")]
 
 use super::{
-    ExportImage, ExportOwner, Nv12Export, ReadbackBuf, RenderTarget, single_plane_modifiers,
-    xr24_layout_aspect,
+    ExportImage, ExportOwner, LINEAR_MODIFIERS, LinearExport, Nv12Export, ReadbackBuf,
+    RenderTarget, choose_linear, layout_aspect, linear_layout, single_plane_modifiers,
 };
 use ash::vk;
 
@@ -27,6 +27,17 @@ fn gl_shared_images_declare_texture_usages() {
     );
     assert!(!without_storage.contains(vk::ImageUsageFlags::STORAGE));
     assert!(without_storage.contains(vk::ImageUsageFlags::SAMPLED));
+}
+
+#[test]
+fn readback_usage() {
+    let plain = super::export_image_usage(vk::ImageUsageFlags::empty(), false);
+    assert!(plain.contains(vk::ImageUsageFlags::TRANSFER_SRC));
+    assert!(plain.contains(vk::ImageUsageFlags::TRANSFER_DST));
+    assert!(!plain.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT));
+    let direct = super::export_image_usage(vk::ImageUsageFlags::empty(), true);
+    assert!(direct.contains(vk::ImageUsageFlags::TRANSFER_SRC));
+    assert!(direct.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT));
 }
 
 #[test]
@@ -86,10 +97,64 @@ fn xr24_modifier_selection_excludes_auxiliary_planes() {
 }
 
 #[test]
-fn xr24_modifier_layout_uses_memory_plane_aspect() {
-    assert!(
-        xr24_layout_aspect(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
-            == vk::ImageAspectFlags::MEMORY_PLANE_0_EXT
-    );
-    assert!(xr24_layout_aspect(vk::ImageTiling::LINEAR) == vk::ImageAspectFlags::COLOR);
+fn modifier_memory_planes() {
+    let tiled = vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT;
+    let linear = vk::ImageTiling::LINEAR;
+    let cases = [
+        (tiled, vk::ImageAspectFlags::COLOR, vk::ImageAspectFlags::MEMORY_PLANE_0_EXT),
+        (tiled, vk::ImageAspectFlags::PLANE_0, vk::ImageAspectFlags::MEMORY_PLANE_0_EXT),
+        (tiled, vk::ImageAspectFlags::PLANE_1, vk::ImageAspectFlags::MEMORY_PLANE_1_EXT),
+        (linear, vk::ImageAspectFlags::COLOR, vk::ImageAspectFlags::COLOR),
+        (linear, vk::ImageAspectFlags::PLANE_0, vk::ImageAspectFlags::PLANE_0),
+        (linear, vk::ImageAspectFlags::PLANE_1, vk::ImageAspectFlags::PLANE_1),
+    ];
+    for (tiling, aspect, layout) in cases {
+        assert!(
+            layout_aspect(tiling, aspect) == layout,
+            "{:?} {:?}",
+            tiling.as_raw(),
+            aspect.as_raw()
+        );
+    }
+}
+
+type Query = fn(bool, bool) -> bool;
+
+#[test]
+fn linear_export_choices() {
+    let everything: Query = |_, _| true;
+    let modifier_copy: Query = |modifier, render| modifier && !render;
+    let plain_only: Query = |modifier, _| !modifier;
+    let nothing: Query = |_, _| false;
+    let cases = [
+        (true, true, everything, LinearExport { modifier: true, render: true }),
+        (true, false, everything, LinearExport { modifier: true, render: false }),
+        (false, true, everything, LinearExport { modifier: false, render: true }),
+        (true, true, modifier_copy, LinearExport { modifier: true, render: false }),
+        (true, true, plain_only, LinearExport { modifier: false, render: true }),
+        (true, true, nothing, LinearExport { modifier: false, render: false }),
+    ];
+    for (modifier_ext, direct_render, supported, want) in cases {
+        assert_eq!(choose_linear(modifier_ext, direct_render, supported), want);
+    }
+}
+
+#[test]
+fn pattern_maps_linear_layouts() {
+    assert!(linear_layout(vk::ImageTiling::LINEAR, &[]));
+    assert!(linear_layout(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT, &LINEAR_MODIFIERS));
+    assert!(!linear_layout(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT, &[1]));
+    assert!(!linear_layout(vk::ImageTiling::OPTIMAL, &[]));
+}
+
+#[test]
+#[ignore = "requires a Vulkan device"]
+fn pattern_export_maps() {
+    const SIZE: u32 = 64;
+    let shared = crate::shared::test_device();
+    let mut renderer = crate::shared::renderer(&shared, SIZE, SIZE).unwrap();
+    renderer.cpu_pattern = true;
+    let export =
+        renderer.create_xr24_export(SIZE, SIZE, &[], Some(crate::dmabuf::DRM_MOD_LINEAR)).unwrap();
+    assert!(export.mapped.is_some(), "linear export not mapped");
 }

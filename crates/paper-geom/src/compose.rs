@@ -27,90 +27,145 @@ pub fn compose(
     mode: FillMode,
     background: Background,
 ) -> (u32, u32, Vec<u8>) {
-    let Raster { width: img_w, height: img_h, pixels } = source;
     let [surf_w, surf_h] = surface;
     if surf_w == 0 || surf_h == 0 {
-        return (img_w, img_h, pixels.to_vec());
+        return (source.width, source.height, source.pixels.to_vec());
     }
+    let (_, pixels) = compose_area(source, surface, mode, background, [0, 0, surf_w, surf_h]);
+    (surf_w, surf_h, pixels)
+}
+
+pub fn compose_area(
+    source: Raster<'_>,
+    surface: [u32; 2],
+    mode: FillMode,
+    background: Background,
+    area: [u32; 4],
+) -> ([u32; 4], Vec<u8>) {
+    let area = clamp(area, surface);
+    (area, compose_clamped(source, surface, mode, background, area))
+}
+
+fn compose_clamped(
+    source: Raster<'_>,
+    surface: [u32; 2],
+    mode: FillMode,
+    background: Background,
+    area: [u32; 4],
+) -> Vec<u8> {
+    let Raster { width: img_w, height: img_h, pixels } = source;
+    let [surf_w, surf_h] = surface;
+    let [_, _, columns, rows] = area;
     if img_w == 0 || img_h == 0 {
-        return (surf_w, surf_h, opaque_black(surf_w, surf_h));
+        return opaque_black(columns, rows);
     }
     if img_w == surf_w && img_h == surf_h {
-        return (img_w, img_h, pixels.to_vec());
+        return crop(pixels, img_w, area);
     }
-
     let Some(src) = SrcImage::from_raw(img_w, img_h, pixels) else {
-        return (surf_w, surf_h, opaque_black(surf_w, surf_h));
+        return opaque_black(columns, rows);
     };
-
+    let whole = [0, 0, img_w, img_h];
     let out: RgbaImage = match mode {
-        FillMode::Stretch => resample_view(&src, 0, 0, img_w, img_h, surf_w, surf_h),
+        FillMode::Stretch => resample_view(&src, whole, surface, area),
         FillMode::Fill | FillMode::Span => {
             let (cx, cy, cw, ch) = fill_crop_rect(img_w, img_h, surf_w, surf_h);
-            resample_view(&src, cx, cy, cw, ch, surf_w, surf_h)
+            resample_view(&src, [cx, cy, cw, ch], surface, area)
         }
         FillMode::Fit => {
             let (sw, sh) = fit_scaled_size(img_w, img_h, surf_w, surf_h);
-            let scaled = resample_view(&src, 0, 0, img_w, img_h, sw, sh);
-            let mut canvas =
-                background_image(src.as_raw(), img_w, img_h, surf_w, surf_h, background);
-            let off_x = ((surf_w - sw) / 2) as i64;
-            let off_y = ((surf_h - sh) / 2) as i64;
-            imageops::overlay(&mut canvas, &scaled, off_x, off_y);
+            let mut canvas = background_image(&src, surface, background, area);
+            let offset = [(surf_w - sw) / 2, (surf_h - sh) / 2];
+            overlay_resampled(&mut canvas, &src, [whole, [offset[0], offset[1], sw, sh]], area);
             canvas
         }
-        FillMode::Center => center_canvas(&src, img_w, img_h, surf_w, surf_h, background),
-        FillMode::Tile => tile_canvas(&src, img_w, img_h, surf_w, surf_h),
+        FillMode::Center => center_canvas(&src, surface, background, area),
+        FillMode::Tile => tile_canvas(&src, surface, area),
     };
+    out.into_raw()
+}
 
-    (out.width(), out.height(), out.into_raw())
+fn clamp(area: [u32; 4], [surf_w, surf_h]: [u32; 2]) -> [u32; 4] {
+    let [left, top, columns, rows] = area;
+    let left = left.min(surf_w);
+    let top = top.min(surf_h);
+    [left, top, columns.min(surf_w - left), rows.min(surf_h - top)]
+}
+
+fn crop(pixels: &[u8], width: u32, [left, top, columns, rows]: [u32; 4]) -> Vec<u8> {
+    (top..top + rows)
+        .flat_map(|y| {
+            let start = (y as usize * width as usize + left as usize) * CHANNELS;
+            pixels[start..start + columns as usize * CHANNELS].iter().copied()
+        })
+        .collect()
 }
 
 fn center_canvas(
     src: &SrcImage<'_>,
-    img_w: u32,
-    img_h: u32,
-    surf_w: u32,
-    surf_h: u32,
+    surface: [u32; 2],
     background: Background,
+    area: [u32; 4],
 ) -> RgbaImage {
+    let (img_w, img_h) = src.dimensions();
+    let [surf_w, surf_h] = surface;
     if img_w >= surf_w && img_h >= surf_h {
         let cx = (img_w - surf_w) / 2;
         let cy = (img_h - surf_h) / 2;
-        return resample_view(src, cx, cy, surf_w, surf_h, surf_w, surf_h);
+        return resample_view(src, [cx, cy, surf_w, surf_h], surface, area);
     }
 
-    let mut canvas = background_image(src.as_raw(), img_w, img_h, surf_w, surf_h, background);
+    let mut canvas = background_image(src, surface, background, area);
     if img_w >= surf_w {
         let cx = (img_w - surf_w) / 2;
-        let cropped = resample_view(src, cx, 0, surf_w, img_h, surf_w, img_h);
-        let off_y = ((surf_h - img_h) / 2) as i64;
-        imageops::overlay(&mut canvas, &cropped, 0, off_y);
+        let off_y = (surf_h - img_h) / 2;
+        let placed = [[cx, 0, surf_w, img_h], [0, off_y, surf_w, img_h]];
+        overlay_resampled(&mut canvas, src, placed, area);
     } else if img_h >= surf_h {
         let cy = (img_h - surf_h) / 2;
-        let cropped = resample_view(src, 0, cy, img_w, surf_h, img_w, surf_h);
-        let off_x = ((surf_w - img_w) / 2) as i64;
-        imageops::overlay(&mut canvas, &cropped, off_x, 0);
+        let off_x = (surf_w - img_w) / 2;
+        let placed = [[0, cy, img_w, surf_h], [off_x, 0, img_w, surf_h]];
+        overlay_resampled(&mut canvas, src, placed, area);
     } else {
-        let off_x = ((surf_w - img_w) / 2) as i64;
-        let off_y = ((surf_h - img_h) / 2) as i64;
+        let off_x = i64::from((surf_w - img_w) / 2) - i64::from(area[0]);
+        let off_y = i64::from((surf_h - img_h) / 2) - i64::from(area[1]);
         imageops::overlay(&mut canvas, src, off_x, off_y);
     }
     canvas
 }
 
-fn tile_canvas(src: &SrcImage<'_>, img_w: u32, img_h: u32, surf_w: u32, surf_h: u32) -> RgbaImage {
-    let mut canvas = opaque_black_image(surf_w, surf_h);
+fn tile_canvas(src: &SrcImage<'_>, [surf_w, surf_h]: [u32; 2], area: [u32; 4]) -> RgbaImage {
+    let [left, top, columns, rows] = area;
+    let (img_w, img_h) = src.dimensions();
+    let mut canvas = opaque_black_image(columns, rows);
     let mut y: i64 = 0;
-    while y < surf_h as i64 {
+    while y < i64::from(surf_h) {
         let mut x: i64 = 0;
-        while x < surf_w as i64 {
-            imageops::overlay(&mut canvas, src, x, y);
-            x += img_w as i64;
+        while x < i64::from(surf_w) {
+            imageops::overlay(&mut canvas, src, x - i64::from(left), y - i64::from(top));
+            x += i64::from(img_w);
         }
-        y += img_h as i64;
+        y += i64::from(img_h);
     }
     canvas
+}
+
+fn overlay_resampled(
+    canvas: &mut RgbaImage,
+    src: &SrcImage<'_>,
+    [crop, placed]: [[u32; 4]; 2],
+    area: [u32; 4],
+) {
+    let [ox, oy, pw, ph] = placed;
+    let [ax, ay, aw, ah] = area;
+    let (left, top) = (ax.max(ox), ay.max(oy));
+    let (right, bottom) = ((ax + aw).min(ox + pw), (ay + ah).min(oy + ph));
+    if right <= left || bottom <= top {
+        return;
+    }
+    let piece =
+        resample_view(src, crop, [pw, ph], [left - ox, top - oy, right - left, bottom - top]);
+    imageops::overlay(canvas, &piece, i64::from(left - ax), i64::from(top - ay));
 }
 
 fn triangle_weights(dst: u32, src: u32) -> Vec<(usize, Vec<f32>)> {
@@ -181,18 +236,17 @@ fn resample_row(window: Window<'_>, src_y: usize, xw: &[(usize, Vec<f32>)], out:
 
 fn resample_view(
     src: &SrcImage<'_>,
-    cx: u32,
-    cy: u32,
-    cw: u32,
-    ch: u32,
-    dw: u32,
-    dh: u32,
+    [cx, cy, cw, ch]: [u32; 4],
+    [dw, dh]: [u32; 2],
+    [ax, ay, aw, ah]: [u32; 4],
 ) -> RgbaImage {
     let xw = triangle_weights(dw, cw);
     let yw = triangle_weights(dh, ch);
     let window = Window { raw: src.as_raw(), width: src.width(), x: cx, y: cy };
-    let out = resample_loop(window, &xw, &yw);
-    RgbaImage::from_raw(dw, dh, out).unwrap_or_else(|| opaque_black_image(dw, dh))
+    let columns = ax as usize..(ax + aw) as usize;
+    let rows = ay as usize..(ay + ah) as usize;
+    let out = resample_loop(window, &xw[columns], &yw[rows]);
+    RgbaImage::from_raw(aw, ah, out).unwrap_or_else(|| opaque_black_image(aw, ah))
 }
 
 fn resample_loop(
@@ -235,22 +289,19 @@ fn resample_loop(
 }
 
 fn background_image(
-    source: &[u8],
-    sw: u32,
-    sh: u32,
-    width: u32,
-    height: u32,
+    src: &SrcImage<'_>,
+    [width, height]: [u32; 2],
     background: Background,
+    area: [u32; 4],
 ) -> RgbaImage {
+    let [_, _, columns, rows] = area;
     if background.blur {
-        return RgbaImage::from_raw(
-            width,
-            height,
-            crate::blurred_background(source, sw, sh, width, height, false),
-        )
-        .unwrap();
+        let (sw, sh) = src.dimensions();
+        let blurred =
+            crate::background::blurred_area(src.as_raw(), [sw, sh], [width, height], false, area);
+        return RgbaImage::from_raw(columns, rows, blurred).unwrap();
     }
-    RgbaImage::from_pixel(width, height, Rgba(background.rgba()))
+    RgbaImage::from_pixel(columns, rows, Rgba(background.rgba()))
 }
 
 fn opaque_black(w: u32, h: u32) -> Vec<u8> {

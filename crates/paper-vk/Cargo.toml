@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
+publish = false
 description = "Standalone Vulkan video and scene wallpaper renderer"
 
 [[bin]]
@@ -19,17 +20,20 @@ sha2 = { version = "0.10", optional = true }
 paper-log = { path = "../paper-log" }
 paper-runtime = { path = "../paper-runtime" }
 tracing = { workspace = true }
-paper-control = { path = "../paper-control" }
+paper-control = { path = "../paper-control", features = ["vulkan"] }
 paper-widgets = { path = "../paper-widgets" }
 paper-audio = { path = "../paper-audio" }
 paper-scene = { path = "../paper-scene" }
 paper-shaders = { path = "../paper-shaders" }
 paper-geom = { path = "../paper-geom" }
+paper-ffvk = { path = "../paper-ffvk" }
+paper-swscale = { path = "../paper-swscale" }
 image = { workspace = true }
 webp = { workspace = true }
 ash = { version = "0.38", default-features = false, features = ["loaded"] }
 ffmpeg-the-third = { version = "6", default-features = false, features = ["codec", "format", "software-resampling", "software-scaling"] }
 libc = "0.2"
+libloading = "0.8"
 dbus = { version = "0.9.12", features = ["vendored"] }
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 url = "2"
@@ -39,18 +43,23 @@ wayland-protocols = { version = "0.32", features = ["client", "staging", "unstab
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 wayland-backend = { version = "0.3", features = ["client_system"] }
 
+[dev-dependencies]
+paper-scene = { path = "../paper-scene", features = ["test-support"] }
+paper-runtime = { path = "../paper-runtime", features = ["test-support"] }
+paper-swscale = { path = "../paper-swscale", features = ["test-support"] }
+rustix = { version = "1", features = ["net"] }
+
 [build-dependencies]
-cc = "1"
+paper-control = { path = "../paper-control" }
 paper-scene = { path = "../paper-scene" }
 paper-shaders = { path = "../paper-shaders" }
-pkg-config = "0.3"
 
 [features]
 default = ["shared-device"]
 shared-device = ["dep:serde", "dep:sha2"]
 
 [package.metadata.cargo-machete]
-ignored = ["cc", "pkg-config", "wayland-backend"]
+ignored = ["wayland-backend"]
 
 [lints.rust]
 dead_code = "allow"

@@ -37,13 +37,14 @@ fn effective_media_sources() {
             ("materials/fallback.tex", &texture),
         ]))
         .unwrap();
-        let model =
-            super::load_with(&package, &crate::effects::Assets::discover(Some(""))).unwrap();
+        let model = super::load_with(&package, &crate::effects::Assets::new(None)).unwrap();
         assert!(model.skipped.is_empty(), "{:?}", model.skipped);
         assert_eq!(model.layers.len(), 1);
         assert_eq!(model.layers[0].texture.system_texture, expected);
         if expected.is_some() {
-            assert_eq!(model.layers[0].texture.pixels.base_rgba().unwrap(), [0; 4]);
+            let pixels = model.layers[0].texture.pixels.base_rgba().unwrap();
+            let placeholder = if fallback { u8::MAX } else { 0 };
+            assert!(pixels.iter().all(|value| *value == placeholder), "{pixels:?}");
         }
     }
 }
@@ -100,8 +101,7 @@ fn shaded_mesh_package(passes: &Value, scene: &[u8], fragment: &[u8]) -> crate::
 fn indexed_mesh_admitted() {
     let passes = json!([{"shader":"mesh","depthtest":"enabled","depthwrite":"enabled","cullmode":"nocull","blending":"normal"}]);
     let package = mesh_package(&passes);
-    let model = super::load_with(&package, &crate::effects::Assets::discover(Some("/nonexistent")))
-        .unwrap();
+    let model = super::load_with(&package, &crate::effects::Assets::new(None)).unwrap();
     assert!(model.skipped.is_empty(), "{:?}", model.skipped);
     assert_eq!(model.meshes.len(), 1);
     assert_eq!(model.meshes[0].mesh.parts[0].indices, super::mesh::Indices::U16(vec![0, 1, 2]));
@@ -115,8 +115,7 @@ fn indexed_mesh_admitted() {
 fn null_light_model() {
     let scene = br#"{"camera":{"eye":"0 0 -4","center":"0 0 0","up":"0 1 0"},"general":{"fov":60,"nearz":0.1,"farz":100},"objects":[{"id":1,"model":"models/mesh.mdl"},{"id":2,"light":"point","model":null,"origin":"-1 2 3","color":"1 1 1","intensity":1.87,"radius":16.32}]}"#;
     let package = mesh_package_scene(&json!([{"shader":"mesh"}]), scene);
-    let model = super::load_with(&package, &crate::effects::Assets::discover(Some("/nonexistent")))
-        .unwrap();
+    let model = super::load_with(&package, &crate::effects::Assets::new(None)).unwrap();
     assert!(model.skipped.is_empty(), "{:?}", model.skipped);
     assert_eq!(model.meshes.len(), 1);
     assert_eq!(model.meshes[0].materials[0].pass.values["g_LightsPosition"][..3], [-1.0, 2.0, 3.0]);
@@ -145,7 +144,7 @@ fn arsenal_mesh_materials_compile() {
 #[test]
 fn hidden_mesh_visibility() {
     let script = json!({"script":"export function update(value) { return value; }","value":false});
-    let assets = crate::effects::Assets::discover(Some("/nonexistent"));
+    let assets = crate::effects::Assets::new(None);
     for (objects, meshes, visible) in [
         (json!([{"id":1,"model":"models/mesh.mdl","visible":false}]), 0, None),
         (json!([{"id":1,"model":"models/mesh.mdl","visible":script}]), 1, Some(false)),
@@ -177,7 +176,7 @@ fn hidden_mesh_visibility() {
 
 #[test]
 fn dependency_layers_kept() {
-    let assets = crate::effects::Assets::discover(Some("/nonexistent"));
+    let assets = crate::effects::Assets::new(None);
     let mesh = triangle_mesh();
     let source = json!({"id":2,"image":"models/flat.json","size":"8 8","visible":false});
     let custom = json!({"id":2,"image":"models/custom.json","size":"8 8","visible":false});
@@ -224,7 +223,7 @@ fn dependency_layers_kept() {
 
 #[test]
 fn resolved_frame_reported() {
-    let assets = crate::effects::Assets::discover(Some("/nonexistent"));
+    let assets = crate::effects::Assets::new(None);
     let mesh = triangle_mesh();
     let reader = json!({"id":2,"image":"models/flat.json","size":"8 8","effects":[{"file":"effects/grab.json"}]});
     let refraction = json!({"id":3,"particle":"particles/grab.json","origin":"0 0 0"});
@@ -262,15 +261,14 @@ fn resolved_frame_reported() {
 fn hidden_mesh_source() {
     let scene = json!({"camera":{"eye":"0 0 -4","center":"0 0 0","up":"0 1 0"},"general":{"fov":60,"nearz":0.1,"farz":100},"objects":[{"id":1,"model":"models/mesh.mdl","visible":false},{"id":2,"source":"_rt_imageLayerComposite_1_a"}]});
     let package = mesh_package_scene(&json!([{"shader":"mesh"}]), scene.to_string().as_bytes());
-    let model = super::load_with(&package, &crate::effects::Assets::discover(Some("/nonexistent")))
-        .unwrap();
+    let model = super::load_with(&package, &crate::effects::Assets::new(None)).unwrap();
     assert!(model.meshes.is_empty());
     assert_eq!(model.skipped, ["object: hidden mesh source unsupported"]);
 }
 
 #[test]
 fn chained_object_visibility() {
-    let props = super::Properties::from([("shown".to_string(), vec![0.0])]);
+    let props = super::Properties::from([("shown".to_string(), vec![0.0].into())]);
     let objects = [
         json!({"id":1,"visible":{"user":"shown","value":true}}),
         json!({"id":2,"parent":1}),
@@ -287,16 +285,14 @@ fn chained_object_visibility() {
 fn mesh_model_parent() {
     let scene = br#"{"camera":{"eye":"0 0 -4","center":"0 0 0","up":"0 1 0"},"general":{"fov":60,"nearz":0.1,"farz":100},"objects":[{"id":10,"model":"models/mesh.mdl","origin":"0.4 0.2 0","scale":"2 1 1"},{"id":1,"parent":10,"model":"models/mesh.mdl","origin":"0.3 0 0"},{"id":2,"parent":3,"model":"models/mesh.mdl"},{"id":3,"image":"models/flat.json"}]}"#;
     let package = mesh_package_scene(&json!([{"shader":"mesh"}]), scene);
-    let model = super::load_with(&package, &crate::effects::Assets::discover(Some("/nonexistent")))
-        .unwrap();
+    let model = super::load_with(&package, &crate::effects::Assets::new(None)).unwrap();
     let child = model.meshes.iter().find(|mesh| mesh.id == "1").unwrap();
     assert_eq!(child.parents[0].origin, [0.4, 0.2, 0.0]);
     assert_eq!(child.parents[0].scale, [2.0, 1.0, 1.0]);
     assert!(model.skipped.iter().any(|skip| skip.ends_with("visual parent unsupported")));
     let hidden = br#"{"camera":{"eye":"0 0 -4","center":"0 0 0","up":"0 1 0"},"general":{"fov":60,"nearz":0.1,"farz":100},"objects":[{"id":10,"model":"models/mesh.mdl","visible":false},{"id":1,"parent":10,"model":"models/mesh.mdl"}]}"#;
     let package = mesh_package_scene(&json!([{"shader":"mesh"}]), hidden);
-    let model = super::load_with(&package, &crate::effects::Assets::discover(Some("/nonexistent")))
-        .unwrap();
+    let model = super::load_with(&package, &crate::effects::Assets::new(None)).unwrap();
     assert!(model.meshes.iter().all(|mesh| mesh.id != "1"));
 }
 
@@ -304,8 +300,7 @@ fn mesh_model_parent() {
 fn mesh_parent_poses() {
     let scene = br#"{"camera":{"eye":"0 0 -4","center":"0 0 0","up":"0 1 0"},"general":{"fov":60,"nearz":0.1,"farz":100},"objects":[{"id":10,"origin":"0.4 0.2 0","scale":"2 1 1"},{"id":1,"parent":10,"model":"models/mesh.mdl","origin":"0.3 0 0"}]}"#;
     let package = mesh_package_scene(&json!([{"shader":"mesh"}]), scene);
-    let model = super::load_with(&package, &crate::effects::Assets::discover(Some("/nonexistent")))
-        .unwrap();
+    let model = super::load_with(&package, &crate::effects::Assets::new(None)).unwrap();
     assert!(model.skipped.is_empty(), "{:?}", model.skipped);
     assert_eq!(model.meshes[0].pose.origin, [0.3, 0.0, 0.0]);
     assert_eq!(model.meshes[0].parents[0].origin, [0.4, 0.2, 0.0]);
@@ -316,8 +311,7 @@ fn mesh_parent_poses() {
 fn multipass_mesh_rejected() {
     let pass = json!({"shader":"mesh","depthtest":"enabled","depthwrite":"enabled","cullmode":"nocull","blending":"normal"});
     let package = mesh_package(&json!([pass, pass]));
-    let model = super::load_with(&package, &crate::effects::Assets::discover(Some("/nonexistent")))
-        .unwrap();
+    let model = super::load_with(&package, &crate::effects::Assets::new(None)).unwrap();
     assert!(model.meshes.is_empty());
     assert!(model.skipped[0].contains("multipass unsupported"));
 }
@@ -326,8 +320,7 @@ fn multipass_mesh_rejected() {
 fn mesh_state_defaults() {
     use crate::effects::material::{CullMode, DepthMode};
     let package = mesh_package(&json!([{"shader":"mesh","blending":"normal"}]));
-    let model = super::load_with(&package, &crate::effects::Assets::discover(Some("/nonexistent")))
-        .unwrap();
+    let model = super::load_with(&package, &crate::effects::Assets::new(None)).unwrap();
     assert!(model.skipped.is_empty(), "{:?}", model.skipped);
     let material = &model.meshes[0].materials[0];
     assert!(material.test == DepthMode::Enabled);
@@ -337,7 +330,7 @@ fn mesh_state_defaults() {
 
 #[test]
 fn scene_zoom_resolved() {
-    let props = Properties::from([("zoom".into(), vec![1.5])]);
+    let props = Properties::from([("zoom".into(), vec![1.5].into())]);
     for (zoom, expected) in [
         (json!(null), 1.0),
         (json!(1.13), 1.13),
@@ -353,8 +346,7 @@ fn scene_zoom_resolved() {
         let source = scene.to_string();
         let pkg =
             crate::pkg::Package::parse(build_pkg(&[("scene.json", source.as_bytes())])).unwrap();
-        let assets =
-            crate::effects::Assets::discover(Some("/nonexistent")).with_properties(props.clone());
+        let assets = crate::effects::Assets::new(None).with_properties(props.clone());
         assert_eq!(
             super::load_with(&pkg, &assets).unwrap().camera_view.scale(),
             expected,
@@ -372,22 +364,13 @@ fn missing_model_placeholder() {
     });
     let source = scene.to_string();
     let pkg = crate::pkg::Package::parse(build_pkg(&[("scene.json", source.as_bytes())])).unwrap();
-    let assets = crate::effects::Assets::discover(Some("/nonexistent"));
+    let assets = crate::effects::Assets::new(None);
     let model = super::load_with(&pkg, &assets).unwrap();
     assert!(model.skipped.is_empty(), "{:?}", model.skipped);
     assert_eq!(model.layers[1].size, (1.0, 1.0));
     let layer = &model.layers[0];
-    assert_eq!(
-        (layer.size, layer.texture.width, layer.texture.nearest),
-        ((300.0, 300.0), 40, true)
-    );
-    let rgba = layer.texture.pixels.base_rgba().unwrap();
-    let pixel = |x: usize, y: usize| rgba[(y * 40 + x) * 4..(y * 40 + x) * 4 + 4].to_vec();
-    assert_eq!(pixel(5, 0), [0, 0, 0, 255]);
-    assert_eq!(pixel(6, 0), [255, 255, 0, 255]);
-    assert_eq!(pixel(13, 0), [0, 0, 0, 255]);
-    assert_eq!(pixel(34, 34), [0, 0, 0, 255]);
-    assert_eq!(pixel(39, 0), [255, 255, 0, 255]);
+    assert_eq!((layer.size, layer.texture.width, layer.texture.nearest), ((300.0, 300.0), 6, true));
+    assert_eq!(layer.texture.pixels, super::fallback_texture().pixels);
 }
 
 const IMAGE_VERTEX: &[u8] = b"attribute vec3 a_Position;\nattribute vec2 a_TexCoord;\nvarying vec2 v_TexCoord;\nuniform mat4 g_ModelViewProjectionMatrix;\nvoid main(){gl_Position=mul(vec4(a_Position,1.0),g_ModelViewProjectionMatrix);v_TexCoord=a_TexCoord;}";
@@ -410,7 +393,7 @@ fn untextured_model(objects: &Value) -> super::SceneModel {
         ("shaders/image.frag", IMAGE_FRAGMENT),
     ]))
     .unwrap();
-    let assets = crate::effects::Assets::discover(Some("/nonexistent"));
+    let assets = crate::effects::Assets::new(None);
     super::load_with(&pkg, &assets).unwrap()
 }
 
@@ -423,7 +406,7 @@ fn null_texture_placeholder() {
     assert!(model.skipped.is_empty(), "{:?}", model.skipped);
     let sizes: Vec<_> =
         model.layers.iter().map(|layer| (layer.size, layer.texture.width)).collect();
-    assert_eq!(sizes, [((6.0, 6.0), 40), ((300.0, 200.0), 40)]);
+    assert_eq!(sizes, [((6.0, 6.0), 6), ((300.0, 200.0), 6)]);
 }
 
 #[test]
@@ -477,7 +460,7 @@ fn referenced_compose_kept() {
             ("shaders/passthrough.frag", b"varying vec2 v_TexCoord;\nuniform sampler2D g_Texture0;\nvoid main(){gl_FragColor=texSample2D(g_Texture0,v_TexCoord);}"),
         ]))
         .unwrap();
-        let assets = crate::effects::Assets::discover(Some("/nonexistent"));
+        let assets = crate::effects::Assets::new(None);
         let model = super::load_with(&pkg, &assets).unwrap();
         let layer = model.layers.iter().find(|layer| layer.id == "1");
         assert_eq!(
@@ -515,7 +498,7 @@ fn project_layer_size() {
             ("shaders/passthrough.frag", b"varying vec2 v_TexCoord;\nuniform sampler2D g_Texture0;\nvoid main(){gl_FragColor=texSample2D(g_Texture0,v_TexCoord);}"),
         ]))
         .unwrap();
-        let assets = crate::effects::Assets::discover(Some("/nonexistent"));
+        let assets = crate::effects::Assets::new(None);
         let model = super::load_with(&pkg, &assets).unwrap();
         let layer = &model.layers[0];
         assert_eq!(layer.composition_size, Some(size), "{:?}", model.skipped);
@@ -534,7 +517,7 @@ fn quad_uses_canvas_height() {
         let source = scene.to_string();
         let pkg =
             crate::pkg::Package::parse(build_pkg(&[("scene.json", source.as_bytes())])).unwrap();
-        let assets = crate::effects::Assets::discover(Some("/nonexistent"));
+        let assets = crate::effects::Assets::new(None);
         let model = super::load_with(&pkg, &assets).unwrap();
         assert!(model.skipped.is_empty());
         assert_eq!(model.layers.len(), 1);
@@ -560,11 +543,52 @@ fn quad_preserves_effects() {
         ("shaders/probe.frag", b"void main(){gl_FragColor=vec4(1.0);}"),
     ]))
     .unwrap();
-    let assets = crate::effects::Assets::discover(Some("/nonexistent"));
+    let assets = crate::effects::Assets::new(None);
     let model = super::load_with(&package, &assets).unwrap();
     assert!(model.skipped.is_empty(), "{:?}", model.skipped);
     assert_eq!(model.layers[0].effects.len(), 1);
     assert_eq!(model.layers[0].effects[0].passes.len(), 1);
+}
+
+fn probe_translations(combos: &[u32], assets: &crate::effects::Assets) -> usize {
+    let objects: Vec<_> = combos
+        .iter()
+        .enumerate()
+        .map(|(id, mode)| {
+            json!({"id":id,"shape":"quad",
+                "effects":[{"file":"effects/probe.json","passes":[{"combos":{"MODE":mode}}]}]})
+        })
+        .collect();
+    let scene = json!({"objects":objects}).to_string();
+    let package = crate::pkg::Package::parse(build_pkg(&[
+        ("scene.json", scene.as_bytes()),
+        ("effects/probe.json", br#"{"passes":[{"material":"materials/probe.json"}]}"#),
+        ("materials/probe.json", br#"{"passes":[{"shader":"probe"}]}"#),
+        ("shaders/probe.vert", b"void main(){gl_Position=vec4(0.0);}"),
+        ("shaders/probe.frag", b"void main(){gl_FragColor=vec4(MODE);}"),
+    ]))
+    .unwrap();
+    let before = crate::shader::TRANSLATIONS.get();
+    let model = super::load_with(&package, assets).unwrap();
+    assert_eq!(model.layers.len(), combos.len());
+    crate::shader::TRANSLATIONS.get() - before
+}
+
+#[test]
+fn translates_once_per_input() {
+    let assets = crate::effects::Assets::new(None);
+    let single = probe_translations(&[0], &assets);
+    assert!(single > 0);
+    assert_eq!(probe_translations(&[0, 0, 0, 0], &assets), single);
+    assert_eq!(probe_translations(&[0, 1, 0, 1], &assets), single * 2);
+}
+
+#[test]
+fn translations_end_with_load() {
+    let assets = crate::effects::Assets::new(None);
+    let first = probe_translations(&[0], &assets);
+    assert!(first > 0);
+    assert_eq!(probe_translations(&[0], &assets), first);
 }
 
 #[test]
@@ -579,7 +603,7 @@ fn text_reruns_scene_input() {
         ("shaders/probe.frag", b"void main(){gl_FragColor=vec4(1.0);}"),
     ]))
     .unwrap();
-    let assets = crate::effects::Assets::discover(Some("/nonexistent"));
+    let assets = crate::effects::Assets::new(None);
     let mut layer = super::load_with(&package, &assets).unwrap().layers.remove(0);
     layer.kind = super::LayerKind::Text;
     assert!(!super::reflection_rerun(&layer));
@@ -595,8 +619,7 @@ fn unknown_shapes_reported() {
         br#"{"objects":[{"id":1,"name":"Sphere","shape":"sphere"}]}"#,
     )]))
     .unwrap();
-    let model = super::load_with(&package, &crate::effects::Assets::discover(Some("/nonexistent")))
-        .unwrap();
+    let model = super::load_with(&package, &crate::effects::Assets::new(None)).unwrap();
     assert!(model.layers.is_empty());
     assert_eq!(model.skipped, ["Sphere: unsupported shape"]);
 }
@@ -671,7 +694,7 @@ fn camera_requires_static_particles() {
         "general":{"fov":50,"nearz":0.01,"farz":10000},
         "objects":[{"id":1,"particle":"particles/root.json","origin":"0 0 -5"}]
     });
-    let assets = crate::effects::Assets::discover(Some("/nonexistent"));
+    let assets = crate::effects::Assets::new(None);
     let load = |scene: &Value, definition: &[u8]| {
         let source = scene.to_string();
         let package = crate::pkg::Package::parse(build_pkg(&[
@@ -753,7 +776,7 @@ fn particle_model(definition: &str, child: Option<(&str, &str)>) -> super::Scene
         files.push((path, definition.as_bytes()));
     }
     let pkg = crate::pkg::Package::parse(build_pkg(&files)).unwrap();
-    super::load_with(&pkg, &crate::effects::Assets::discover(Some("/nonexistent"))).unwrap()
+    super::load_with(&pkg, &crate::effects::Assets::new(None)).unwrap()
 }
 
 #[test]
@@ -778,7 +801,7 @@ fn projection_defaults_reach_children() {
             ("particles/root.json", parent),
         ]))
         .unwrap();
-        let assets = crate::effects::Assets::discover(Some(root.path().to_str().unwrap()));
+        let assets = crate::effects::Assets::discover(Some(root.path().to_str().unwrap()), None);
         let model = super::load_with(&package, &assets).unwrap();
         assert!(model.skipped.is_empty(), "{:?}", model.skipped);
         let system = &model.particles[0].system;
@@ -809,14 +832,28 @@ fn projection_defaults_reach_children() {
 #[test]
 fn unsupported_operator_reported() {
     let model = particle_model(
-        r#"{"renderer":[{"name":"sprite"}],"emitter":[{"name":"boxrandom"}],"operator":[{"name":"movement"},{"name":"unknownmotion"}]}"#,
+        r#"{"renderer":[{"name":"sprite"}],"emitter":[{"name":"boxrandom"}],"operator":[{"name":"movement"},{"name":"movementpath"}]}"#,
         None,
     );
     assert_eq!(model.particles.len(), 1);
     assert_eq!(model.particles[0].system.operators.len(), 1);
     assert_eq!(
         model.skipped,
-        ["Sparks: particle particles/root.json: operator 1 (unknownmotion) unsupported"]
+        ["Sparks: particle particles/root.json: operator 1 (movementpath) unsupported"]
+    );
+}
+
+#[test]
+fn engine_unknown_steps_ignored() {
+    let model = particle_model(
+        r#"{"emitter":[{"name":"boxrandom"},{"name":"burst"}],"initializer":[{"name":"rope","flags":1,"subdivision":16},{"name":"lifetimerandom"}],"operator":[{"name":"movement"},{"name":"gravity","gravity":"0 0 15000"},{"id":3}]}"#,
+        None,
+    );
+    assert!(model.skipped.is_empty(), "{:?}", model.skipped);
+    let system = &model.particles[0].system;
+    assert_eq!(
+        (system.emitters.len(), system.initializers.len(), system.operators.len()),
+        (1, 1, 1)
     );
 }
 
@@ -834,27 +871,44 @@ fn emitterless_parent_keeps_children() {
 }
 
 #[test]
-fn emitterless_leaf_reported() {
-    for definition in [r#"{"emitter":[]}"#, r#"{"renderer":[{"name":"sprite"}]}"#] {
+fn emitterless_leaf_loads() {
+    for definition in [
+        r#"{"emitter":[]}"#,
+        r#"{"renderer":[{"name":"sprite"}]}"#,
+        r#"{"emitter":[{"name":"burst"}]}"#,
+    ] {
         let model = particle_model(definition, None);
-        assert!(model.particles.is_empty(), "{definition}");
-        assert_eq!(
-            model.skipped,
-            ["Sparks: particle particles/root.json: no supported emitters"],
-            "{definition}"
-        );
+        assert!(model.skipped.is_empty(), "{definition}: {:?}", model.skipped);
+        assert!(model.particles[0].system.emitters.is_empty(), "{definition}");
     }
     let model = particle_model(
-        r#"{"children":[{"name":"particles/child.json"}]}"#,
-        Some(("particles/child.json", r#"{"emitter":[{"name":"boxrandom"}]}"#)),
+        r#"{"emitter":[{"name":"boxrandom"}],"children":[{"name":"particles/child.json","type":"eventdeath"}]}"#,
+        Some((
+            "particles/child.json",
+            r#"{"emitter":[],"initializer":[{"name":"lifetimerandom"}]}"#,
+        )),
     );
     assert!(model.skipped.is_empty(), "{:?}", model.skipped);
+    assert!(model.particles[0].system.children[0].emitters.is_empty());
+}
+
+#[test]
+fn lost_emitters_reported() {
+    let model = particle_model(r#"{"emitter":[{"name":"layerpath"}]}"#, None);
+    assert!(model.particles.is_empty());
+    assert_eq!(
+        model.skipped,
+        [
+            "Sparks: particle particles/root.json: emitter 0 (layerpath) unsupported",
+            "Sparks: particle particles/root.json: no supported emitters",
+        ]
+    );
 }
 
 #[test]
 fn rejected_steps_reported() {
     let model = particle_model(
-        r#"{"renderer":[{"name":"unknownrenderer"},{"name":"sprite"}],"emitter":[{"name":"unknownburst"}],"initializer":[{"name":"unknownseed"}],"operator":[{"name":"unknownmotion"}]}"#,
+        r#"{"renderer":[{"name":"unknownrenderer"},{"name":"sprite"}],"emitter":[{"name":"layerpath"}],"initializer":[{"name":"unknownseed"}],"operator":[{"name":"movementpath"}]}"#,
         None,
     );
     assert!(model.particles.is_empty());
@@ -862,9 +916,8 @@ fn rejected_steps_reported() {
         model.skipped,
         [
             "Sparks: particle particles/root.json: renderer 0 (unknownrenderer) unsupported",
-            "Sparks: particle particles/root.json: emitter 0 (unknownburst) unsupported",
-            "Sparks: particle particles/root.json: initializer 0 (unknownseed) unsupported",
-            "Sparks: particle particles/root.json: operator 0 (unknownmotion) unsupported",
+            "Sparks: particle particles/root.json: emitter 0 (layerpath) unsupported",
+            "Sparks: particle particles/root.json: operator 0 (movementpath) unsupported",
             "Sparks: particle particles/root.json: no supported emitters",
         ]
     );
@@ -873,7 +926,7 @@ fn rejected_steps_reported() {
 #[test]
 fn mixed_emitters_reported() {
     let model = particle_model(
-        r#"{"renderer":[{"name":"sprite"},{"name":"unrendered"}],"emitter":[{"name":"boxrandom"},{"name":"unknownburst"}],"initializer":[{"name":"lifetimerandom"},{"name":"unknownseed"}]}"#,
+        r#"{"renderer":[{"name":"sprite"},{"name":"unrendered"}],"emitter":[{"name":"boxrandom"},{"name":"layerpath"}],"initializer":[{"name":"lifetimerandom"},{"name":"unknownseed"}]}"#,
         None,
     );
     assert_eq!(model.particles.len(), 1);
@@ -883,8 +936,7 @@ fn mixed_emitters_reported() {
         model.skipped,
         [
             "Sparks: particle particles/root.json: renderer 1 (unrendered) unsupported",
-            "Sparks: particle particles/root.json: emitter 1 (unknownburst) unsupported",
-            "Sparks: particle particles/root.json: initializer 1 (unknownseed) unsupported",
+            "Sparks: particle particles/root.json: emitter 1 (layerpath) unsupported",
         ]
     );
 }
@@ -935,13 +987,13 @@ fn child_steps_reported() {
         r#"{"emitter":[{"name":"boxrandom"}],"children":[{"name":"particles/child.json"}]}"#,
         Some((
             "particles/child.json",
-            r#"{"emitter":[{"name":"boxrandom"}],"operator":[{"name":"unknownmotion"}]}"#,
+            r#"{"emitter":[{"name":"boxrandom"}],"operator":[{"name":"movementpath"}]}"#,
         )),
     );
     assert_eq!(model.particles[0].system.children.len(), 1);
     assert_eq!(
         model.skipped,
-        ["Sparks: particle particles/child.json: operator 0 (unknownmotion) unsupported"]
+        ["Sparks: particle particles/child.json: operator 0 (movementpath) unsupported"]
     );
 }
 
@@ -978,7 +1030,7 @@ fn created_layers_shared() {
         ("materials/star.tex", &star),
     ]))
     .unwrap();
-    let assets = crate::effects::Assets::discover(Some("/nonexistent"));
+    let assets = crate::effects::Assets::new(None);
     assert_eq!(super::load_with(&package, &assets).unwrap().layers.len(), 3);
 }
 
@@ -995,7 +1047,7 @@ fn textures_keyed_by_file() {
     std::fs::write(root.path().join("materials/noise.tex"), shared).unwrap();
     std::fs::write(root.path().join("effects/b/materials/noise.tex"), local).unwrap();
     let pkg = crate::pkg::Package::parse(build_pkg(&[("scene.json", b"{}")])).unwrap();
-    let assets = crate::effects::Assets::discover(root.path().to_str()).with_texture_cache();
+    let assets = crate::effects::Assets::discover(root.path().to_str(), None).with_load_cache();
     let load = |assets: &crate::effects::Assets| {
         super::load_texture_or_asset(&pkg, assets, "noise").unwrap().pixels
     };
@@ -1006,7 +1058,7 @@ fn textures_keyed_by_file() {
 
 #[test]
 fn shared_texture_decoded_once() {
-    let assets = crate::effects::Assets::discover(Some("/nonexistent"));
+    let assets = crate::effects::Assets::new(None);
     let model = super::load_with(&image_package(), &assets).unwrap();
     let [left, right] = &model.layers[..] else { panic!("two layers") };
     assert!(std::sync::Arc::ptr_eq(&left.texture.pixels, &right.texture.pixels));
@@ -1206,7 +1258,7 @@ fn preset_scene_load_uses_parent_then_preset_then_explicit_properties() {
     let package = crate::pkg::Package::parse(bytes).unwrap();
     assert_eq!(super::load_from_dir(&package, &base).unwrap().clear, [1.0, 0.0, 0.0]);
     assert_eq!(super::load_from_dir(&package, &preset).unwrap().clear, [0.0, 1.0, 0.0]);
-    let properties = Properties::from([("tint".into(), vec![0.0, 0.0, 1.0])]);
+    let properties = Properties::from([("tint".into(), vec![0.0, 0.0, 1.0].into())]);
     assert_eq!(
         super::load_from_dir_with(&package, &preset, &properties).unwrap().clear,
         [0.0, 0.0, 1.0]
@@ -1370,7 +1422,7 @@ export function init() {
     const sprite = thisScene.getLayer('sprite').getTextureAnimation();
     const plain = thisScene.getLayer('plain').getTextureAnimation();
     thisLayer.name = [sprite.frameCount, Math.abs(sprite.duration - 0.8) < 0.001, sprite.getFrame(),
-        sprite.isPlaying(), plain === undefined].join(',');
+        sprite.isPlaying(), plain === null].join(',');
 }"}}
     ]});
     let source = scene.to_string();
@@ -1384,7 +1436,7 @@ export function init() {
         ("materials/textures/unequal.tex", &texture),
     ]))
     .unwrap();
-    let assets = crate::effects::Assets::discover(Some("/nonexistent"));
+    let assets = crate::effects::Assets::new(None);
     assert_eq!(super::sprite_metadata(&scene, &package, &assets), [(0, vec![0.1, 0.7])]);
     let model = super::load_with(&package, &assets).unwrap();
     assert!(model.skipped.is_empty(), "{:?}", model.skipped);
@@ -1403,7 +1455,7 @@ fn hidden_script_layer_preserves_effect_source_alpha() {
         text: false,
         hidden_without_fx: false,
         puppet: false,
-        fullscreen: false,
+        fullscreen: None,
     };
     let frame = super::script::frames(
         &scene,
@@ -1543,12 +1595,9 @@ fn shared_image_parser() {
         "id":"@dynamic-2", "name":"child", "image":"models/right.json", "parent":1,
         "origin":"10 0 0", "size":"32 16", "color":"0 1 1"
     }));
-    let resources = super::ImageResources::new(
-        &package,
-        &crate::effects::Assets::discover(Some("/nonexistent")),
-    );
+    let resources = super::ImageResources::new(&package, &crate::effects::Assets::new(None));
     drop(package);
-    let image = resources.load(&scene, 2).unwrap().layer;
+    let image = resources.load(&scene, 2).unwrap().unwrap().layer;
     assert_eq!(image.id, "@dynamic-2");
     assert_eq!(image.scene_order, 2);
     assert_eq!(image.center, (35.0, 50.0));
@@ -1580,11 +1629,11 @@ fn image_uv_flags() {
             ("image.tex", &texture),
         ]))
         .unwrap();
-        let assets = crate::effects::Assets::discover(Some("/nonexistent"));
+        let assets = crate::effects::Assets::new(None);
         assert_eq!(super::model_uv_padding(&package, &assets, "models/image.json"), padded);
         let model = super::load_with(&package, &assets).unwrap();
         let resources = super::ImageResources::new(&package, &assets);
-        let dynamic = resources.load(&package.scene_json().unwrap(), 0).unwrap().layer;
+        let dynamic = resources.load(&package.scene_json().unwrap(), 0).unwrap().unwrap().layer;
         assert_eq!(model.layers[0].pad_uv, padded, "{field:?}");
         assert_eq!(dynamic.pad_uv, padded, "{field:?}");
     }
@@ -1592,11 +1641,10 @@ fn image_uv_flags() {
 
 #[test]
 fn image_uv_extent() {
-    let mut layer =
-        super::load_with(&image_package(), &crate::effects::Assets::discover(Some("/nonexistent")))
-            .unwrap()
-            .layers
-            .remove(0);
+    let mut layer = super::load_with(&image_package(), &crate::effects::Assets::new(None))
+        .unwrap()
+        .layers
+        .remove(0);
     layer.texture.width = 8;
     layer.texture.height = 16;
     layer.texture.img_width = 6;
@@ -1613,14 +1661,73 @@ fn image_uv_extent() {
 }
 
 #[test]
+fn perspective_canvas_is_screen() {
+    let perspective: &[u8] = br#"{"camera":{"eye":"0 0 5","center":"0 0 0","up":"0 1 0"},"general":{"fov":50},"objects":[]}"#;
+    let ortho: &[u8] =
+        br#"{"general":{"orthogonalprojection":{"width":3840,"height":720}},"objects":[]}"#;
+    let assets = crate::effects::Assets::new(None);
+    for (scene, screen, expected) in [
+        (perspective, Some([1280, 720]), (1280.0, 720.0)),
+        (perspective, None, (1920.0, 1080.0)),
+        (ortho, Some([1280, 720]), (3840.0, 720.0)),
+    ] {
+        let package = crate::pkg::Package::parse(build_pkg(&[("scene.json", scene)])).unwrap();
+        let model = super::load_scene(&package, &assets, &Value::Null, None, screen).unwrap();
+        assert_eq!(model.canvas, expected);
+    }
+}
+
+#[test]
+fn perspective_images_skipped() {
+    let layers = |general: &str| {
+        let scene = format!(
+            r#"{{"camera":{{"eye":"0 0 5","center":"0 0 0","up":"0 1 0"}},"general":{general},"objects":[{{"id":1,"name":"flat","image":"models/probe.json","size":"2 4"}},{{"id":2,"name":"deep","image":"models/probe.json","size":"2 4","perspective":true}}]}}"#
+        );
+        let package = crate::pkg::Package::parse(build_pkg(&[
+            ("scene.json", scene.as_bytes()),
+            ("models/probe.json", br#"{"material":"materials/probe.json"}"#),
+            ("materials/probe.json", br#"{"passes":[{"shader":"probe"}]}"#),
+            (
+                "shaders/probe.vert",
+                b"attribute vec3 a_Position;\nvoid main(){gl_Position=vec4(a_Position,1.0);}",
+            ),
+            ("shaders/probe.frag", b"void main(){gl_FragColor=vec4(1.0);}"),
+        ]))
+        .unwrap();
+        let model = super::load_with(&package, &crate::effects::Assets::new(None)).unwrap();
+        (model.layers.iter().map(|layer| layer.name.clone()).collect::<Vec<_>>(), model.skipped)
+    };
+    let (deep, skipped) = layers(r#"{"fov":50}"#);
+    assert_eq!(deep, ["flat"]);
+    assert_eq!(skipped, ["deep: perspective image layer in a 3D scene is not drawn"]);
+    let (flat, _) = layers(r#"{"orthogonalprojection":{"width":100,"height":100}}"#);
+    assert_eq!(flat, ["flat", "deep"]);
+}
+
+#[test]
+fn untextured_uv_inset() {
+    let scene = br#"{"general":{"orthogonalprojection":{"width":100,"height":100}},"objects":[{"id":1,"image":"models/probe.json","origin":"50 50 0","size":"2 4"}]}"#;
+    let package = crate::pkg::Package::parse(build_pkg(&[
+        ("scene.json", scene),
+        ("models/probe.json", br#"{"material":"materials/probe.json"}"#),
+        ("materials/probe.json", br#"{"passes":[{"shader":"probe"}]}"#),
+        (
+            "shaders/probe.vert",
+            b"attribute vec3 a_Position;\nvoid main(){gl_Position=vec4(a_Position,1.0);}",
+        ),
+        ("shaders/probe.frag", b"void main(){gl_FragColor=vec4(1.0);}"),
+    ]))
+    .unwrap();
+    let model = super::load_with(&package, &crate::effects::Assets::new(None)).unwrap();
+    assert_eq!(model.layers[0].uv_inset(), [0.075, 0.0375]);
+}
+
+#[test]
 fn dynamic_image_budget() {
     let package = image_package();
     let scene = package.scene_json().unwrap();
-    let resources = super::ImageResources::new(
-        &package,
-        &crate::effects::Assets::discover(Some("/nonexistent")),
-    );
-    let image = resources.load(&scene, 0).unwrap().layer;
+    let resources = super::ImageResources::new(&package, &crate::effects::Assets::new(None));
+    let image = resources.load(&scene, 0).unwrap().unwrap().layer;
     assert_eq!(resources.bytes.get(), image.texture.payload_bytes());
     assert!(resources.load(&scene, 0).is_err());
     resources.release(0);
@@ -1634,11 +1741,8 @@ fn dynamic_image_budget() {
 fn retained_initial_budget() {
     let package = image_package();
     let scene = package.scene_json().unwrap();
-    let resources = super::ImageResources::new(
-        &package,
-        &crate::effects::Assets::discover(Some("/nonexistent")),
-    );
-    let image = resources.load(&scene, 0).unwrap().layer;
+    let resources = super::ImageResources::new(&package, &crate::effects::Assets::new(None));
+    let image = resources.load(&scene, 0).unwrap().unwrap().layer;
     resources.reserve(image.texture.payload_bytes()).unwrap();
     resources.release(0);
     assert_eq!(resources.bytes.get(), image.texture.payload_bytes());
@@ -1774,6 +1878,85 @@ fn hdr_preserves_layer_emission() {
     }
 }
 
+fn load_without_assets(scene: &Value) -> super::SceneModel {
+    let source = scene.to_string();
+    let texture = build_tex("TEXB0003", 0, 0, &[255; 64], false, None);
+    let package = crate::pkg::Package::parse(build_pkg(&[
+        ("scene.json", source.as_bytes()),
+        ("model.json", br#"{"material":"material.json"}"#),
+        ("material.json", br#"{"passes":[{"textures":["pixel"]}]}"#),
+        ("pixel.tex", &texture),
+    ]))
+    .unwrap();
+    super::load_with(&package, &crate::effects::Assets::new(None)).unwrap()
+}
+
+const BUILTIN_MODEL_SCENE: &str =
+    r#"{"objects":[{"id":1,"image":"models/util/composelayer.json"}]}"#;
+
+fn load_builtin_model(assets: &crate::effects::Assets) -> super::SceneModel {
+    let package =
+        crate::pkg::Package::parse(build_pkg(&[("scene.json", BUILTIN_MODEL_SCENE.as_bytes())]))
+            .unwrap();
+    super::load_with(&package, assets).unwrap()
+}
+
+#[test]
+fn builtin_reports_missing() {
+    let diagnosis = "builtin model lookup without assets";
+    let assets = crate::effects::Assets::new(None).with_diagnosis(diagnosis);
+    let model = load_builtin_model(&assets);
+    assert!(
+        model.skipped.iter().any(|reason| reason.contains("no texture in")),
+        "{:?}",
+        model.skipped
+    );
+    assert!(!crate::effects::Assets::first_report(diagnosis));
+}
+
+#[test]
+fn effect_reports_missing() {
+    let diagnosis = "effect lookup without assets";
+    let assets = crate::effects::Assets::new(None).with_diagnosis(diagnosis);
+    let package = crate::pkg::Package::parse(build_pkg(&[("scene.json", b"{}")])).unwrap();
+    let images = super::ImageResources::new(&package, &assets);
+    let object = json!({"effects":[{"file":"effects/missing/effect.json"}]});
+    let error = images.effect_materials(&object).err().unwrap().to_string();
+    assert!(error.contains("effect resource unavailable"), "{error}");
+    assert!(!crate::effects::Assets::first_report(diagnosis));
+}
+
+#[test]
+fn builtin_quiet_with_assets() {
+    let diagnosis = "builtin model lookup with assets";
+    let root = tempfile::tempdir().unwrap();
+    let assets =
+        crate::effects::Assets::new(Some(root.path().to_path_buf())).with_diagnosis(diagnosis);
+    load_builtin_model(&assets);
+    assert!(crate::effects::Assets::first_report(diagnosis));
+}
+
+#[test]
+fn bloom_without_assets() {
+    let model = load_without_assets(&json!({
+        "general":{"bloom":true},
+        "objects":[{"id":1,"image":"model.json"}]
+    }));
+    let reason =
+        format!("bloom: engine bloom materials unavailable ({})", crate::effects::ASSETS_MISSING);
+    assert!(model.skipped.contains(&reason), "{:?}", model.skipped);
+}
+
+#[test]
+fn blend_without_assets() {
+    let model = load_without_assets(&json!({
+        "objects":[{"id":1,"name":"overlay","image":"model.json","colorBlendMode":9}]
+    }));
+    let reason =
+        format!("overlay: colorBlendMode 9 unavailable ({})", crate::effects::ASSETS_MISSING);
+    assert!(model.skipped.contains(&reason), "{:?}", model.skipped);
+}
+
 #[test]
 fn deep_parent_transform() {
     let mut objects: Vec<_> = (1..=64)
@@ -1838,19 +2021,20 @@ fn parent_basis_preserves_shear() {
 #[test]
 fn image_singular_alignment() {
     let package = image_package();
-    let assets = crate::effects::Assets::discover(Some("/nonexistent"));
+    let assets = crate::effects::Assets::new(None);
     let resources = super::ImageResources::new(&package, &assets);
     let mut scene = package.scene_json().unwrap();
     scene["objects"][0]["scale"] = json!("0 2 1");
     scene["objects"][1]["parent"] = json!(1);
     scene["objects"][1]["alignment"] = json!("topleft");
     scene["objects"][1]["angles"] = json!(format!("0 0 {}", std::f32::consts::FRAC_PI_4));
-    let layer = resources.load(&scene, 1).unwrap().layer;
+    let layer = resources.load(&scene, 1).unwrap().unwrap().layer;
     let layout = super::script::Layout::new(&layer, &scene, (100.0, 100.0), &Properties::new());
     assert_eq!(layout.size, [20.0, 20.0]);
     assert_eq!(layout.offset, [10.0, 10.0]);
     scene["objects"][0]["scale"] = json!("-3 2 1");
-    let reloaded = super::ImageResources::new(&package, &assets).load(&scene, 1).unwrap().layer;
+    let reloaded =
+        super::ImageResources::new(&package, &assets).load(&scene, 1).unwrap().unwrap().layer;
     let frames = super::script::frames(
         &scene,
         &[layout],
@@ -1870,8 +2054,7 @@ fn retains_hidden_emitter_source() {
         ("particles/source.json", particle),
     ]))
     .unwrap();
-    let model =
-        super::load_with(&pkg, &crate::effects::Assets::discover(Some("/nonexistent"))).unwrap();
+    let model = super::load_with(&pkg, &crate::effects::Assets::new(None)).unwrap();
     assert_eq!(model.layers.len(), 1);
     assert_eq!(model.layers[0].id, "38");
     assert!(!model.layers[0].visible);
@@ -1889,8 +2072,7 @@ fn child_inherits_root_sources() {
         ("particles/child.json", child),
     ]))
     .unwrap();
-    let model =
-        super::load_with(&pkg, &crate::effects::Assets::discover(Some("/nonexistent"))).unwrap();
+    let model = super::load_with(&pkg, &crate::effects::Assets::new(None)).unwrap();
     assert_eq!(model.layers.len(), 2);
     assert_eq!(model.layers[0].id, "38");
     assert_eq!(model.layers[1].id, "39");
@@ -1922,8 +2104,7 @@ fn ignores_child_sources() {
         ("particles/child.json", child),
     ]))
     .unwrap();
-    let model =
-        super::load_with(&pkg, &crate::effects::Assets::discover(Some("/nonexistent"))).unwrap();
+    let model = super::load_with(&pkg, &crate::effects::Assets::new(None)).unwrap();
     assert!(model.layers.is_empty());
     assert!(model.image_sources.is_empty());
     assert!(model.particles[0].system.children[0].image_dependencies.is_empty());
@@ -1933,8 +2114,7 @@ fn ignores_child_sources() {
 fn orthographic_mesh_admitted() {
     let scene = br#"{"camera":{"eye":"64 32 100","center":"64 32 0","up":"0 1 0"},"general":{"orthogonalprojection":{"width":256,"height":256},"nearz":2,"farz":200},"objects":[{"id":1,"model":"models/mesh.mdl","origin":"128 128 0"}]}"#;
     let package = mesh_package_scene(&json!([{"shader":"mesh"}]), scene);
-    let model = super::load_with(&package, &crate::effects::Assets::discover(Some("/nonexistent")))
-        .unwrap();
+    let model = super::load_with(&package, &crate::effects::Assets::new(None)).unwrap();
     assert!(model.skipped.is_empty(), "{:?}", model.skipped);
     assert_eq!(model.meshes.len(), 1);
     assert_eq!(model.projection, super::ProjectionMode::Orthographic);
@@ -1960,8 +2140,7 @@ fn old_puppet_constraints() {
         ("materials/samurai.json", br#"{"passes":[{"shader":"genericimage4","textures":["fallback"]}]}"#),
         ("materials/fallback.tex", &texture),
     ])).unwrap();
-    let model = super::load_with(&package, &crate::effects::Assets::discover(Some("/nonexistent")))
-        .unwrap();
+    let model = super::load_with(&package, &crate::effects::Assets::new(None)).unwrap();
     assert!(model.skipped.is_empty(), "{:?}", model.skipped);
 }
 
@@ -1974,7 +2153,10 @@ fn puppet_asset_catalog() {
         ("models/clock.mdl", bytes),
     ]))
     .unwrap();
-    let mesh = super::model_puppet(&package, "models/clock.json").unwrap().unwrap();
+    let mesh =
+        super::model_puppet(&package, "models/clock.json", crate::puppet::ik::DEFAULT_GRAVITY)
+            .unwrap()
+            .unwrap();
     let first = &mesh.animations[0];
     let second = &mesh.animations[1];
     let scene = json!({"objects":[{"id":182,"image":"models/clock.json","animationlayers":[
@@ -2003,7 +2185,10 @@ fn puppet_bone_transform_script() {
         ("models/clock.mdl", include_bytes!("fixtures/a02/clock-step.mdl")),
     ]))
     .unwrap();
-    let mesh = super::model_puppet(&package, "models/clock.json").unwrap().unwrap();
+    let mesh =
+        super::model_puppet(&package, "models/clock.json", crate::puppet::ik::DEFAULT_GRAVITY)
+            .unwrap()
+            .unwrap();
     let animation = &mesh.animations[0];
     let base = crate::puppet::palette(
         &mesh,
@@ -2102,7 +2287,7 @@ fn image_camera_model(scene: &Value, extra: &[(&str, &[u8])]) -> super::SceneMod
     ]);
     entries.extend_from_slice(extra);
     let package = crate::pkg::Package::parse(build_pkg(&entries)).unwrap();
-    super::load_with(&package, &crate::effects::Assets::discover(Some("/nonexistent"))).unwrap()
+    super::load_with(&package, &crate::effects::Assets::new(None)).unwrap()
 }
 
 #[test]
@@ -2187,10 +2372,14 @@ const DEPTH_COMPOSE_FILES: &[(&str, &[u8])] = &[
     ("materials/copy.json", br#"{"passes":[{"shader":"copy"}]}"#),
     ("shaders/copy.vert", b"attribute vec3 a_Position;\nvoid main(){gl_Position=vec4(a_Position,1.0);}"),
     ("shaders/copy.frag", b"uniform sampler2D g_Texture0;\nvoid main(){gl_FragColor=texSample2D(g_Texture0,vec2(0.5,0.5));}"),
+    (
+        "shaders/common_blending.h",
+        b"vec3 ApplyBlending(const int mode, in vec3 A, in vec3 B, in float opacity) { return mix(A, B, opacity); }\n",
+    ),
 ];
 
 #[test]
-fn depth_composite_reported() {
+fn depth_composite_added() {
     let grab = json!({"file":"effects/grab.json"});
     let copy = json!({"file":"effects/copy.json"});
     let hidden_grab = json!({"file":"effects/grab.json","visible":false});
@@ -2198,11 +2387,11 @@ fn depth_composite_reported() {
     let cases = [
         (json!([grab]), 0, true),
         (json!([copy]), 0, false),
-        (json!([copy, hidden_grab]), 0, false),
-        (json!([copy]), 6, true),
+        (json!([copy, hidden_grab]), 0, true),
+        (json!([copy]), 6, false),
         (json!([target]), 0, true),
     ];
-    for (effects, blend, reported) in cases {
+    for (effects, blend, composited) in cases {
         let mut scene: Value = serde_json::from_str(IMAGE_CAMERA_SCENE).unwrap();
         scene["objects"][0]["image"] = json!("models/compose.json");
         scene["objects"][0]["size"] = json!("10 10");
@@ -2211,13 +2400,56 @@ fn depth_composite_reported() {
         scene["objects"][0]["alpha"] =
             json!({"value":1.0,"script":"export function update(value){return value;}"});
         let model = image_camera_model(&scene, DEPTH_COMPOSE_FILES);
-        assert!(model.layers[0].compose_depth);
-        let found = model
-            .skipped
-            .iter()
-            .any(|reason| reason.ends_with("depth-tested effect composite unsupported"));
-        assert_eq!(found, reported, "{effects} {blend} {:?}", model.skipped);
+        let layer = &model.layers[0];
+        assert!(layer.compose_depth);
+        assert_eq!(layer.composite.is_some(), composited, "{effects} {blend}");
+        assert!(
+            !model.skipped.iter().any(|reason| reason.ends_with(super::DEPTH_COMPOSITE_GAP)),
+            "{effects} {blend} {:?}",
+            model.skipped
+        );
     }
+}
+
+#[test]
+fn scripted_tint_unbaked() {
+    let script = "export function update(value){return new Vec3(1,1,1);}";
+    let scene = json!({"objects":[{"id":1,"particle":"particles/tint.json",
+        "instanceoverride":{"colorn":{"value":"0 0 0","script":script}}}]});
+    let definition = json!({"emitter":[{"name":"boxrandom","instantaneous":1}],
+        "renderer":[{"name":"sprite"}],
+        "initializer":[{"name":"colorrandom","min":"255 255 255","max":"255 255 255"}]});
+    let (scene, definition) = (scene.to_string(), definition.to_string());
+    let package = crate::pkg::Package::parse(crate::tests::build_pkg(&[
+        ("scene.json", scene.as_bytes()),
+        ("particles/tint.json", definition.as_bytes()),
+    ]))
+    .unwrap();
+    let model = super::load_with(&package, &crate::effects::Assets::new(None)).unwrap();
+    let colors: Vec<_> = model.particles[0]
+        .system
+        .initializers
+        .iter()
+        .filter_map(|initializer| match initializer {
+            crate::particles::Initializer::Color { min, .. } => Some(*min),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(colors, [[255.0; 3]], "{:?}", model.skipped);
+}
+
+#[test]
+fn world_blend_screen() {
+    let mut scene: Value = serde_json::from_str(IMAGE_CAMERA_SCENE).unwrap();
+    scene["objects"][0]["image"] = json!("models/compose.json");
+    scene["objects"][0]["size"] = json!("10 10");
+    scene["objects"][0]["colorBlendMode"] = json!(6);
+    scene["objects"][0]["effects"] = json!([{"file":"effects/copy.json"}]);
+    let model = image_camera_model(&scene, DEPTH_COMPOSE_FILES);
+    let blend = model.layers[0].effects.last().unwrap();
+    assert_eq!(blend.name, "colorblend-screen");
+    assert!(blend.passes[0].binds.is_empty());
+    assert!(blend.passes[0].fragment.source.contains("gl_FragCoord"));
 }
 
 fn rule_puppet() -> super::Puppet {
@@ -2380,8 +2612,7 @@ fn worldspace_tilt_kept() {
         ("particles/root.json", definition.as_slice()),
     ]))
     .unwrap();
-    let model =
-        super::load_with(&pkg, &crate::effects::Assets::discover(Some("/nonexistent"))).unwrap();
+    let model = super::load_with(&pkg, &crate::effects::Assets::new(None)).unwrap();
     let system = &model.particles[0].system;
     assert!(system.spatial.is_none());
     assert!(system.world_matrix.is_some());
@@ -2417,8 +2648,7 @@ fn zero_scale_untilted() {
         ("particles/root.json", definition.as_slice()),
     ]))
     .unwrap();
-    let model =
-        super::load_with(&pkg, &crate::effects::Assets::discover(Some("/nonexistent"))).unwrap();
+    let model = super::load_with(&pkg, &crate::effects::Assets::new(None)).unwrap();
     let system = &model.particles[0].system;
     assert!(system.world_matrix.is_none());
     assert_eq!(system.scale3, [1.0; 3]);
@@ -2452,7 +2682,7 @@ fn unread_reflection_idle() {
         (b"uniform sampler2D g_Texture0;\nvoid main(){gl_FragColor=texture2D(g_Texture0,vec2(0.5,0.5));}", true),
     ] {
         let package = shaded_mesh_package(&passes, &serde_json::to_vec(&scene).unwrap(), fragment);
-        let assets = crate::effects::Assets::discover(Some("/nonexistent"));
+        let assets = crate::effects::Assets::new(None);
         let model = super::load_with(&package, &assets).unwrap();
         assert!(!model.meshes[0].reflected);
         assert_eq!(model.reflection, super::ReflectionUse { bound: true, sampled });
@@ -2469,7 +2699,7 @@ fn combo_gated_read() {
     for combo in [0, 1] {
         let passes = json!([{"shader":"mesh","blending":"normal","textures":["_rt_Reflection"],"combos":{"REFLECTION":combo}}]);
         let package = shaded_mesh_package(&passes, &serde_json::to_vec(&scene).unwrap(), fragment);
-        let assets = crate::effects::Assets::discover(Some("/nonexistent"));
+        let assets = crate::effects::Assets::new(None);
         let model = super::load_with(&package, &assets).unwrap();
         assert_eq!(model.reflection.sampled, combo == 1);
     }
@@ -2490,9 +2720,7 @@ fn reflection_membership() {
             scene["objects"][0]["reflected"] = value;
         }
         let package = mesh_package_scene(&passes, &serde_json::to_vec(&scene).unwrap());
-        let model =
-            super::load_with(&package, &crate::effects::Assets::discover(Some("/nonexistent")))
-                .unwrap();
+        let model = super::load_with(&package, &crate::effects::Assets::new(None)).unwrap();
         assert!(model.skipped.is_empty());
         assert_eq!(model.meshes[0].reflected, expected);
     }
@@ -2551,8 +2779,7 @@ fn keyframed_mesh_kept() {
     let scene = json!({"camera":{"eye":"0 0 -4","center":"0 0 0","up":"0 1 0"},"general":{"fov":60,"nearz":0.1,"farz":100},"objects":[{"id":1,"model":"models/mesh.mdl","origin":{"value":"0 0 0","animation":{"options":{"fps":10,"length":20,"mode":"single"},"c0":[{"frame":0,"value":0},{"frame":20,"value":1}]}}}]});
     let passes = json!([{"shader":"mesh","blending":"normal"}]);
     let package = mesh_package_scene(&passes, &serde_json::to_vec(&scene).unwrap());
-    let model = super::load_with(&package, &crate::effects::Assets::discover(Some("/nonexistent")))
-        .unwrap();
+    let model = super::load_with(&package, &crate::effects::Assets::new(None)).unwrap();
     assert!(model.scripts.is_none());
     assert!(!model.keyframes.is_empty());
     assert_eq!(model.meshes.len(), 1);
@@ -2565,8 +2792,7 @@ fn reflective_mesh_excluded() {
     let scene = json!({"camera":{"eye":"0 0 -4","center":"0 0 0","up":"0 1 0"},"general":{"fov":60,"nearz":0.1,"farz":100},"objects":[{"id":1,"name":"mesh","model":"models/mesh.mdl"}]});
     let fragment = b"uniform sampler2D g_Texture0;\nvoid main(){gl_FragColor=texture2D(g_Texture0,vec2(0.5,0.5));}";
     let package = shaded_mesh_package(&passes, &serde_json::to_vec(&scene).unwrap(), fragment);
-    let model = super::load_with(&package, &crate::effects::Assets::discover(Some("/nonexistent")))
-        .unwrap();
+    let model = super::load_with(&package, &crate::effects::Assets::new(None)).unwrap();
     assert!(model.skipped.is_empty(), "{:?}", model.skipped);
     assert!(!model.meshes[0].reflected);
     assert!(model.reflection.bound);
@@ -2600,8 +2826,7 @@ fn moving_material_demoted() {
         ("shaders/sample.frag", b"uniform sampler2D g_Texture0;\nvoid main(){gl_FragColor=texSample2D(g_Texture0,vec2(0.5,0.5));}"),
     ]))
     .unwrap();
-    let model = super::load_with(&package, &crate::effects::Assets::discover(Some("/nonexistent")))
-        .unwrap();
+    let model = super::load_with(&package, &crate::effects::Assets::new(None)).unwrap();
     assert!(!model.meshes[0].reflected);
     assert!(model.skipped.iter().any(|reason| reason.contains(super::REFLECTED_MOTION_GAP)));
 }
@@ -2610,10 +2835,7 @@ fn moving_material_demoted() {
 fn retained_model_budget() {
     let passes = json!([{"shader":"mesh","blending":"normal"}]);
     let package = mesh_package(&passes);
-    let resources = super::ImageResources::new(
-        &package,
-        &crate::effects::Assets::discover(Some("/nonexistent")),
-    );
+    let resources = super::ImageResources::new(&package, &crate::effects::Assets::new(None));
     let data = serde_json::from_value(json!({"shapes":[{"vertexBuffer":vec![0.0;24],"vertexFormat":["position","normal","uv"],"material":"materials/mesh.json"}]})).unwrap();
     resources.create_model(1, data).unwrap();
     let scene = json!({"general":{"orthogonalprojection":{"width":128,"height":128}},"objects":[{"id":1,"model":1}]});
@@ -2635,11 +2857,8 @@ fn retained_model_budget() {
 fn replacement_budget_rollback() {
     let package = image_package();
     let scene = package.scene_json().unwrap();
-    let resources = super::ImageResources::new(
-        &package,
-        &crate::effects::Assets::discover(Some("/nonexistent")),
-    );
-    let payload = resources.load(&scene, 0).unwrap().layer.texture.payload_bytes();
+    let resources = super::ImageResources::new(&package, &crate::effects::Assets::new(None));
+    let payload = resources.load(&scene, 0).unwrap().unwrap().layer.texture.payload_bytes();
     resources.reserve(super::MAX_SCENE_TEXTURE_BYTES).unwrap();
     resources.initialize(super::MAX_SCENE_TEXTURE_BYTES, &[(0, payload)]).unwrap();
     assert!(resources.replace(0, payload + 1).is_err());
@@ -2654,12 +2873,14 @@ fn replacement_budget_rollback() {
 #[test]
 fn pending_resource_budget() {
     let package = image_package();
-    let resources = super::ImageResources::new(
-        &package,
-        &crate::effects::Assets::discover(Some("/nonexistent")),
-    );
-    let payload =
-        resources.load(&package.scene_json().unwrap(), 0).unwrap().layer.texture.payload_bytes();
+    let resources = super::ImageResources::new(&package, &crate::effects::Assets::new(None));
+    let payload = resources
+        .load(&package.scene_json().unwrap(), 0)
+        .unwrap()
+        .unwrap()
+        .layer
+        .texture
+        .payload_bytes();
     assert!(resources.initialize(super::MAX_SCENE_TEXTURE_BYTES, &[]).is_err());
     assert_eq!(resources.payload_bytes(), payload);
     assert_eq!(resources.images.borrow()[&0], payload);
@@ -2687,11 +2908,8 @@ fn dynamic_text_admission() {
     let mut scene = json!({"general":{"orthogonalprojection":{"width":64,"height":64}},
         "objects":[{"id":1,"text":"A","font":"fonts/Probe.ttf","pointsize":8,"origin":"32 32 0"}]});
     let package = dynamic_text_package(&scene);
-    let resources = super::ImageResources::new(
-        &package,
-        &crate::effects::Assets::discover(Some("/nonexistent")),
-    );
-    let prepared = resources.load(&scene, 0).unwrap();
+    let resources = super::ImageResources::new(&package, &crate::effects::Assets::new(None));
+    let prepared = resources.load(&scene, 0).unwrap().unwrap();
     assert!(prepared.layer.is_text());
     assert!(prepared.layer.script_text.is_some());
     assert!(prepared.layer.texture.text_batch.is_some());
@@ -2719,9 +2937,7 @@ fn initial_text_retirement() {
         "objects":[{"id":1,"alpha":{"value":1,"script":
             "let layer; export function init(){layer=thisScene.createLayer({text:'A',font:'fonts/Probe.ttf',pointsize:8}); layer.text='AAAA';} export function update(value){if(engine.runtime>=1)thisScene.destroyLayer(layer);return value;}"}}]});
     let package = dynamic_text_package(&scene);
-    let mut model =
-        super::load_with(&package, &crate::effects::Assets::discover(Some("/nonexistent")))
-            .unwrap();
+    let mut model = super::load_with(&package, &crate::effects::Assets::new(None)).unwrap();
     assert!(model.skipped.is_empty());
     assert_eq!(model.layers.len(), 1);
     assert_eq!(model.layers[0].script_text.as_ref().unwrap().shown, "AAAA");
@@ -2740,11 +2956,8 @@ fn rejected_text_style() {
     let mut scene = json!({"general":{"orthogonalprojection":{"width":64,"height":64}},
         "objects":[{"id":1,"text":"A","font":"fonts/Probe.ttf","pointsize":8}]});
     let package = dynamic_text_package(&scene);
-    let resources = super::ImageResources::new(
-        &package,
-        &crate::effects::Assets::discover(Some("/nonexistent")),
-    );
-    let mut layer = resources.load(&scene, 0).unwrap().layer;
+    let resources = super::ImageResources::new(&package, &crate::effects::Assets::new(None));
+    let mut layer = resources.load(&scene, 0).unwrap().unwrap().layer;
     let text = layer.script_text.as_mut().unwrap();
     let before = text.render("A").unwrap().layout();
     let bounds = text.bounds;
@@ -2774,8 +2987,7 @@ fn mixed_text_budget() {
         "objects":[{"id":1,"text":{"value":"A","script":"export function update(value){return value;}"},"font":"fonts/Probe.ttf","pointsize":8},
         {"id":2,"text":"B","font":"fonts/Probe.ttf","pointsize":8}]});
     let package = dynamic_text_package(&scene);
-    let model = super::load_with(&package, &crate::effects::Assets::discover(Some("/nonexistent")))
-        .unwrap();
+    let model = super::load_with(&package, &crate::effects::Assets::new(None)).unwrap();
     let resources = model.scripts.as_ref().unwrap().image_resources().unwrap();
     let first = model.layers[0].texture.payload_bytes();
     let second = model.layers[1].texture.payload_bytes();
@@ -2795,12 +3007,9 @@ fn mixed_text_budget() {
 #[test]
 fn mixed_text_reservation() {
     let package = image_package();
-    let resources = super::ImageResources::new(
-        &package,
-        &crate::effects::Assets::discover(Some("/nonexistent")),
-    );
+    let resources = super::ImageResources::new(&package, &crate::effects::Assets::new(None));
     let source = package.scene_json().unwrap();
-    let payload = resources.load(&source, 0).unwrap().layer.texture.payload_bytes();
+    let payload = resources.load(&source, 0).unwrap().unwrap().layer.texture.payload_bytes();
     let revision = resources.revision();
     for media in [
         json!({"shape":"quad"}),
@@ -2829,13 +3038,13 @@ fn native_sprite_package() -> crate::pkg::Package {
 fn native_sprite_admission() {
     let package = native_sprite_package();
     let scene = package.scene_json().unwrap();
-    let assets = crate::effects::Assets::discover(Some("/nonexistent"));
+    let assets = crate::effects::Assets::new(None);
     let resources = super::ImageResources::new(&package, &assets);
-    let white = resources.load(&scene, 0).unwrap().layer;
+    let white = resources.load(&scene, 0).unwrap().unwrap().layer;
     assert!(white.material.is_none());
     assert!(white.texture.frames.is_empty());
     resources.release(0);
-    let image = resources.load(&scene, 2).unwrap().layer;
+    let image = resources.load(&scene, 2).unwrap().unwrap().layer;
     assert!(image.material.is_none());
     assert!(image.spritesheet);
     assert!(image.texture.pages.is_empty());
@@ -2874,9 +3083,7 @@ export function update(value){if(engine.runtime>=1 && phase===0){phase=1;thisLay
         .collect();
     files.push(("scene.json", text.as_bytes()));
     let package = crate::pkg::Package::parse(build_pkg(&files)).unwrap();
-    let mut model =
-        super::load_with(&package, &crate::effects::Assets::discover(Some("/nonexistent")))
-            .unwrap();
+    let mut model = super::load_with(&package, &crate::effects::Assets::new(None)).unwrap();
     let host = model.scripts.as_mut().unwrap();
     assert!(host.diagnostics.is_empty());
     assert_eq!(host.scene["objects"][0]["name"], "[[2,2000],true,2]");
@@ -2905,12 +3112,29 @@ fn dynamic_pages_rejected() {
         ("material.json", br#"{"passes":[{"shader":"genericimage2","combos":{"VERSION":2,"SPRITESHEET":1},"textures":["sprite"]}]}"#),
         ("sprite.tex", &texture),
     ])).unwrap();
-    let assets = crate::effects::Assets::discover(Some("/nonexistent"));
+    let assets = crate::effects::Assets::new(None);
     let resources = super::ImageResources::new(&package, &assets);
     let before = (resources.bytes.get(), resources.revision());
     assert!(resources.load(&package.scene_json().unwrap(), 0).is_err());
     assert_eq!((resources.bytes.get(), resources.revision()), before);
     assert!(resources.images.borrow().is_empty());
+}
+
+#[test]
+fn spatial_attachment_scales() {
+    let objects = [
+        json!({"id":756,"origin":"1 2 3","scale":"0.01 0.01 0.01"}),
+        json!({"id":765,"parent":756,"attachment":"Center","origin":"0 0 1","scale":"0.5 0.5 0.5"}),
+    ];
+    let by_id = objects.iter().map(|object| (object["id"].to_string(), object)).collect();
+    let mut attachments = super::Attachments::new();
+    let bone = crate::matrix::model_matrix([0.0; 3], [100.0; 3], [0.0; 3]);
+    attachments.insert(("756", "Center"), crate::puppet::AttachmentPose::spatial(bone));
+    let glow = resolve_transform(&objects[1], &by_id, &Properties::new(), None, &attachments);
+    let world = glow.spatial.expect("spatial attachment");
+    assert!((glow.scale.0 - 0.5).abs() < 1e-5, "{:?}", glow.scale);
+    assert!((glow.depth_scale - 0.5).abs() < 1e-5, "{}", glow.depth_scale);
+    assert!((world[14] - 4.0).abs() < 1e-5, "{world:?}");
 }
 
 #[test]
@@ -2930,7 +3154,7 @@ fn attachment_moves_descendants() {
         text: false,
         hidden_without_fx: false,
         puppet: false,
-        fullscreen: false,
+        fullscreen: None,
     };
     let props = Properties::new();
     for (x, expected) in [(5.0, 120.0), (15.0, 130.0)] {
@@ -2940,6 +3164,7 @@ fn attachment_moves_descendants() {
             crate::puppet::AttachmentPose {
                 affine: crate::affine::Affine::new([x, 0.0], [1.0, 1.0], 0.0),
                 depth: 7.0,
+                spatial: None,
             },
         );
         let child = resolve_transform(&objects[2], &by_id, &props, None, &attachments);
@@ -3018,7 +3243,7 @@ fn spatial_geometry() {
             text: false,
             hidden_without_fx: false,
             puppet: false,
-            fullscreen: false,
+            fullscreen: None,
         };
         let frames = super::script::frames(
             &scene,
@@ -3053,7 +3278,7 @@ fn parented_spatial_scope() {
         text: false,
         hidden_without_fx: false,
         puppet: false,
-        fullscreen: false,
+        fullscreen: None,
     };
     let frames = super::script::frames(
         &scene,
@@ -3073,7 +3298,7 @@ fn vacant_dynamic_object() {
     let bytes = scene.to_string();
     let package =
         crate::pkg::Package::parse(build_pkg(&[("scene.json", bytes.as_bytes())])).unwrap();
-    let model = super::load_with(&package, &crate::effects::Assets::discover(Some(""))).unwrap();
+    let model = super::load_with(&package, &crate::effects::Assets::new(None)).unwrap();
     assert!(model.layers.is_empty());
     assert!(model.meshes.is_empty());
     assert!(model.particles.is_empty());
@@ -3085,7 +3310,7 @@ fn vacant_dynamic_object() {
         text: false,
         hidden_without_fx: false,
         puppet: false,
-        fullscreen: false,
+        fullscreen: None,
     };
     let frames = super::script::frames(
         &scene,
@@ -3116,7 +3341,7 @@ fn authored_animation_visibility() {
 
 #[test]
 fn mesh_ready_rules() {
-    let assets = crate::effects::Assets::discover(Some("/nonexistent"));
+    let assets = crate::effects::Assets::new(None);
     let mut model = super::load_with(&image_package(), &assets).unwrap();
     let layer = &mut model.layers[0];
     assert!(layer.orthographic_mesh_ready());
@@ -3130,7 +3355,7 @@ fn mesh_ready_rules() {
 #[test]
 fn streamed_sprite_texture() {
     use crate::tex::stream::{pack, tests};
-    let sprite = pack(&tests::sprite(&tests::FRAMES, true), 0).unwrap().unwrap();
+    let sprite = pack(&tests::sprite(&tests::FRAMES, true), 0, None).unwrap().unwrap();
     let packed: usize = sprite.cells.iter().map(crate::tex::stream::Cell::packed_bytes).sum();
     let texture = super::streamed_texture(sprite).unwrap();
     assert_eq!((texture.width, texture.height), (2, 2));
@@ -3140,6 +3365,25 @@ fn streamed_sprite_texture() {
     assert_eq!(frames.iter().map(|frame| frame.image).collect::<Vec<_>>(), [0, 1, 2, 3]);
     assert!(frames.iter().all(|frame| frame.uv == [0.0, 0.0, 1.0, 1.0] && frame.time == 0.04));
     assert_eq!(texture.payload_bytes(), texture.pixels.bytes() + packed);
+}
+
+#[test]
+fn streamed_block_sheets() {
+    use crate::tex::stream::{pack, tests};
+    let sprite = pack(&tests::block_sheets(true), 0, None).unwrap().unwrap();
+    let texture = super::streamed_texture(sprite).unwrap();
+    assert_eq!((texture.width, texture.height, texture.img_width), (8, 8, 4));
+    assert_eq!(texture.pixels.format, crate::tex::PixelFormat::Bc3);
+    let frames = texture.atlas_frames().unwrap();
+    assert_eq!(
+        frames.iter().map(|frame| frame.image).collect::<Vec<_>>(),
+        [0, 0, 0, 0, 1, 1, 1, 1]
+    );
+    let quarters =
+        [[0.0, 0.0, 0.5, 0.5], [0.5, 0.0, 0.5, 0.5], [0.0, 0.5, 0.5, 0.5], [0.5, 0.5, 0.5, 0.5]];
+    for (frame, uv) in frames.iter().zip(quarters.iter().cycle()) {
+        assert_eq!(frame.uv, *uv);
+    }
 }
 
 pub(crate) fn packaged_video(
@@ -3164,7 +3408,7 @@ pub(crate) fn packaged_video(
 }
 
 fn clip_texture(pkg: &crate::pkg::Package) -> super::Texture {
-    let assets = crate::effects::Assets::discover(Some("/nonexistent"));
+    let assets = crate::effects::Assets::new(None);
     super::load_texture_from(pkg, &assets, &["materials/clip.tex".into()], &[]).unwrap()
 }
 
@@ -3269,8 +3513,10 @@ fn texture_variant_follows_property() {
         false,
     );
     for (value, expected) in [(0.0, None), (1.0, Some(2)), (2.0, Some(1))] {
-        let assets = crate::effects::Assets::discover(Some("/nonexistent"))
-            .with_properties(std::collections::BTreeMap::from([("tunic".into(), vec![value])]));
+        let assets =
+            crate::effects::Assets::new(None).with_properties(std::collections::BTreeMap::from([
+                ("tunic".into(), vec![value].into()),
+            ]));
         assert_eq!(super::texture_variant(&bytes, &assets), expected);
         assert!(assets.property_dependencies().unwrap().contains("tunic"));
     }
@@ -3278,8 +3524,8 @@ fn texture_variant_follows_property() {
         &[(1, r#"{"condition":{"condition":"1","name":"tunic"}}"#, [1, 1, 2, 2])],
         false,
     );
-    let assets = crate::effects::Assets::discover(Some("/nonexistent"))
-        .with_properties(std::collections::BTreeMap::from([("tunic".into(), vec![1.0])]));
+    let assets = crate::effects::Assets::new(None)
+        .with_properties(std::collections::BTreeMap::from([("tunic".into(), vec![1.0].into())]));
     assert_eq!(super::texture_variant(&patch, &assets), None);
 }
 
@@ -3308,7 +3554,7 @@ fn mount_depths() {
 
 #[test]
 fn mesh_perspective_flag() {
-    let props = crate::model::Properties::from([("deep".into(), vec![0.0])]);
+    let props = crate::model::Properties::from([("deep".into(), vec![0.0].into())]);
     for (object, perspective) in [
         (json!({"perspective": true}), true),
         (json!({"perspective": {"user": "deep", "value": true}}), false),
@@ -3329,9 +3575,7 @@ fn perspective_fov_default() {
         let scene = json!({"general": general, "objects": [{"id": 1, "model": "models/mesh.mdl"}]});
         let package =
             mesh_package_scene(&json!([{"shader": "mesh"}]), scene.to_string().as_bytes());
-        let model =
-            super::load_with(&package, &crate::effects::Assets::discover(Some("/nonexistent")))
-                .unwrap();
+        let model = super::load_with(&package, &crate::effects::Assets::new(None)).unwrap();
         assert_eq!(model.perspective_fov, fov, "{general}");
     }
 }
@@ -3343,8 +3587,7 @@ fn camera_object_drives_camera() {
         "objects":[{"id":1,"model":"models/mesh.mdl"},
             {"id":2,"camera":"default","origin":"1 2 3","angles":"0 0 0","fov":30.0}]});
     let package = mesh_package_scene(&json!([{"shader":"mesh"}]), scene.to_string().as_bytes());
-    let model = super::load_with(&package, &crate::effects::Assets::discover(Some("/nonexistent")))
-        .unwrap();
+    let model = super::load_with(&package, &crate::effects::Assets::new(None)).unwrap();
     let camera = model.camera.unwrap();
     assert_eq!(camera.eye, [1.0, 2.0, 3.0]);
     assert_eq!(camera.center, [1.0, 2.0, 2.0]);
@@ -3360,7 +3603,7 @@ fn deferred_hidden_layers() {
         "objects":[{"id":1,"name":"hidden","model":"models/mesh.mdl","visible":false},
             {"id":2,"model":"models/mesh.mdl","origin":{"value":"0 0 0","script":script}}]});
     let package = mesh_package_scene(&json!([{"shader":"mesh"}]), scene.to_string().as_bytes());
-    let assets = crate::effects::Assets::discover(Some("/nonexistent"));
+    let assets = crate::effects::Assets::new(None);
     for (defer_hidden, meshes) in [(false, 2), (true, 1)] {
         let pass = super::LoadPass { defer_hidden, ..super::LoadPass::default() };
         let model =
@@ -3414,7 +3657,7 @@ fn png_tex(payload: &[u8], edge: i32) -> Vec<u8> {
 }
 
 fn budget_model(hidden: &[u8]) -> super::SceneModel {
-    let assets = crate::effects::Assets::discover(Some("/nonexistent"));
+    let assets = crate::effects::Assets::new(None);
     let pass = super::LoadPass { texture_budget: 150, ..super::LoadPass::default() };
     super::load_with_project(&three_images(hidden), &assets, &Value::Null, None, None, pass)
         .unwrap()
@@ -3481,9 +3724,7 @@ fn mesh_skin_selects_material() {
         let files: Vec<(&str, &[u8])> =
             entries.iter().map(|(path, bytes)| (*path, bytes.as_slice())).collect();
         let package = crate::pkg::Package::parse(build_pkg(&files)).unwrap();
-        let model =
-            super::load_with(&package, &crate::effects::Assets::discover(Some("/nonexistent")))
-                .unwrap();
+        let model = super::load_with(&package, &crate::effects::Assets::new(None)).unwrap();
         let shader = model.meshes.first().map(|mesh| mesh.materials[0].pass.name.as_str());
         assert_eq!(shader, expected, "{:?}", model.skipped);
     }
@@ -3494,8 +3735,7 @@ fn degenerate_static_mesh_reported() {
     let passes = json!([{"shader":"mesh","cullmode":"nocull","blending":"normal"}]);
     let scene = br#"{"camera":{"eye":"0 0 -4","center":"0 0 0","up":"0 1 0"},"general":{"fov":60,"nearz":0.1,"farz":100},"objects":[{"id":1,"name":"flat","model":"models/mesh.mdl","scale":"0 0 0"}]}"#;
     let package = mesh_package_scene(&passes, scene);
-    let model = super::load_with(&package, &crate::effects::Assets::discover(Some("/nonexistent")))
-        .unwrap();
+    let model = super::load_with(&package, &crate::effects::Assets::new(None)).unwrap();
     assert!(model.meshes.is_empty());
     assert_eq!(model.skipped, ["flat: degenerate mesh pose unsupported"]);
 }
@@ -3515,7 +3755,7 @@ fn camera_frames_skip_puppets() {
             text: false,
             hidden_without_fx: false,
             puppet,
-            fullscreen: false,
+            fullscreen: None,
         };
         let frames = super::script::frames(
             &scene,
@@ -3549,8 +3789,7 @@ fn camera_puppets_stay_flat() {
         ("materials/image.tex", texture.as_slice()),
     ]))
     .unwrap();
-    let model = super::load_with(&package, &crate::effects::Assets::discover(Some("/nonexistent")))
-        .unwrap();
+    let model = super::load_with(&package, &crate::effects::Assets::new(None)).unwrap();
     let layer = model.layers.iter().find(|layer| layer.id == "1").unwrap();
     assert!(layer.puppet.is_some());
     assert!(layer.geometry.unwrap().spatial.is_none());
@@ -3587,7 +3826,7 @@ fn hidden_puppet_blend() {
             ),
         ]))
         .unwrap();
-        let assets = crate::effects::Assets::discover(Some("/nonexistent"));
+        let assets = crate::effects::Assets::new(None);
         let model = super::load_with(&package, &assets).unwrap();
         let layer = model.layers.iter().find(|layer| layer.id == "1").unwrap();
         assert_eq!(layer.effects.last().unwrap().name, name);
@@ -3613,7 +3852,7 @@ fn compose_blend_chain() {
             ),
         ]))
         .unwrap();
-        let assets = crate::effects::Assets::discover(Some("/nonexistent"));
+        let assets = crate::effects::Assets::new(None);
         let model = super::load_with(&package, &assets).unwrap();
         let names: Vec<_> = model
             .layers
@@ -3622,6 +3861,33 @@ fn compose_blend_chain() {
             .collect();
         let want: &[&str] = if kept { &[crate::effects::COLOR_BLEND_EFFECT] } else { &[] };
         assert_eq!(names, want, "{mode} {:?}", model.skipped);
+    }
+}
+
+#[test]
+fn hidden_passthrough_dropped() {
+    for mode in [0, 9, 31] {
+        let scene = json!({"objects":[{"id":1,"image":"models/util/composelayer.json",
+            "size":"64 64","colorBlendMode":mode,
+            "effects":[{"file":"effects/tint.json","visible":false}]}]})
+        .to_string();
+        let package = crate::pkg::Package::parse(build_pkg(&[
+            ("scene.json", scene.as_bytes()),
+            (
+                "models/util/composelayer.json",
+                br#"{"material":"materials/compose.json","passthrough":true}"#,
+            ),
+            ("materials/compose.json", br#"{"passes":[{"shader":"composelayer"}]}"#),
+            ("effects/tint.json", br#"{"passes":[{"material":"materials/compose.json"}]}"#),
+            (
+                "shaders/common_blending.h",
+                b"vec3 ApplyBlending(const int mode, in vec3 A, in vec3 B, in float opacity) { return mix(A, B, opacity); }",
+            ),
+        ]))
+        .unwrap();
+        let assets = crate::effects::Assets::new(None);
+        let model = super::load_with(&package, &assets).unwrap();
+        assert!(model.layers.is_empty(), "{mode} {:?}", model.skipped);
     }
 }
 
@@ -3663,7 +3929,7 @@ fn additive_skips_chain() {
             ("shaders/lit.frag", b"void main() { gl_FragColor = vec4(1.0); }\n"),
         ]))
         .unwrap();
-        let assets = crate::effects::Assets::discover(Some("/nonexistent"));
+        let assets = crate::effects::Assets::new(None);
         let model = super::load_with(&package, &assets).unwrap();
         let layer = model.layers.iter().find(|layer| layer.id == "1").unwrap();
         assert!(layer.effects.is_empty(), "{image} {:?}", model.skipped);
@@ -3678,7 +3944,7 @@ fn folded_texture_shared() {
     let texture = build_tex("TEXB0001", 0, 0, &[255; 64], false, None);
     let package =
         crate::pkg::Package::parse(build_pkg(&[("materials/Foo.tex", &texture)])).unwrap();
-    let assets = crate::effects::Assets::discover(Some("/nonexistent")).with_texture_cache();
+    let assets = crate::effects::Assets::new(None).with_load_cache();
     let exact = super::load_texture_or_asset(&package, &assets, "Foo").unwrap();
     let folded = super::load_texture_or_asset(&package, &assets, "foo").unwrap();
     assert!(std::sync::Arc::ptr_eq(&exact.pixels, &folded.pixels));
@@ -3700,7 +3966,7 @@ fn texture_names_keep_suffix() {
 
 #[test]
 fn suffixed_texture_loads() {
-    let assets = crate::effects::Assets::discover(Some("/nonexistent"));
+    let assets = crate::effects::Assets::new(None);
     let texture = build_tex("TEXB0001", 0, 0, &[255; 64], false, None);
     let package = crate::pkg::Package::parse(build_pkg(&[
         ("scene.json", br#"{"objects":[{"id":1,"image":"models/a.json","size":"4 4"}]}"#),
@@ -3716,7 +3982,7 @@ fn suffixed_texture_loads() {
 
 #[test]
 fn absent_texture_named_missing() {
-    let assets = crate::effects::Assets::discover(Some("/nonexistent"));
+    let assets = crate::effects::Assets::new(None);
     let package = crate::pkg::Package::parse(build_pkg(&[
         ("scene.json", br#"{"objects":[{"id":1,"image":"models/a.json","size":"4 4"}]}"#),
         ("models/a.json", br#"{"material":"materials/a.json"}"#),
@@ -3733,7 +3999,7 @@ fn reservation_overrun_static() {
     let source = scene.to_string();
     let package =
         crate::pkg::Package::parse(build_pkg(&[("scene.json", source.as_bytes())])).unwrap();
-    let assets = crate::effects::Assets::discover(Some("/nonexistent"));
+    let assets = crate::effects::Assets::new(None);
     let scripted = super::load_with(&package, &assets).unwrap();
     assert!(scripted.scripts.is_some());
     RESERVATION_FAULT.set(true);
@@ -3751,4 +4017,113 @@ pub(super) fn reservation_fault() -> anyhow::Result<()> {
         anyhow::bail!("injected reservation overrun");
     }
     Ok(())
+}
+
+#[test]
+fn fixed_canvas_matches_load() {
+    let root = tempfile::tempdir().unwrap();
+    let project = json!({"general":{"properties":{"side":{"type":"slider","value":700}}}});
+    std::fs::write(root.path().join("project.json"), project.to_string()).unwrap();
+    let overrides = Properties::from([("side".into(), vec![900.0, 450.0].into())]);
+    let camera = json!({"eye":"0 0 1","center":"0 0 0","up":"0 1 0"});
+    for (projection, camera, fixed) in [
+        (json!({"width":3840,"height":2160}), Value::Null, true),
+        (json!({"width":{"user":"side","value":500},"height":450}), Value::Null, true),
+        (json!({"auto":true}), Value::Null, true),
+        (Value::Null, Value::Null, true),
+        (Value::Null, camera, false),
+    ] {
+        let scene = json!({
+            "camera":camera,
+            "general":{"orthogonalprojection":projection},
+            "objects":[{"id":1,"image":"models/image.json","origin":"32 32 0",
+                "size":{"user":"side","value":"640 320"}}],
+        })
+        .to_string();
+        let pkg =
+            crate::pkg::Package::parse(build_pkg(&[("scene.json", scene.as_bytes())])).unwrap();
+        let model = super::load_from_dir_with(&pkg, root.path(), &overrides).unwrap();
+        let canvas = super::fixed_canvas(&pkg, root.path(), &overrides).unwrap();
+        assert_eq!(canvas, fixed.then_some(model.canvas), "{projection}");
+        let media = canvas.map_or(paper_control::MediaSize::Perspective, |(width, height)| {
+            paper_control::MediaSize::Canvas([width as u32, height as u32])
+        });
+        assert_eq!(model.media(), media, "{projection}");
+    }
+}
+
+#[test]
+fn animated_config_roundtrip() {
+    let script = r"
+export function init() {
+    const config = thisScene.getInitialLayerConfig(thisScene.getLayer('ship'));
+    const origin = new Vec3(config.origin.value);
+    config.origin.value = origin.copy().add(new Vec3(10, 0, 0));
+    const clone = thisScene.createLayer(config);
+    thisLayer.name = JSON.stringify([typeof config.alpha, config.size, clone.origin.x, clone.alpha]);
+}";
+    let keys = json!([{"frame":0,"value":0},{"frame":30,"value":1}]);
+    let options = json!({"fps":15,"length":30,"mode":"single","startpaused":true});
+    let scene = json!({"general":{"orthogonalprojection":{"width":64,"height":64}},"objects":[
+        {"id":1,"name":"ship","image":"models/white.json","size":"10 10",
+            "origin":{"value":"100 200 0","animation":{"relative":true,"options":options,"c0":keys,"c1":[],"c2":[]}},
+            "alpha":{"value":1,"animation":{"options":{"fps":15,"length":30,"mode":"single","parent":{"key":"origin"}},"c0":keys}}},
+        {"id":2,"alpha":{"value":1,"script":script}}]})
+    .to_string();
+    let package = crate::pkg::Package::parse(build_pkg(&[
+        ("scene.json", scene.as_bytes()),
+        ("models/white.json", br#"{"material":"materials/white.json"}"#),
+        ("materials/white.json", br#"{"passes":[{"shader":"flat"}]}"#),
+    ]))
+    .unwrap();
+    let model = super::load_with(&package, &crate::effects::Assets::new(None)).unwrap();
+    let host = model.scripts.as_ref().unwrap();
+    assert!(host.diagnostics.is_empty(), "{:?}", host.diagnostics);
+    assert_eq!(host.scene["objects"][1]["name"], r#"["object","10 10",110,0]"#);
+}
+
+#[test]
+fn combo_condition_visibility() {
+    let project = json!({"general":{"properties":{"animationtype":{"type":"combo","value":"animationswing",
+        "options":[{"value":"animationswing"},{"value":"animationnoswing"},{"value":"noanimation"}]}}}});
+    let layer = |condition: &str| json!({"visible":{"user":{"condition":condition,"name":"animationtype"},"value":true}});
+    let layers = [layer("animationswing"), layer("animationnoswing"), layer("noanimation")];
+    let mut props = crate::effects::parse_properties(&project);
+    let shown = |props: &Properties| {
+        layers.iter().map(|layer| super::visible_chain(&[layer], props)).collect::<Vec<_>>()
+    };
+    assert_eq!(shown(&props), [true, false, false]);
+    let picked = json!({"animationtype":"noanimation"});
+    props.extend(crate::effects::parse_property_overrides(picked.as_object().unwrap()));
+    assert_eq!(shown(&props), [false, false, true]);
+}
+
+#[test]
+fn material_scripts_load() {
+    let passes = json!([{"shader":"mesh","constantshadervalues":{"tint":{"value":"1 0 0",
+        "script":"export function update(){return new Vec3(0,1,0);}"}}}]);
+    let scene = br#"{"general":{"orthogonalprojection":{"width":64,"height":64}},"objects":[{"id":1,"model":"models/mesh.mdl"}]}"#;
+    let fragment = b"uniform vec3 g_Tint; // {\"material\":\"tint\"}\nvoid main(){gl_FragColor=vec4(g_Tint,1.0);}";
+    let package = shaded_mesh_package(&passes, scene, fragment);
+    let mut model = super::load_with(&package, &crate::effects::Assets::new(None)).unwrap();
+    assert!(model.skipped.is_empty(), "{:?}", model.skipped);
+    let host = model.scripts.as_mut().expect("material script host");
+    assert!(host.diagnostics.is_empty(), "{:?}", host.diagnostics);
+    assert_eq!(host.bindings, 1);
+    host.tick(0.0625, 0.0625, [0.5; 2]).unwrap();
+    let meta = crate::effects::PassMeta::of(&model.meshes[0].materials[0].pass);
+    let values = meta.object_values(&host.scene["objects"][0], &host.properties);
+    assert_eq!(values["g_Tint"], [0.0, 1.0, 0.0]);
+}
+
+#[test]
+fn fallback_checker_texels() {
+    let texture = super::fallback_texture();
+    assert_eq!((texture.width, texture.img_width, texture.nearest), (6, 6, true));
+    let rgba = texture.pixels.base_rgba().unwrap();
+    let texel = |x: usize, y: usize| rgba[(y * 6 + x) * 4..(y * 6 + x + 1) * 4].to_vec();
+    assert_eq!(texel(0, 0), [0, 0, 0, 255]);
+    assert_eq!(texel(1, 0), [255, 255, 0, 255]);
+    assert_eq!(texel(4, 5), [255, 255, 0, 255]);
+    assert_eq!(texel(5, 5), [0, 0, 0, 255]);
 }

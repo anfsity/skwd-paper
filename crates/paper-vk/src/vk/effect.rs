@@ -20,6 +20,7 @@ const MESH_NORMAL_OFFSET: u32 = std::mem::size_of::<[f32; 3]>() as u32;
 const MESH_UV_OFFSET: u32 = std::mem::size_of::<[f32; 6]>() as u32;
 const MESH_TANGENT_UV_OFFSET: u32 = std::mem::size_of::<[f32; 10]>() as u32;
 const MESH_POSITION: &str = "a_Position";
+const PROGRAM_SOURCE_SEPARATOR: &str = "\0";
 const MESH_ATTRIBUTES: [(&str, &str, vk::Format, u32); 3] = [
     (MESH_POSITION, "vec3", vk::Format::R32G32B32_SFLOAT, 0),
     ("a_Normal", "vec3", vk::Format::R32G32B32_SFLOAT, MESH_NORMAL_OFFSET),
@@ -167,17 +168,45 @@ pub(crate) fn viewport(extent: vk::Extent2D, d3d_clip: bool) -> vk::Viewport {
     vk::Viewport { x: 0.0, y, width: extent.width as f32, height, min_depth: 0.0, max_depth: 1.0 }
 }
 
+pub(super) struct Program {
+    device: std::sync::Arc<ash::Device>,
+    pipeline: vk::Pipeline,
+    single_sample: vk::Pipeline,
+    layout: vk::PipelineLayout,
+    set_layout: vk::DescriptorSetLayout,
+    hlsl: bool,
+}
+
+impl Drop for Program {
+    fn drop(&mut self) {
+        unsafe {
+            self.device.destroy_pipeline(self.pipeline, None);
+            self.device.destroy_pipeline(self.single_sample, None);
+            self.device.destroy_pipeline_layout(self.layout, None);
+            self.device.destroy_descriptor_set_layout(self.set_layout, None);
+        }
+    }
+}
+
+#[derive(PartialEq)]
+pub(super) struct ProgramKey {
+    label: String,
+    sources: String,
+    kind: PipelineKind,
+    passes: [vk::RenderPass; 2],
+    depth_only: bool,
+}
+
 pub struct EffectPipeline {
     device: Option<std::sync::Arc<ash::Device>>,
     pub(crate) pipeline: vk::Pipeline,
     pub(super) single_sample: vk::Pipeline,
     pub(super) depth_pass: bool,
     pub(crate) layout: vk::PipelineLayout,
-    set_layout: vk::DescriptorSetLayout,
+    program: Option<std::sync::Arc<Program>>,
     pub(crate) set: vk::DescriptorSet,
     pool: vk::DescriptorPool,
-    ubo: vk::Buffer,
-    ubo_memory: vk::DeviceMemory,
+    ubo: Option<super::ubo::UboLease>,
     pub(super) ubo_mapped: *mut u8,
     pub(super) ubo_size: usize,
     pub sampler_count: u32,
@@ -198,6 +227,24 @@ fn hlsl_skipped(label: &str) -> bool {
     .any(|needle| label.contains(needle.as_str()))
 }
 
+fn hlsl_eligible(label: &str) -> bool {
+    paper_scene::hlsl::available() && !hlsl_skipped(label)
+}
+
+fn compile_hlsl(pair: &HlslPair, label: &str) -> Result<(Vec<u32>, Vec<u32>)> {
+    let vertex = paper_scene::hlsl::compile(&pair.vertex, Stage::Vertex, label)?;
+    let fragment = paper_scene::hlsl::compile(&pair.fragment, Stage::Fragment, label)?;
+    Ok((vertex, fragment))
+}
+
+pub fn hlsl_qualified(pass: &paper_scene::effects::EffectPass) -> bool {
+    d3d_clip_enabled()
+        && pass
+            .hlsl
+            .as_ref()
+            .is_some_and(|pair| hlsl_eligible(&pass.name) && compile_hlsl(pair, &pass.name).is_ok())
+}
+
 struct CompiledStages {
     vertex: Vec<u32>,
     geometry: Option<Vec<u32>>,
@@ -214,15 +261,9 @@ fn compile_stages(
 ) -> Result<CompiledStages> {
     if let Some(pair) = hlsl
         && geometry.is_none()
-        && paper_scene::hlsl::available()
-        && !hlsl_skipped(label)
+        && hlsl_eligible(label)
     {
-        let compiled =
-            paper_scene::hlsl::compile(&pair.vertex, Stage::Vertex, label).and_then(|vert| {
-                paper_scene::hlsl::compile(&pair.fragment, Stage::Fragment, label)
-                    .map(|frag| (vert, frag))
-            });
-        match compiled {
+        match compile_hlsl(pair, label) {
             Ok((vertex, fragment)) => {
                 return Ok(CompiledStages { vertex, geometry: None, fragment, hlsl: true });
             }
@@ -274,6 +315,7 @@ pub struct EffectPipelineSpec {
 pub struct ScenePresent {
     pub blend: crate::vk::SceneBlend,
     pub depth_test: bool,
+    pub depth_write: bool,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -312,7 +354,7 @@ impl EffectPipelineSpec {
             format,
             samples: vk::SampleCountFlags::TYPE_1,
             blend,
-            scene: scene.map(|blend| ScenePresent { blend, depth_test: false }),
+            scene: scene.map(|blend| ScenePresent { blend, depth_test: false, depth_write: false }),
             geometry: EffectGeometry::Quad,
             depth: EffectDepth::default(),
             coordinates: EffectCoordinates::Canvas,
@@ -338,6 +380,19 @@ struct PipelineSources<'a> {
     geometry: Option<&'a Translated>,
     fragment: &'a Translated,
     hlsl: Option<&'a HlslPair>,
+}
+
+impl PipelineSources<'_> {
+    fn text(&self) -> String {
+        let hlsl = self.hlsl.map(|pair| [pair.vertex.as_str(), pair.fragment.as_str()]);
+        [Some(self.vertex.source.as_str()), self.geometry.map(|stage| stage.source.as_str())]
+            .into_iter()
+            .chain([Some(self.fragment.source.as_str())])
+            .chain(hlsl.into_iter().flatten().map(Some))
+            .map(|text| text.unwrap_or_default())
+            .collect::<Vec<_>>()
+            .join(PROGRAM_SOURCE_SEPARATOR)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -587,6 +642,7 @@ impl Renderer {
                 samples: self.scene_sample_count(),
                 depth: EffectDepth {
                     test: spec.depth.test || present.depth_test,
+                    write: spec.depth.write || present.depth_write,
                     order: super::DepthOrder::Greater,
                     ..spec.depth
                 },
@@ -711,51 +767,18 @@ impl Renderer {
             PassTarget::Color(pass) => (pass, false),
             PassTarget::Depth(pass) => (pass, true),
         };
-        let PipelineSources { vertex, geometry, fragment, hlsl } = sources;
         self.ensure_scene_pipelines()?;
-        let shaders_started = std::time::Instant::now();
-        let CompiledStages { vertex: vert_words, geometry: geom_words, fragment: frag_words, hlsl } =
-            compile_stages(vertex, geometry, fragment, hlsl, label)?;
-        let shaders_ms = shaders_started.elapsed().as_secs_f64() * 1000.0;
-        let (sampler_count, ubo_size) = effect_caps(vertex, fragment)?;
-        let mut output = EffectPipeline {
-            device: Some(self.resource_device()),
-            pipeline: vk::Pipeline::null(),
-            single_sample: vk::Pipeline::null(),
-            depth_pass: !depth_only
-                && self.scene_config.depth.is_none()
-                && matches!(kind, PipelineKind::Effect(spec) if spec.depth.test || spec.depth.write),
-            layout: vk::PipelineLayout::null(),
-            set_layout: vk::DescriptorSetLayout::null(),
-            set: vk::DescriptorSet::null(),
-            pool: vk::DescriptorPool::null(),
-            ubo: vk::Buffer::null(),
-            ubo_memory: vk::DeviceMemory::null(),
-            ubo_mapped: std::ptr::null_mut(),
-            ubo_size,
-            sampler_count,
-            comparison_samplers: vertex
-                .samplers
-                .iter()
-                .chain(&fragment.samplers)
-                .filter(|sampler| sampler.comparison)
-                .fold(0, |mask, sampler| mask | (1 << sampler.index)),
-            hlsl,
-            coordinates: match kind {
-                PipelineKind::Effect(spec) => spec.coordinates,
-                PipelineKind::Particles(..) => EffectCoordinates::Canvas,
-            },
-            scene: None,
-        };
-        #[cfg(test)]
-        LIVE_PIPELINES.set(LIVE_PIPELINES.get() + 1);
+        let (sampler_count, ubo_size) = effect_caps(sources.vertex, sources.fragment)?;
+        let depth_pass = !depth_only
+            && self.scene_config.depth.is_none()
+            && matches!(kind, PipelineKind::Effect(spec) if spec.depth.test || spec.depth.write);
         let single_pass = match kind {
             PipelineKind::Effect(spec)
                 if !depth_only && spec.samples != vk::SampleCountFlags::TYPE_1 =>
             {
                 let depth = if !spec.depth_attachment {
                     None
-                } else if output.depth_pass {
+                } else if depth_pass {
                     Some(spec.depth.order)
                 } else {
                     self.scene_config.depth
@@ -769,6 +792,105 @@ impl Renderer {
                 )
             }
             _ => None,
+        };
+        let key = ProgramKey {
+            label: label.to_owned(),
+            sources: sources.text(),
+            kind,
+            passes: [render_pass, single_pass.unwrap_or_default()],
+            depth_only,
+        };
+        let cached = self
+            .programs
+            .iter()
+            .find(|(known, _)| *known == key)
+            .and_then(|(_, program)| program.upgrade());
+        let program = match cached {
+            Some(program) => program,
+            None => {
+                let program =
+                    std::sync::Arc::new(self.create_program(sources, &key, sampler_count)?);
+                self.programs.retain(|(_, known)| known.strong_count() > 0);
+                self.programs.push((key, std::sync::Arc::downgrade(&program)));
+                program
+            }
+        };
+        let mut pipe = EffectPipeline {
+            device: Some(self.resource_device()),
+            pipeline: program.pipeline,
+            single_sample: program.single_sample,
+            depth_pass,
+            layout: program.layout,
+            set: vk::DescriptorSet::null(),
+            pool: vk::DescriptorPool::null(),
+            ubo: None,
+            ubo_mapped: std::ptr::null_mut(),
+            ubo_size,
+            sampler_count,
+            comparison_samplers: sources
+                .vertex
+                .samplers
+                .iter()
+                .chain(&sources.fragment.samplers)
+                .filter(|sampler| sampler.comparison)
+                .fold(0, |mask, sampler| mask | (1 << sampler.index)),
+            hlsl: program.hlsl,
+            coordinates: match kind {
+                PipelineKind::Effect(spec) => spec.coordinates,
+                PipelineKind::Particles(..) => EffectCoordinates::Canvas,
+            },
+            scene: None,
+            program: Some(program.clone()),
+        };
+        #[cfg(test)]
+        LIVE_PIPELINES.set(
+            LIVE_PIPELINES.get() + 1 + usize::from(pipe.single_sample != vk::Pipeline::null()),
+        );
+        unsafe {
+            let lease = self.lease_ubo(ubo_size as u64)?;
+            pipe.ubo_mapped = lease.mapped;
+            let (buffer, offset) = (lease.buffer, lease.offset);
+            pipe.ubo = Some(lease);
+
+            (pipe.pool, pipe.set) =
+                super::scene::effect_set(&self.device, &mut self.fx_pools, &[program.set_layout])?;
+            let infos = [vk::DescriptorBufferInfo::default()
+                .buffer(buffer)
+                .offset(offset)
+                .range(ubo_size as u64)];
+            self.device.update_descriptor_sets(
+                &[vk::WriteDescriptorSet::default()
+                    .dst_set(pipe.set)
+                    .dst_binding(0)
+                    .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                    .buffer_info(&infos)],
+                &[],
+            );
+        }
+        Ok(pipe)
+    }
+
+    #[expect(clippy::too_many_lines, reason = "one Vulkan graphics pipeline creation")]
+    fn create_program(
+        &mut self,
+        sources: PipelineSources<'_>,
+        key: &ProgramKey,
+        sampler_count: u32,
+    ) -> Result<Program> {
+        let PipelineSources { vertex, geometry, fragment, hlsl } = sources;
+        let (label, kind, depth_only) = (key.label.as_str(), key.kind, key.depth_only);
+        let [render_pass, single_pass] = key.passes;
+        let shaders_started = std::time::Instant::now();
+        let CompiledStages { vertex: vert_words, geometry: geom_words, fragment: frag_words, hlsl } =
+            compile_stages(vertex, geometry, fragment, hlsl, label)?;
+        let shaders_ms = shaders_started.elapsed().as_secs_f64() * 1000.0;
+        let mut program = Program {
+            device: self.resource_device(),
+            pipeline: vk::Pipeline::null(),
+            single_sample: vk::Pipeline::null(),
+            layout: vk::PipelineLayout::null(),
+            set_layout: vk::DescriptorSetLayout::null(),
+            hlsl,
         };
         let mut modules = ShaderModules::new(&self.device);
         unsafe {
@@ -809,11 +931,11 @@ impl Renderer {
                     );
                 }
             }
-            output.set_layout = self.device.create_descriptor_set_layout(
+            program.set_layout = self.device.create_descriptor_set_layout(
                 &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
                 None,
             )?;
-            let layouts = [output.set_layout];
+            let layouts = [program.set_layout];
             let push = if depth_only {
                 vec![
                     vk::PushConstantRange::default()
@@ -823,42 +945,12 @@ impl Renderer {
             } else {
                 Vec::new()
             };
-            output.layout = self.device.create_pipeline_layout(
+            program.layout = self.device.create_pipeline_layout(
                 &vk::PipelineLayoutCreateInfo::default()
                     .set_layouts(&layouts)
                     .push_constant_ranges(&push),
                 None,
             )?;
-
-            output.ubo = self.device.create_buffer(
-                &vk::BufferCreateInfo::default()
-                    .size(ubo_size as u64)
-                    .usage(vk::BufferUsageFlags::UNIFORM_BUFFER)
-                    .sharing_mode(vk::SharingMode::EXCLUSIVE),
-                None,
-            )?;
-            let reqs = self.device.get_buffer_memory_requirements(output.ubo);
-            output.ubo_memory = self.device.allocate_memory(&self.host_memory_info(reqs)?, None)?;
-            self.device.bind_buffer_memory(output.ubo, output.ubo_memory, 0)?;
-            output.ubo_mapped = self
-                .device
-                .map_memory(output.ubo_memory, 0, ubo_size as u64, vk::MemoryMapFlags::empty())?
-                .cast::<u8>();
-
-            (output.pool, output.set) =
-                super::scene::effect_set(&self.device, &mut self.fx_pools, &layouts)?;
-            let infos = [vk::DescriptorBufferInfo::default()
-                .buffer(output.ubo)
-                .offset(0)
-                .range(ubo_size as u64)];
-            self.device.update_descriptor_sets(
-                &[vk::WriteDescriptorSet::default()
-                    .dst_set(output.set)
-                    .dst_binding(0)
-                    .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
-                    .buffer_info(&infos)],
-                &[],
-            );
 
             let vert = modules.create(&vert_words)?;
             let frag = modules.create(&frag_words)?;
@@ -1069,13 +1161,13 @@ impl Renderer {
                 .depth_stencil_state(&depth)
                 .color_blend_state(&blend)
                 .dynamic_state(&dynamic)
-                .layout(output.layout)
+                .layout(program.layout)
                 .render_pass(render_pass)
                 .subpass(0);
             let single_ms = ms.rasterization_samples(vk::SampleCountFlags::TYPE_1);
             let mut infos = vec![info];
-            if let Some(pass) = single_pass {
-                infos.push(info.multisample_state(&single_ms).render_pass(pass));
+            if single_pass != vk::RenderPass::null() {
+                infos.push(info.multisample_state(&single_ms).render_pass(single_pass));
             }
             let pipelines = self
                 .device
@@ -1086,11 +1178,9 @@ impl Renderer {
                     }
                     anyhow::Error::from(err).context(format!("effect pipeline {label}"))
                 })?;
-            output.pipeline = pipelines[0];
+            program.pipeline = pipelines[0];
             if let Some(&pipeline) = pipelines.get(1) {
-                output.single_sample = pipeline;
-                #[cfg(test)]
-                LIVE_PIPELINES.set(LIVE_PIPELINES.get() + 1);
+                program.single_sample = pipeline;
             }
             tracing::debug!(
                 label,
@@ -1099,7 +1189,7 @@ impl Renderer {
                 "scene pipeline setup"
             );
         }
-        Ok(output)
+        Ok(program)
     }
 
     pub fn destroy_effect_pipeline(&self, pipe: EffectPipeline) {
@@ -1312,16 +1402,10 @@ impl EffectPipeline {
             if self.set != vk::DescriptorSet::null() {
                 let _ = device.free_descriptor_sets(self.pool, &[self.set]);
             }
-            device.destroy_pipeline(self.pipeline, None);
-            device.destroy_pipeline(self.single_sample, None);
-            device.destroy_pipeline_layout(self.layout, None);
-            device.destroy_descriptor_set_layout(self.set_layout, None);
-            if !self.ubo_mapped.is_null() {
-                device.unmap_memory(self.ubo_memory);
-            }
-            device.destroy_buffer(self.ubo, None);
-            device.free_memory(self.ubo_memory, None);
         }
+        self.ubo = None;
+        self.ubo_mapped = std::ptr::null_mut();
+        self.program = None;
         #[cfg(test)]
         LIVE_PIPELINES.set(
             LIVE_PIPELINES.get() - 1 - usize::from(self.single_sample != vk::Pipeline::null()),

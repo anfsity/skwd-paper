@@ -2,7 +2,7 @@ use super::*;
 use serde_json::json;
 
 fn view(objects: &Value, flat: bool) -> CameraView {
-    let props = Properties::from([("style".into(), vec![1.0])]);
+    let props = Properties::from([("style".into(), vec![1.0].into())]);
     active_camera_view(&json!({ "objects": objects }), &props, 2.0, flat)
 }
 

@@ -1,3 +1,4 @@
+use super::budget::Clock;
 use super::runtime::HEAP_LIMIT;
 use super::{ParticleOp, SceneScripts, ScriptCommand, SoundOp, SpriteOp};
 use crate::model::Properties;
@@ -8,25 +9,38 @@ fn stalling_host(scene: &mut serde_json::Value) -> SceneScripts {
         load: std::time::Duration::from_secs(1),
         compose: std::time::Duration::from_millis(100),
     };
-    let load = super::Load { limits, ..super::Load::default() };
+    let load = super::Load { limits, clock: Clock::manual(), ..super::Load::default() };
+    SceneScripts::load_with_storage(scene, &Properties::new(), &json!({}), load).unwrap().unwrap()
+}
+
+fn clocked_host(scene: &mut serde_json::Value) -> SceneScripts {
+    let load = super::Load { clock: Clock::manual(), ..super::Load::default() };
     SceneScripts::load_with_storage(scene, &Properties::new(), &json!({}), load).unwrap().unwrap()
 }
 
 fn image_host(scene: &mut serde_json::Value) -> SceneScripts {
+    package_host(scene, &[], &crate::effects::Assets::new(None))
+}
+
+pub(super) fn package_host(
+    scene: &mut serde_json::Value,
+    files: &[(&str, &[u8])],
+    assets: &crate::effects::Assets,
+) -> SceneScripts {
     let source = scene.to_string();
-    let package = crate::pkg::Package::parse(crate::tests::build_pkg(&[
+    let mut entries: Vec<(&str, &[u8])> = vec![
         ("scene.json", source.as_bytes()),
         ("models/white.json", br#"{"material":"materials/white.json"}"#),
         ("materials/white.json", br#"{"passes":[{"shader":"flat"}]}"#),
-    ]))
-    .unwrap();
-    let assets = crate::effects::Assets::discover(Some(""));
-    let images = crate::model::ImageResources::new(&package, &assets);
+    ];
+    entries.extend_from_slice(files);
+    let package = crate::pkg::Package::parse(crate::tests::build_pkg(&entries)).unwrap();
+    let images = crate::model::ImageResources::new(&package, assets);
     SceneScripts::load_with_storage(
         scene,
         &Properties::new(),
         &json!({}),
-        super::Load { images: Some(images), ..super::Load::default() },
+        super::Load { images: Some(images), clock: Clock::manual(), ..super::Load::default() },
     )
     .unwrap()
     .unwrap()
@@ -152,8 +166,10 @@ export function update() {
         ("particles/p.json", br#"{"renderer":[{"name":"sprite"}],"material":"materials/p.json","emitter":[{"name":"boxrandom","rate":1}]}"#),
         ("materials/p.json", br#"{"passes":[{"shader":"genericparticle","textures":["mask"]}]}"#),
         ("materials/mask.tex", &texture),
+        ("shaders/genericparticle.vert", b"attribute vec4 a_PositionVec4;\nvoid main(){gl_Position=a_PositionVec4;}\n"),
+        ("shaders/genericparticle.frag", b"void main(){gl_FragColor=vec4(1.0);}\n"),
     ])).unwrap();
-    let assets = crate::effects::Assets::discover(Some(""));
+    let assets = crate::effects::Assets::new(None);
     let images = crate::model::ImageResources::new(&package, &assets);
     let mut host = SceneScripts::load_with_storage(
         &mut scene,
@@ -836,7 +852,7 @@ export function update() {
 }
 
 #[test]
-fn invalid_image_rejected() {
+fn sound_and_scripted_created() {
     let script = r"
 export function init() {
     let failed = 0;
@@ -846,27 +862,27 @@ export function init() {
     ]) {
         try { thisScene.createLayer(config); } catch (_) { failed++; }
     }
-    thisLayer.text = JSON.stringify([failed,thisScene.getLayerCount(),thisScene.getLayer('sound')]);
+    thisLayer.text = JSON.stringify([failed,thisScene.getLayerCount(),thisScene.getLayer('sound').name]);
 }
 ";
     let mut scene = json!({"objects":[{"id":1,"text":{"value":"","script":script}}]});
     let mut host = image_host(&mut scene);
-    assert_eq!(scene["objects"].as_array().unwrap().len(), 1);
-    assert_eq!(scene["objects"][0]["text"], "[2,1,null]");
-    assert!(host.take_created_images().is_empty());
+    assert!(host.diagnostics.is_empty(), "{:?}", host.diagnostics);
+    assert_eq!(scene["objects"].as_array().unwrap().len(), 3);
+    assert_eq!(scene["objects"][0]["text"], r#"[0,3,"sound"]"#);
+    assert_eq!(host.take_created_images().len(), 1);
 }
 
 #[test]
 fn slow_init_completes() {
     let script = r"
 export function init() {
-    const start = Date.now();
-    while (Date.now() - start < 150) {}
+    advanceClock(150);
     thisLayer.text = 'done';
 }
 ";
     let mut scene = json!({"objects":[{"id":1,"text":{"value":"","script":script}}]});
-    let host = image_host(&mut scene);
+    let host = clocked_host(&mut scene);
     assert!(host.diagnostics.is_empty(), "{:?}", host.diagnostics);
     assert_eq!(host.scene["objects"][0]["text"], "done");
 }
@@ -902,7 +918,7 @@ export function init() {
     assert_eq!(host.scene["objects"][0]["text"], "[true,2]");
     let created = host.take_created_images();
     assert_eq!(created.len(), 1);
-    assert_eq!(created[0].1.layer.texture.width, 40);
+    assert_eq!(created[0].1.layer.texture.width, 6);
 }
 
 #[test]
@@ -982,16 +998,16 @@ fn hot_properties_preserve_script_state_and_reset_bound_defaults() {
     host.tick(0.0625, 0.0625, [0.5; 2]).unwrap();
     assert_eq!(host.scene["objects"][0]["text"], "12:1");
     let changed = Properties::from([
-        ("format".into(), vec![0.0]),
-        ("opacity".into(), vec![0.25]),
-        ("tint".into(), vec![1.0, 0.0, 0.0]),
+        ("format".into(), vec![0.0].into()),
+        ("opacity".into(), vec![0.25].into()),
+        ("tint".into(), vec![1.0, 0.0, 0.0].into()),
     ]);
     assert!(host.update_properties(&changed).unwrap());
     assert!(host.tick(1.0, 0.016, [0.5; 2]).unwrap());
     assert_eq!(host.scene["objects"][0]["text"], "24:2");
     assert_eq!(host.scene["objects"][0]["alpha"], 0.25);
     assert_eq!(host.scene["objects"][0]["color"], "1 0 0");
-    assert_eq!(host.properties["opacity"], vec![0.25]);
+    assert_eq!(host.properties["opacity"], vec![0.25].into());
     assert!(host.update_properties(&Properties::new()).unwrap());
     host.tick(2.0, 0.016, [0.5; 2]).unwrap();
     assert_eq!(host.scene["objects"][0]["text"], "12:3");
@@ -1008,7 +1024,9 @@ fn hot_properties_call_the_existing_user_property_listener() {
             .unwrap()
             .unwrap();
     assert_eq!(host.scene["objects"][0]["text"], "1:1:opacity,stable:true");
-    assert!(host.update_properties(&Properties::from([("opacity".into(), vec![0.5])])).unwrap());
+    assert!(
+        host.update_properties(&Properties::from([("opacity".into(), vec![0.5].into())])).unwrap()
+    );
     assert!(host.tick(1.0, 0.016, [0.5; 2]).unwrap());
     assert_eq!(host.scene["objects"][0]["text"], "2:0.5:opacity:true");
 }
@@ -1032,11 +1050,17 @@ fn deferred_compositions_reload_before_changing_their_visibility_or_ancestry() {
     host.restrict_hidden_layer_updates(&["composition".into()]);
     let original = host.scene.clone();
     for (name, value) in [("location", 2.0), ("visible", 1.0)] {
-        assert!(!host.update_properties(&Properties::from([(name.into(), vec![value])])).unwrap());
+        assert!(
+            !host
+                .update_properties(&Properties::from([(name.into(), vec![value].into())]))
+                .unwrap()
+        );
         assert_eq!(host.scene, original);
         assert_eq!(host.properties, crate::effects::parse_properties(&project));
     }
-    assert!(host.update_properties(&Properties::from([("opacity".into(), vec![0.5])])).unwrap());
+    assert!(
+        host.update_properties(&Properties::from([("opacity".into(), vec![0.5].into())])).unwrap()
+    );
     host.tick(1.0, 0.016, [0.5; 2]).unwrap();
     assert_eq!(host.scene["objects"][2]["alpha"], 0.5);
     assert_eq!(host.scene["objects"][2]["text"], "1");
@@ -1055,12 +1079,16 @@ fn deferred_compositions_reject_callbacks_before_they_can_reveal_a_layer() {
             .unwrap();
     host.restrict_hidden_layer_updates(&["1".into()]);
     let original = host.scene.clone();
-    assert!(!host.update_properties(&Properties::from([("opacity".into(), vec![0.25])])).unwrap());
+    assert!(
+        !host
+            .update_properties(&Properties::from([("opacity".into(), vec![0.25].into())]))
+            .unwrap()
+    );
     assert_eq!(host.scene, original);
     host.tick(1.0, 0.016, [0.5; 2]).unwrap();
     assert_eq!(host.scene["objects"][0]["visible"], false);
     assert_eq!(host.scene["objects"][1]["text"], "1");
-    assert_eq!(host.properties["opacity"], [1.0]);
+    assert_eq!(host.properties["opacity"], vec![1.0].into());
 }
 
 #[test]
@@ -1440,12 +1468,10 @@ export function update() {
 #[test]
 fn finite_updates_get_enough_time_and_reach_later_bindings() {
     let mut scene = json!({"objects":[
-        {"id":1,"alpha":{"value":0,"script":"export function update(value){ const start=Date.now(); while(Date.now()-start<8){} return value+1; }"}},
+        {"id":1,"alpha":{"value":0,"script":"export function update(value){ advanceClock(8); return value+1; }"}},
         {"id":2,"alpha":{"value":0,"script":"export function update(value){ return value+1; }"}}
     ]});
-    let mut host = SceneScripts::load(&mut scene, &Properties::new(), &serde_json::Value::Null)
-        .unwrap()
-        .unwrap();
+    let mut host = clocked_host(&mut scene);
     for frame in 1..=12 {
         host.tick(frame as f32 / 60.0, 1.0 / 60.0, [0.5; 2]).unwrap();
         assert!(host.diagnostics.is_empty(), "{:?}", host.diagnostics);
@@ -1456,13 +1482,11 @@ fn finite_updates_get_enough_time_and_reach_later_bindings() {
 
 #[test]
 fn infinite_loop_is_stopped_by_frame_budget() {
-    let mut scene = json!({"objects":[{"id":1,"alpha":{"value":1.0,"script":"export function update(){while(true){}}"}}]});
-    let start = std::time::Instant::now();
+    let mut scene = json!({"objects":[{"id":1,"alpha":{"value":1.0,"script":"export function update(){while(true){advanceClock(1);}}"}}]});
     let mut host = stalling_host(&mut scene);
     host.tick(0.0625, 0.0625, [0.5; 2]).unwrap();
     assert!(!host.animated());
     assert!(!host.diagnostics.is_empty());
-    assert!(start.elapsed() < std::time::Duration::from_secs(2));
 }
 
 #[test]
@@ -1491,8 +1515,10 @@ fn bound_script_properties_preserve_boolean_values_and_nested_defaults() {
     let raw = json!({"objects":[{"id":1,"text":{"value":"", "scriptproperties":{"clock":{"user":"format","value":{"user":"missing","value":true}},"date":{"user":"date","value":false}},"script":"export const scriptProperties=createScriptProperties().addCheckbox({name:'clock',value:true}).addCheckbox({name:'date',value:true}).finish(); export function update(){return (scriptProperties.clock?'12':'24')+(scriptProperties.date?' DD/MM':' MM/DD');}"}}]});
     for (format, date, expected) in [(0.0, 0.0, "24 MM/DD"), (1.0, 1.0, "12 DD/MM")] {
         let mut scene = raw.clone();
-        let props =
-            Properties::from([("format".into(), vec![format]), ("date".into(), vec![date])]);
+        let props = Properties::from([
+            ("format".into(), vec![format].into()),
+            ("date".into(), vec![date].into()),
+        ]);
         let mut host = SceneScripts::load(&mut scene, &props, &project).unwrap().unwrap();
         host.tick(0.0625, 0.0625, [0.5; 2]).unwrap();
         assert!(host.diagnostics.is_empty(), "{:?}", host.diagnostics);
@@ -1676,7 +1702,7 @@ fn heap_exhaustion_stops_script_without_crashing_host() {
 
 #[test]
 fn runaway_pointer_is_disabled_after_one_failure() {
-    let mut scene = json!({"objects":[{"id":1,"alpha":{"value":1,"script":"export function cursorEnter(){while(true){}}"}}]});
+    let mut scene = json!({"objects":[{"id":1,"alpha":{"value":1,"script":"export function cursorEnter(){while(true){advanceClock(1);}}"}}]});
     let mut host = stalling_host(&mut scene);
     host.pointer([0.2; 2], [false; 3], vec!["1".into()]).unwrap();
     let count = host.diagnostics.len();
@@ -1713,7 +1739,10 @@ fn failed_compile_cursor() {
 #[test]
 fn scripts_receive_resolved_user_property_values() {
     let mut scene = json!({"objects":[{"id":1,"visible":{"value":true,"user":"enabled"},"alpha":{"value":0.2,"user":"opacity","script":"export function init(v){return thisLayer.visible ? 1 : v;}"}}]});
-    let props = Properties::from([("enabled".into(), vec![0.0]), ("opacity".into(), vec![0.75])]);
+    let props = Properties::from([
+        ("enabled".into(), vec![0.0].into()),
+        ("opacity".into(), vec![0.75].into()),
+    ]);
     let host = SceneScripts::load(&mut scene, &props, &serde_json::Value::Null).unwrap().unwrap();
     assert!(host.diagnostics.is_empty());
     assert_eq!(scene["objects"][0]["alpha"], 0.75);
@@ -1724,11 +1753,24 @@ fn project_properties_preserve_text_booleans_and_colors() {
     let mut scene = json!({"objects":[{"id":1,"text":{"value":"","script":"export function update(){return engine.userProperties.name + ':' + (engine.userProperties.Enabled === false) + ':' + engine.userProperties.tint.x;}"}}]});
     let project = json!({"general":{"properties":{"name":{"type":"textinput","value":"YOURNAME"},"Enabled":{"type":"bool","value":true},"tint":{"type":"color","value":"0.5 0.25 1"}}}});
     let mut props = crate::effects::parse_properties(&project);
-    props.insert("enabled".into(), vec![0.0]);
+    props.insert("enabled".into(), vec![0.0].into());
     let mut host = SceneScripts::load(&mut scene, &props, &project).unwrap().unwrap();
     host.tick(0.0625, 0.0625, [0.5; 2]).unwrap();
     assert!(host.diagnostics.is_empty(), "{:?}", host.diagnostics);
     assert_eq!(host.scene["objects"][0]["text"], "YOURNAME:true:0.5");
+}
+
+#[test]
+fn combo_override_text() {
+    let mut scene = json!({"objects":[{"id":1,"text":{"value":"","script":"export function update(){return engine.userProperties.mode;}"}}]});
+    let project = json!({"general":{"properties":{"mode":{"type":"combo","value":"day"}}}});
+    let mut props = crate::effects::parse_properties(&project);
+    let picked = json!({"mode":"night"});
+    props.extend(crate::effects::parse_property_overrides(picked.as_object().unwrap()));
+    let mut host = SceneScripts::load(&mut scene, &props, &project).unwrap().unwrap();
+    host.tick(0.0625, 0.0625, [0.5; 2]).unwrap();
+    assert!(host.diagnostics.is_empty(), "{:?}", host.diagnostics);
+    assert_eq!(host.scene["objects"][0]["text"], "night");
 }
 
 #[test]
@@ -1858,6 +1900,24 @@ fn user_properties_reach_scripts_after_init() {
 }
 
 #[test]
+fn combos_reach_scripts_text() {
+    let mut scene = json!({"objects":[{"id":1,"alpha":{"value":0.1,"script":"export function init(v){ const p = engine.userProperties; switch (p.style) { case '2': break; default: return 0; } return p.mode === 'dark' && p.hours === '12h' && p.count === 1 && p.style == 2 ? 1 : 0; }"}}]});
+    let project = json!({"general":{"properties":{
+        "style":{"type":"combo","value":"1","options":[{"label":"A","value":"1"},{"label":"B","value":"2"}]},
+        "mode":{"type":"combo","value":"dark","options":[{"label":"Dark","value":"dark"}]},
+        "hours":{"type":"combo","value":"12h","options":[{"label":"12","value":"12h"},{"label":"24","value":"24h"}]},
+        "count":{"type":"combo","value":1,"options":[{"label":"One","value":1}]}
+    }}});
+    let mut props = crate::effects::parse_properties(&project);
+    props.extend(crate::effects::parse_property_overrides(
+        json!({"style": "2"}).as_object().unwrap(),
+    ));
+    let host = SceneScripts::load(&mut scene, &props, &project).unwrap().unwrap();
+    assert!(host.diagnostics.is_empty(), "{:?}", host.diagnostics);
+    assert_eq!(scene["objects"][0]["alpha"].as_f64(), Some(1.0));
+}
+
+#[test]
 fn sound_controls_keep_identity() {
     let mut scene = json!({"objects":[
         {"id":7,"name":"BGM","sound":["sounds/a.ogg"],"startsilent":true},
@@ -1964,6 +2024,37 @@ export function init() {
     .unwrap();
     assert!(host.diagnostics.is_empty(), "{:?}", host.diagnostics);
     assert_eq!(scene["objects"][0]["name"], "1920x1080x1280x720");
+}
+
+#[test]
+fn cursor_screen_pixels() {
+    for (general, world, expected) in [
+        (json!({}), Some([1.0, 2.0, -995.0]), "320,360,1,2,-995,0,0"),
+        (
+            json!({"orthogonalprojection":{"width":3840,"height":720}}),
+            None,
+            "320,360,1920,540,0,3840,720",
+        ),
+    ] {
+        let mut scene = json!({"general":general,"objects":[{"id":1,"name":"probe","alpha":{"value":1,"script":r"
+export function update(value) {
+    const screen = input.cursorScreenPosition, world = input.cursorWorldPosition;
+    thisLayer.name = [screen.x, screen.y, world.x, world.y, world.z, engine.canvasSize.x, engine.canvasSize.y].join(',');
+    return value;
+}
+"}}]});
+        let mut host = SceneScripts::load_with_storage(
+            &mut scene,
+            &Properties::new(),
+            &serde_json::Value::Null,
+            super::Load { screen_resolution: Some([1280, 720]), ..super::Load::default() },
+        )
+        .unwrap()
+        .unwrap();
+        host.set_cursor(super::Cursor { screen: Some([0.25, 0.5]), world });
+        host.tick(0.1, 0.1, [0.5, 0.25]).unwrap();
+        assert_eq!(host.scene["objects"][0]["name"], expected);
+    }
 }
 
 #[test]
@@ -2492,7 +2583,7 @@ export function init() {
         text: true,
         hidden_without_fx: false,
         puppet: false,
-        fullscreen: false,
+        fullscreen: None,
     };
     let attachments = crate::model::Attachments::new();
     let expected = crate::model::script::frames(
@@ -2509,7 +2600,7 @@ export function init() {
         text: true,
         hidden_without_fx: false,
         puppet: false,
-        fullscreen: false,
+        fullscreen: None,
     };
     let actual = crate::model::script::frames(
         &scene,
@@ -2622,7 +2713,7 @@ export function update() {
         ("models/attached.mdl", &mesh),
     ]))
     .unwrap();
-    let assets = crate::effects::Assets::discover(Some(""));
+    let assets = crate::effects::Assets::new(None);
     let images = crate::model::ImageResources::new(&package, &assets);
     let rest = images.puppet_attachment_poses("models/attached.json").unwrap();
     let mut host = SceneScripts::load_with_storage(
@@ -2643,7 +2734,7 @@ export function update() {
         text: true,
         hidden_without_fx: false,
         puppet: false,
-        fullscreen: false,
+        fullscreen: None,
     };
     let mut poses = crate::model::Attachments::new();
     poses.insert(("1", "Grip"), rest[0].1);
@@ -2673,6 +2764,7 @@ export function update() {
         crate::puppet::AttachmentPose {
             affine: crate::affine::Affine::new([11.0, 0.0], [1.0, 1.0], 0.0),
             depth: 0.0,
+            spatial: None,
         },
     );
     host.set_attachment_poses(&poses);
@@ -2714,8 +2806,11 @@ export function update() {
             .unwrap();
     host.tick(1.0, 0.016, [0.5; 2]).unwrap();
     assert_eq!(host.scene["objects"][0]["text"], "[1,0,0,1,0,0]");
-    host.update_properties(&Properties::from([("schemecolor".into(), vec![0.25, 0.5, 0.75])]))
-        .unwrap();
+    host.update_properties(&Properties::from([(
+        "schemecolor".into(),
+        vec![0.25, 0.5, 0.75].into(),
+    )]))
+    .unwrap();
     host.tick(2.0, 0.016, [0.5; 2]).unwrap();
     assert_eq!(host.scene["objects"][0]["text"], "[0.25,0.5,0.75,1,0,0]");
 }
@@ -2837,7 +2932,7 @@ export function init() {
     return 'ready';
 }"}}
     ]});
-    let props = Properties::from([("opacity".into(), vec![0.3])]);
+    let props = Properties::from([("opacity".into(), vec![0.3].into())]);
     let host = SceneScripts::load(&mut scene, &props, &json!({})).unwrap().unwrap();
     assert!(host.diagnostics.is_empty(), "{:?}", host.diagnostics);
     assert_eq!(scene["objects"][0]["alpha"], json!({"user":"opacity","value":0.7}));
@@ -3096,6 +3191,23 @@ export function update() {
     host.tick(1.0, 0.016, [0.5; 2]).unwrap();
     assert_eq!(host.scene["objects"][0]["text"], "000101100011");
     assert!(host.diagnostics.is_empty(), "{:?}", host.diagnostics);
+}
+
+#[test]
+fn audio_resolution_error() {
+    let mut scene = json!({"objects":[{"id":1,"text":{"value":"", "script":r"
+let caught = '';
+try { engine.registerAudioBuffers(33); } catch (error) { caught = error.name + ': ' + error.message; }
+export function update() { return caught; }
+"}}]});
+    let mut host = SceneScripts::load(&mut scene, &Properties::new(), &serde_json::Value::Null)
+        .unwrap()
+        .unwrap();
+    host.tick(1.0, 0.016, [0.5; 2]).unwrap();
+    assert_eq!(
+        host.scene["objects"][0]["text"],
+        "SyntaxError: Resolution must be either 16, 32 or 64."
+    );
 }
 
 #[test]
@@ -3407,7 +3519,8 @@ fn destroyed_visibility_stays_hidden() {
     assert_eq!(host.scene["objects"][1]["visible"], false);
     for (frame, shown) in [(3.0, 0.0), (4.0, 1.0)] {
         assert!(
-            host.update_properties(&Properties::from([("shown".into(), vec![shown])])).unwrap()
+            host.update_properties(&Properties::from([("shown".into(), vec![shown].into())]))
+                .unwrap()
         );
         host.tick(frame, 1.0, [0.5; 2]).unwrap();
         assert_eq!(host.scene["objects"][1]["visible"], false);
@@ -3468,7 +3581,8 @@ fn event_timers_keep_owners() {
                 host.media(&json!({"mediaStatusChanged":{"armed":true}})).unwrap();
             }
             "applyUserProperties" => {
-                host.update_properties(&Properties::from([("armed".into(), vec![1.0])])).unwrap();
+                host.update_properties(&Properties::from([("armed".into(), vec![1.0].into())]))
+                    .unwrap();
             }
             _ => unreachable!(),
         }
@@ -3480,7 +3594,7 @@ fn event_timers_keep_owners() {
         host.pointer([0.6; 2], [true, false, false], vec!["2".into()]).unwrap();
         host.pointer([0.6; 2], [false; 3], vec!["2".into()]).unwrap();
         host.media(&json!({"mediaStatusChanged":{"armed":true,"changed":true}})).unwrap();
-        host.update_properties(&Properties::from([("armed".into(), vec![0.0])])).unwrap();
+        host.update_properties(&Properties::from([("armed".into(), vec![0.0].into())])).unwrap();
         host.tick(1.0, 0.9, [0.5; 2]).unwrap();
         assert_eq!(host.scene["objects"][0]["text"], "event;hook;");
         assert!(host.diagnostics.is_empty(), "{:?}", host.diagnostics);
@@ -3526,7 +3640,7 @@ fn destroy_hooks_keep_lookup() {
 #[test]
 fn timer_budget_keeps_destruction() {
     let mut scene = json!({"objects":[
-        {"id":1,"name":"observer","text":{"value":"","script":"export function init(){engine.setTimeout(()=>{while(true){}},100);}export function update(){if(engine.runtime>0)thisScene.destroyLayer(thisScene.getLayer('victim'));return 'observer';}"}},
+        {"id":1,"name":"observer","text":{"value":"","script":"export function init(){engine.setTimeout(()=>{while(true){advanceClock(1);}},100);}export function update(){if(engine.runtime>0)thisScene.destroyLayer(thisScene.getLayer('victim'));return 'observer';}"}},
         {"id":2,"name":"victim","visible":true}
     ]});
     let mut host = stalling_host(&mut scene);
@@ -3688,7 +3802,7 @@ fn timer_jobs_respect_budget() {
 export function init() {
     engine.setTimeout(() => {
         thisScene.destroyLayer(thisScene.getLayer('victim'));
-        function again() { Promise.resolve().then(again); }
+        function again() { advanceClock(1); Promise.resolve().then(again); }
         again();
     }, 100);
 }
@@ -3700,9 +3814,7 @@ export function update(value) { return value; }
     ]});
     let mut host = stalling_host(&mut scene);
     assert!(host.animated());
-    let started = std::time::Instant::now();
     assert!(host.tick(0.1, 0.1, [0.5; 2]).unwrap());
-    assert!(started.elapsed() < std::time::Duration::from_secs(2));
     assert_eq!(host.scene["objects"][1]["visible"], false);
     assert!(!host.animated());
     assert!(!host.tick(0.2, 0.1, [0.5; 2]).unwrap());
@@ -3835,13 +3947,11 @@ fn module_jobs_keep_owners() {
 
 #[test]
 fn module_jobs_respect_budget() {
-    let mut scene = json!({"objects":[{"id":1,"alpha":{"value":1,"script":"function again() { Promise.resolve().then(again); } again(); export function init() { return 0; }"}}]});
-    let started = std::time::Instant::now();
+    let mut scene = json!({"objects":[{"id":1,"alpha":{"value":1,"script":"function again() { advanceClock(1); Promise.resolve().then(again); } again(); export function init() { return 0; }"}}]});
     let host = stalling_host(&mut scene);
     assert!(!host.diagnostics.is_empty());
     assert!(!host.animated());
     assert_eq!(scene["objects"][0]["alpha"], 1);
-    assert!(started.elapsed() < std::time::Duration::from_secs(2));
 }
 
 fn script_text(script: &str) -> String {
@@ -4785,7 +4895,7 @@ fn native_api_contracts() {
         assert_eq!(script.matches(sink).count(), 1);
         scene["objects"][0]["alpha"]["script"] =
             script.replace(sink, "thisLayer.name = JSON.stringify(result);").into();
-        let assets = crate::effects::Assets::discover(Some("/nonexistent"));
+        let assets = crate::effects::Assets::new(None);
         let images = crate::model::ImageResources::new(&package, &assets);
         let host = SceneScripts::load_with_storage(
             &mut scene,
@@ -4931,7 +5041,7 @@ void main(){gl_FragColor=vec4(u_probeLevel,0.0,0.0,1.0);}"#,
         ),
     ]))
     .unwrap();
-        let assets = crate::effects::Assets::discover(Some(""));
+        let assets = crate::effects::Assets::new(None);
         let images = crate::model::ImageResources::new(&package, &assets);
         let mut host = SceneScripts::load_with_storage(
             &mut scene,
@@ -4983,7 +5093,7 @@ fn material_metadata_wire() {
 uniform float u_probeLevel; // {"material":"probeLevel","default":0.25}
 void main(){gl_FragColor=texture2D(g_Texture0,vec2(0.0))*vec4(u_probeLevel);}"#),
     ])).unwrap();
-    let assets = crate::effects::Assets::discover(Some(""));
+    let assets = crate::effects::Assets::new(None);
     let images = crate::model::ImageResources::new(&package, &assets);
     let object = json!({"effects":[{"file":"effects/probe/effect.json"}]});
     let info = images.effect_materials(&object).unwrap();
@@ -5022,8 +5132,8 @@ fn selected_material_metadata() {
     for (choice, name, uniform, value) in
         [(0.0, "level", "u_Level", 0.6), (1.0, "other", "u_Other", 0.75)]
     {
-        let assets = crate::effects::Assets::discover(Some(""))
-            .with_properties(Properties::from([("style".into(), vec![choice])]))
+        let assets = crate::effects::Assets::new(None)
+            .with_properties(Properties::from([("style".into(), vec![choice].into())]))
             .with_custom_shaders(&project)
             .unwrap();
         let images = crate::model::ImageResources::new(&package, &assets);
@@ -5077,7 +5187,7 @@ uniform vec3 u_Color; // {"material":"color","default":"0.1 0.2 0.3"}"#,
             ),
         ]))
         .unwrap();
-        let assets = crate::effects::Assets::discover(Some(""));
+        let assets = crate::effects::Assets::new(None);
         let images = crate::model::ImageResources::new(&package, &assets);
         let mut host = SceneScripts::load_with_storage(
             &mut scene,
@@ -5118,7 +5228,12 @@ export function init() { return JSON.stringify([first,duplicate,precached,materi
     for object in scene["objects"].as_array().unwrap() {
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(object["text"].as_str().unwrap()).unwrap(),
-            json!(["models/white.json", null, null, "materials/white.json"])
+            json!([
+                "models/white.json",
+                "models/white.json",
+                "models/white.json",
+                "materials/white.json"
+            ])
         );
     }
 }
@@ -5308,7 +5423,7 @@ export function update() {
 
 #[test]
 fn init_budget_stops_updates() {
-    let script = "export function init(){thisLayer.alpha=0.25;while(true){}} export function update(){thisLayer.alpha=0.75;}";
+    let script = "export function init(){thisLayer.alpha=0.25;while(true){advanceClock(1);}} export function update(){thisLayer.alpha=0.75;}";
     let mut scene =
         json!({"objects":[{"id":1,"alpha":1,"text":{"value":"start","script":script}}]});
     let mut host = stalling_host(&mut scene);
@@ -5432,7 +5547,7 @@ export function init() {
 }"}}]});
     let passes = json!([{"shader":"mesh","cullmode":"nocull","blending":"normal"}]);
     let package = crate::model::tests::mesh_package_scene(&passes, scene.to_string().as_bytes());
-    let assets = crate::effects::Assets::discover(Some("/nonexistent"));
+    let assets = crate::effects::Assets::new(None);
     let images = crate::model::ImageResources::new(&package, &assets);
     let mut host = SceneScripts::load_with_storage(
         &mut scene,
@@ -5488,13 +5603,7 @@ export function init() {
     assert!(host.diagnostics.is_empty(), "{:?}", host.diagnostics);
 }
 
-#[test]
-fn shader_vectors_reach_scripts() {
-    let source = r"
-export function update(value) {
-    value.x = 5;
-    return value;
-}";
+fn shader_vector_host(source: &str) -> SceneScripts {
     let mut scene = json!({"objects":[{"id":1,"image":"models/white.json",
         "effects":[{"file":"effects/probe.json","passes":[{"constantshadervalues":{
             "offset":{"value":"1 2","script":source}}}]}]}]});
@@ -5507,19 +5616,101 @@ export function update(value) {
         ),
     ]))
     .unwrap();
-    let assets = crate::effects::Assets::discover(Some(""));
+    let assets = crate::effects::Assets::new(None);
     let images = crate::model::ImageResources::new(&package, &assets);
-    let mut host = SceneScripts::load_with_storage(
+    SceneScripts::load_with_storage(
         &mut scene,
         &Properties::new(),
         &json!({}),
         super::Load { images: Some(images), ..super::Load::default() },
     )
     .unwrap()
-    .unwrap();
+    .unwrap()
+}
+
+fn shader_offset(host: &SceneScripts) -> &serde_json::Value {
+    &host.scene["objects"][0]["effects"][0]["passes"][0]["constantshadervalues"]["offset"]
+}
+
+#[test]
+fn shader_vectors_reach_scripts() {
+    let mut host = shader_vector_host(
+        r"
+export function update(value) {
+    value.x = 5;
+    return value;
+}",
+    );
     host.tick(0.1, 0.1, [0.5; 2]).unwrap();
     assert!(host.diagnostics.is_empty(), "{:?}", host.diagnostics);
-    let offset =
-        &host.scene["objects"][0]["effects"][0]["passes"][0]["constantshadervalues"]["offset"];
-    assert_eq!(offset, &json!("5 2"));
+    assert_eq!(shader_offset(&host), &json!("5 2"));
+}
+
+#[test]
+fn vectors_keep_nan() {
+    let mut host = shader_vector_host(
+        r"
+let calls = 0;
+export function update(value) {
+    calls += 1;
+    if (calls === 1) return new Vec2(NaN, 5);
+    value.x = 7;
+    return value;
+}",
+    );
+    host.tick(0.1, 0.1, [0.5; 2]).unwrap();
+    host.tick(0.2, 0.1, [0.5; 2]).unwrap();
+    assert!(host.diagnostics.is_empty(), "{:?}", host.diagnostics);
+    assert_eq!(shader_offset(&host), &json!("7 5"));
+}
+
+const KEYFRAMED_CLONE: &str = r"
+const flight = {relative:true, options:{fps:10,length:10,mode:'loop',startpaused:true},
+    c0:[{frame:0,value:0},{frame:10,value:100}]};
+export function init() {
+    const clone = thisScene.createLayer({image:'models/white.json',origin:{value:'0 0 0',animation:flight}});
+    const animation = clone.getAnimation('origin');
+    animation.play();
+    engine.setTimeout(() => thisScene.destroyLayer(clone), 1000);
+    engine.setTimeout(() => { thisLayer.text = String(animation.isPlaying()); }, 3000);
+}";
+
+#[test]
+fn created_keyframes_play() {
+    let mut scene = json!({"objects":[{"id":1,"text":{"value":"","script":KEYFRAMED_CLONE}}]});
+    let mut host = image_host(&mut scene);
+    assert!(host.diagnostics.is_empty(), "{:?}", host.diagnostics);
+    let mut clock = crate::keyframe::Bindings::default();
+    clock.apply(&mut host.scene, 0.5);
+    host.sync_keyframes(&clock);
+    let x = host.scene["objects"][1]["origin"][0].as_f64().unwrap();
+    assert!(x > 0.0 && x < 100.0, "origin {x}");
+}
+
+#[test]
+fn created_keyframes_release() {
+    let mut scene = json!({"objects":[{"id":1,"text":{"value":"","script":KEYFRAMED_CLONE}}]});
+    let mut host = image_host(&mut scene);
+    assert!(host.diagnostics.is_empty(), "{:?}", host.diagnostics);
+    host.tick(2.0, 2.0, [0.5; 2]).unwrap();
+    let destroyed = host.take_destroyed_images();
+    assert_eq!(destroyed, [1]);
+    host.acknowledge_destroyed(&destroyed);
+    host.tick(4.0, 2.0, [0.5; 2]).unwrap();
+    assert_eq!(host.scene["objects"][0]["text"], "false");
+}
+
+#[test]
+fn clone_config_authored() {
+    let script = r"
+export function init() {
+    const origin = {value:'5 6 0', animation:{options:{fps:10,length:10,mode:'single'},c0:[{frame:0,value:0},{frame:10,value:1}]}};
+    const clone = thisScene.createLayer({image:'models/white.json',origin});
+    const config = thisScene.getInitialLayerConfig(clone);
+    thisLayer.text = JSON.stringify([config.origin.value, typeof config.origin.animation]);
+}";
+    let mut scene = json!({"objects":[{"id":1,"text":{"value":"","script":script}}]});
+    let host = image_host(&mut scene);
+    assert!(host.diagnostics.is_empty(), "{:?}", host.diagnostics);
+    assert_eq!(host.scene["objects"][0]["text"], r#"["5 6 0","object"]"#);
 }

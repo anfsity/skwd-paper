@@ -1,17 +1,23 @@
 use super::{BIND_BASIS, VECTOR_AXES};
-use crate::matrix::{Mat4, cross3, dot3};
+use crate::matrix::{Mat4, cross3, direction, dot3, mat4_mul, model_matrix};
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
 const QUATERNION_SIDE: usize = 4;
-const IDENTITY: Quaternion = [1.0, 0.0, 0.0, 0.0];
+pub(in crate::puppet) const IDENTITY: Quaternion = [1.0, 0.0, 0.0, 0.0];
 const DEGREE: f32 = PI / 180.0;
 const FRAME: f32 = 1.0 / 60.0;
-const TIP_SPEED: f32 = 900.0;
 const PARALLEL: f32 = 0.999_999_9;
+const RELATIVE: f32 = 1.421_085_5e-14;
+const OPEN_TORQUE: f32 = 180.0;
+const FITTED_INERTIA_GAIN: f32 = 0.70;
+const FITTED_STIFFNESS_GAIN: f32 = 0.75;
+const Y_FREE: [bool; VECTOR_AXES] = [true, false, true];
 const X_AXIS: [f32; VECTOR_AXES] = [1.0, 0.0, 0.0];
 const Z_AXIS: [f32; VECTOR_AXES] = [0.0, 0.0, 1.0];
+const ORIGIN: [f32; VECTOR_AXES] = [0.0; VECTOR_AXES];
+const UNIT_SCALE: [f32; VECTOR_AXES] = [1.0; VECTOR_AXES];
 
-type Quaternion = [f32; QUATERNION_SIDE];
+pub(in crate::puppet) type Quaternion = [f32; QUATERNION_SIDE];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Rotation {
@@ -21,11 +27,30 @@ pub struct Rotation {
     pub tip: [f32; VECTOR_AXES],
     pub locked: [bool; VECTOR_AXES],
     pub limits: Option<[[f32; VECTOR_AXES]; 2]>,
+    pub torque: Option<f32>,
     pub rigid: bool,
 }
 
+impl Rotation {
+    fn free(&self) -> [f32; VECTOR_AXES] {
+        self.locked.map(|locked| if locked { 0.0 } else { 1.0 })
+    }
+
+    fn single(&self) -> bool {
+        self.locked.iter().filter(|locked| !**locked).count() == 1
+    }
+
+    fn twist(&self) -> Option<[f32; VECTOR_AXES]> {
+        (self.single() && self.limits.is_some()).then(|| self.free())
+    }
+
+    fn settles(&self) -> bool {
+        !self.rigid || self.limits.is_some() || self.locked.contains(&true)
+    }
+}
+
 pub(super) struct Swing {
-    velocity: Quaternion,
+    pub(super) velocity: Quaternion,
     pub(super) euler: [f32; VECTOR_AXES],
 }
 
@@ -36,66 +61,146 @@ impl Default for Swing {
 }
 
 impl Swing {
+    pub(super) fn push(&mut self, angular: [f32; VECTOR_AXES]) {
+        self.velocity = multiply(self.velocity, half_angles(angular.map(|angle| angle * DEGREE)));
+    }
+
     pub(super) fn step(
         &mut self,
         rotation: &Rotation,
         dt: f32,
-        previous: [f32; VECTOR_AXES],
-        offset: [f32; VECTOR_AXES],
-        pull: Option<[f32; VECTOR_AXES]>,
+        behind: [f32; VECTOR_AXES],
+        gravity: Option<[f32; VECTOR_AXES]>,
     ) {
-        let arm = super::super::pose::point(
-            &crate::matrix::model_matrix([0.0; VECTOR_AXES], [1.0; VECTOR_AXES], self.euler),
-            rotation.tip,
-        );
-        let mut target: [f32; VECTOR_AXES] = std::array::from_fn(|axis| arm[axis] + offset[axis]);
-        if let Some(pull) = pull {
-            let arm = normalize(arm);
-            let along = dot3(arm, pull);
-            target = std::array::from_fn(|axis| target[axis] - (pull[axis] - along * arm[axis]));
+        let (damping, scale) = rates(rotation.friction, dt);
+        let twist = rotation.twist();
+        self.lag(rotation, behind);
+        if rotation.settles() {
+            self.settle(rotation);
         }
-        let distance =
-            length(std::array::from_fn(|axis| target[axis] - previous[axis])).min(TIP_SPEED * dt);
-        let pull = between(normalize(target), normalize(previous));
-        self.velocity = multiply(
-            self.velocity,
-            slerp(IDENTITY, pull, (distance * rotation.inertia * DEGREE).min(1.0)),
-        );
+        if let Some(gravity) = gravity {
+            self.fall(rotation.tip, gravity, dt);
+        }
+        if let Some(free) = twist {
+            let [w, x, y, z] = self.velocity;
+            let kept = [w, x * free[0], y * free[1], z * free[2]];
+            self.velocity = if dot4(kept) > RELATIVE { unit(kept) } else { IDENTITY };
+        }
         if !rotation.rigid {
-            let rest = half_angles(self.euler.map(|angle| -angle));
-            self.velocity = multiply(
-                self.velocity,
-                slerp(IDENTITY, rest, (rotation.stiffness * DEGREE * dt).min(1.0)),
-            );
+            let amount = (rotation.stiffness * DEGREE * dt).min(1.0) * FITTED_STIFFNESS_GAIN;
+            let rest = conjugate(half_angles(self.euler));
+            self.velocity = multiply(slerp(IDENTITY, rest, amount), self.velocity);
         }
-        let turn = slerp(IDENTITY, self.velocity, (dt / FRAME).min(1.0));
-        let turned = crate::matrix::mat4_mul(
-            &super::super::pose::matrix(turn, [0.0; VECTOR_AXES], [1.0; VECTOR_AXES]),
-            &crate::matrix::model_matrix([0.0; VECTOR_AXES], [1.0; VECTOR_AXES], self.euler),
-        );
-        self.euler = angles(&turned);
-        if !rotation.rigid {
-            self.euler = self.euler.map(wrap);
-            self.lock(rotation);
+        if let Some(limit) = rotation.torque {
+            self.velocity = clamp_torque(self.velocity, limit);
         }
-        if let Some([low, high]) = rotation.limits {
-            let free = self.euler;
-            self.euler = std::array::from_fn(|axis| free[axis].max(low[axis]).min(high[axis]));
-            let excess = half_angles(std::array::from_fn(|axis| free[axis] - self.euler[axis]));
-            self.velocity = multiply(conjugate(excess), self.velocity);
+        let before = self.euler;
+        self.euler = self.follow(self.velocity, scale, twist);
+        if rotation.settles() {
+            self.rebound(rotation, before, scale);
         }
-        if rotation.rigid {
-            self.lock(rotation);
-        }
-        self.velocity = slerp(self.velocity, IDENTITY, (dt * rotation.friction).min(1.0));
+        self.velocity = slerp(self.velocity, IDENTITY, damping);
     }
 
-    fn lock(&mut self, rotation: &Rotation) {
+    fn lag(&mut self, rotation: &Rotation, behind: [f32; VECTOR_AXES]) {
+        let arm = direction(&model_matrix(ORIGIN, UNIT_SCALE, self.euler), rotation.tip);
+        if !rotation.single() {
+            if dot3(arm, arm) > f32::MIN_POSITIVE && dot3(behind, behind) > f32::MIN_POSITIVE {
+                let pull = between(normalize(arm), normalize(behind));
+                self.euler = self.follow(pull, rotation.inertia * FITTED_INERTIA_GAIN, None);
+            }
+            return;
+        }
+        let free = rotation.free();
+        let flat = |vector: [f32; VECTOR_AXES]| {
+            let kept: [f32; VECTOR_AXES] =
+                std::array::from_fn(|axis| vector[axis] * (1.0 - free[axis]));
+            let floor = (dot3(vector, vector) * RELATIVE).max(f32::MIN_POSITIVE);
+            (dot3(kept, kept) > floor).then_some(kept)
+        };
+        let (Some(arm), Some(behind)) = (flat(arm), flat(behind)) else { return };
+        let sine = dot3(free, cross3(arm, behind));
+        let cosine = dot3(arm, behind);
+        let turn = if sine == 0.0 && cosine < 0.0 { PI } else { sine.atan2(cosine) };
+        let turn = turn * rotation.inertia * FITTED_INERTIA_GAIN;
+        self.euler = std::array::from_fn(|axis| self.euler[axis] + free[axis] * turn);
+    }
+
+    fn follow(
+        &self,
+        turn: Quaternion,
+        amount: f32,
+        twist: Option<[f32; VECTOR_AXES]>,
+    ) -> [f32; VECTOR_AXES] {
+        let Some(free) = twist else {
+            let partial =
+                super::super::pose::matrix(slerp(IDENTITY, turn, amount), ORIGIN, UNIT_SCALE);
+            return angles(&mat4_mul(&partial, &model_matrix(ORIGIN, UNIT_SCALE, self.euler)));
+        };
+        let [w, x, y, z] = turn;
+        let along = dot3(free, [x, y, z]);
+        let along = if w < 0.0 { -along } else { along };
+        let angle = 2.0 * along.atan2(w.abs()) * amount;
+        std::array::from_fn(|axis| self.euler[axis] + free[axis] * angle)
+    }
+
+    fn fall(&mut self, tip: [f32; VECTOR_AXES], gravity: [f32; VECTOR_AXES], dt: f32) {
+        let arm = direction(&model_matrix(ORIGIN, UNIT_SCALE, self.euler), tip);
+        if dot3(tip, tip) <= f32::MIN_POSITIVE || dot3(arm, arm) <= f32::MIN_POSITIVE {
+            return;
+        }
+        let toward = normalize(arm);
+        let along = dot3(gravity, toward);
+        let target: [f32; VECTOR_AXES] =
+            std::array::from_fn(|axis| arm[axis] - (gravity[axis] - along * toward[axis]));
+        if dot3(target, target) <= f32::MIN_POSITIVE {
+            return;
+        }
+        let pull = slerp(IDENTITY, between(normalize(target), toward), dt);
+        self.velocity = multiply(pull, self.velocity);
+    }
+
+    fn settle(&mut self, rotation: &Rotation) -> [bool; VECTOR_AXES] {
+        let [x, y, z] = self.euler;
+        if rotation.locked == Y_FREE && x.abs() > FRAC_PI_2 && z.abs() > FRAC_PI_2 {
+            self.euler = [wrap(x + PI), wrap(PI - y), wrap(z + PI)];
+        }
+        if !rotation.rigid && rotation.twist().is_none() {
+            for (angle, locked) in self.euler.iter_mut().zip(rotation.locked) {
+                if !locked {
+                    *angle = wrap(*angle);
+                }
+            }
+        }
+        let unclamped = self.euler;
+        if let Some([low, high]) = rotation.limits {
+            self.euler =
+                std::array::from_fn(|axis| self.euler[axis].max(low[axis]).min(high[axis]));
+        }
         for (angle, locked) in self.euler.iter_mut().zip(rotation.locked) {
             if locked {
                 *angle = 0.0;
             }
         }
+        std::array::from_fn(|axis| unclamped[axis] != self.euler[axis])
+    }
+
+    fn rebound(&mut self, rotation: &Rotation, before: [f32; VECTOR_AXES], scale: f32) {
+        let mut marks = self.settle(rotation);
+        if let Some(limits) = rotation.limits {
+            for (axis, mark) in marks.iter_mut().enumerate() {
+                let angle = self.euler[axis];
+                let bound = limits.iter().any(|limit| limit[axis] == angle);
+                *mark |= angle != before[axis] && bound;
+            }
+        }
+        if !marks.contains(&true) || scale <= 0.0 {
+            return;
+        }
+        let chosen =
+            std::array::from_fn(|axis| if marks[axis] { self.euler[axis] } else { before[axis] });
+        let moved = multiply(half_angles(self.euler), conjugate(half_angles(chosen)));
+        self.velocity = slerp(IDENTITY, moved, 1.0 / scale);
     }
 
     pub(super) fn finite(&self) -> bool {
@@ -103,7 +208,39 @@ impl Swing {
     }
 }
 
-fn angles(matrix: &Mat4) -> [f32; VECTOR_AXES] {
+fn rates(friction: f32, dt: f32) -> (f32, f32) {
+    let frames = dt / FRAME;
+    let share = (friction * FRAME).min(1.0);
+    if frames == 1.0 || share <= f32::EPSILON {
+        return (share * frames, frames);
+    }
+    let damping = (1.0 - f64::from(1.0 - share).powf(f64::from(frames))) as f32;
+    (damping, damping / share)
+}
+
+fn clamp_torque(turn: Quaternion, limit: f32) -> Quaternion {
+    let [mut w, mut x, mut y, mut z] = turn;
+    if limit < OPEN_TORQUE {
+        w = w.abs().max(f32::EPSILON).copysign(w);
+        let bound = w.abs() * (limit.max(0.0) * DEGREE * 0.5).tan();
+        [x, y, z] = [x, y, z].map(|value| value.max(-bound).min(bound));
+    }
+    unit([w, x, y, z])
+}
+
+fn dot4(turn: Quaternion) -> f32 {
+    turn.iter().map(|value| value * value).sum()
+}
+
+fn unit(turn: Quaternion) -> Quaternion {
+    let length = dot4(turn).sqrt();
+    if length <= 0.0 {
+        return IDENTITY;
+    }
+    turn.map(|value| value / length)
+}
+
+pub(in crate::puppet) fn angles(matrix: &Mat4) -> [f32; VECTOR_AXES] {
     let at = |column: usize, row: usize| matrix[BIND_BASIS[column][row]];
     let z = at(0, 1).atan2(at(0, 0));
     let y = (-at(0, 2)).atan2((at(2, 2) * at(2, 2) + at(1, 2) * at(1, 2)).sqrt());
@@ -138,7 +275,7 @@ fn conjugate([w, x, y, z]: Quaternion) -> Quaternion {
     [w, -x, -y, -z]
 }
 
-fn slerp(from: Quaternion, mut to: Quaternion, amount: f32) -> Quaternion {
+pub(in crate::puppet) fn slerp(from: Quaternion, mut to: Quaternion, amount: f32) -> Quaternion {
     let [fw, fx, fy, fz] = from;
     let [tw, tx, ty, tz] = to;
     let mut cosine = fy * ty + fw * tw + fz * tz + fx * tx;
@@ -157,7 +294,7 @@ fn slerp(from: Quaternion, mut to: Quaternion, amount: f32) -> Quaternion {
     std::array::from_fn(|index| (from[index] * far + to[index] * near) / sine)
 }
 
-fn between(from: [f32; VECTOR_AXES], to: [f32; VECTOR_AXES]) -> Quaternion {
+pub(in crate::puppet) fn between(from: [f32; VECTOR_AXES], to: [f32; VECTOR_AXES]) -> Quaternion {
     let cosine = dot3(from, to);
     if cosine >= PARALLEL || cosine.is_nan() {
         return IDENTITY;
@@ -176,11 +313,11 @@ fn between(from: [f32; VECTOR_AXES], to: [f32; VECTOR_AXES]) -> Quaternion {
     [FRAC_PI_2.cos(), x, y, z]
 }
 
-fn length(vector: [f32; VECTOR_AXES]) -> f32 {
+pub(in crate::puppet) fn length(vector: [f32; VECTOR_AXES]) -> f32 {
     dot3(vector, vector).sqrt()
 }
 
-fn normalize(vector: [f32; VECTOR_AXES]) -> [f32; VECTOR_AXES] {
+pub(in crate::puppet) fn normalize(vector: [f32; VECTOR_AXES]) -> [f32; VECTOR_AXES] {
     let scale = 1.0 / length(vector);
     vector.map(|value| value * scale)
 }

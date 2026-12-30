@@ -235,8 +235,7 @@ pub(super) fn view(
     texture.extent = target.extent;
     texture.effect = effect;
     build.renderer.point_slot_at(&texture, target.view);
-    let slot = build.textures.len();
-    build.textures.push(texture);
+    let slot = build.textures.push(texture);
     Ok(slot)
 }
 

@@ -1,5 +1,5 @@
 use super::model::{COLOR_RANGE, WaitSems};
-use crate::ffmpeg_vulkan;
+use crate::vk::recode::{Nv12Source, Recode};
 use crate::vk::{ExportImage, RenderTarget, Renderer, SceneTarget};
 use anyhow::{Result, anyhow};
 use ash::vk;
@@ -139,131 +139,20 @@ impl Renderer {
         height: u32,
     ) -> Result<()> {
         self.wait_render()?;
-        let frame =
-            ffmpeg_vulkan::Frame::from_video(frame).ok_or_else(|| anyhow!("no AVVkFrame"))?.lock();
-        if !frame.held() {
-            return Err(anyhow!("cannot lock AVVkFrame"));
-        }
-        let image_count = frame.image_count();
-        if image_count != 1 {
-            return Err(anyhow!(
-                "NV12 copy requires one multiplane AVVkFrame image, got {image_count}"
-            ));
-        }
-        let format = frame.format(0);
-        if format != vk::Format::G8_B8R8_2PLANE_420_UNORM {
-            return Err(anyhow!(
-                "NV12 copy requires an NV12 AVVkFrame image, got {}",
-                format.as_raw()
-            ));
-        }
-        let semaphores = [frame.semaphore(0)];
-        if semaphores[0] == vk::Semaphore::null() {
-            return Err(anyhow!("NV12 copy requires an AVVkFrame timeline semaphore"));
-        }
-        let wait_values = [frame.semaphore_value(0)];
-        let signal_values = [wait_values[0]
-            .checked_add(1)
-            .ok_or_else(|| anyhow!("AVVkFrame semaphore value overflow"))?];
-        self.begin_frame_cmd()?;
-        let acquire = export.owner.acquire(export.ready, self.queue_family);
-        let release = export.owner.release(self.queue_family);
+        let source = Nv12Source::lock(frame)?;
+        let recode = self.recode.get_or_insert_with(|| Recode::new(&self.device));
+        recode.prepare(&source, export)?;
         unsafe {
-            let pre = [
-                vk::ImageMemoryBarrier::default()
-                    .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
-                    .dst_access_mask(vk::AccessFlags::TRANSFER_READ)
-                    .old_layout(frame.layout(0))
-                    .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
-                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .image(frame.image(0))
-                    .subresource_range(COLOR_RANGE),
-                vk::ImageMemoryBarrier::default()
-                    .src_access_mask(vk::AccessFlags::empty())
-                    .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                    .old_layout(if export.ready {
-                        vk::ImageLayout::GENERAL
-                    } else {
-                        vk::ImageLayout::UNDEFINED
-                    })
-                    .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-                    .src_queue_family_index(acquire.src)
-                    .dst_queue_family_index(acquire.dst)
-                    .image(export.image)
-                    .subresource_range(COLOR_RANGE),
-            ];
-            self.device.cmd_pipeline_barrier(
+            self.device.begin_command_buffer(
                 self.cmd,
-                vk::PipelineStageFlags::TOP_OF_PIPE,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::DependencyFlags::empty(),
-                &[],
-                &[],
-                &pre,
-            );
-            for (aspect, div) in
-                [(vk::ImageAspectFlags::PLANE_0, 1), (vk::ImageAspectFlags::PLANE_1, 2)]
-            {
-                let sub = vk::ImageSubresourceLayers {
-                    aspect_mask: aspect,
-                    mip_level: 0,
-                    base_array_layer: 0,
-                    layer_count: 1,
-                };
-                self.device.cmd_copy_image(
-                    self.cmd,
-                    frame.image(0),
-                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    export.image,
-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    &[vk::ImageCopy {
-                        src_subresource: sub,
-                        src_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
-                        dst_subresource: sub,
-                        dst_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
-                        extent: vk::Extent3D { width: width / div, height: height / div, depth: 1 },
-                    }],
-                );
-            }
-            let post = [vk::ImageMemoryBarrier::default()
-                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                .dst_access_mask(vk::AccessFlags::MEMORY_READ)
-                .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-                .new_layout(vk::ImageLayout::GENERAL)
-                .src_queue_family_index(release.src)
-                .dst_queue_family_index(release.dst)
-                .image(export.image)
-                .subresource_range(COLOR_RANGE)];
-            self.device.cmd_pipeline_barrier(
-                self.cmd,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::PipelineStageFlags::BOTTOM_OF_PIPE,
-                vk::DependencyFlags::empty(),
-                &[],
-                &[],
-                &post,
-            );
-            self.device.end_command_buffer(self.cmd)?;
-            let commands = [self.cmd];
-            let stages = [vk::PipelineStageFlags::ALL_COMMANDS];
-            let mut timeline = vk::TimelineSemaphoreSubmitInfo::default()
-                .wait_semaphore_values(&wait_values)
-                .signal_semaphore_values(&signal_values);
-            let submit = vk::SubmitInfo::default()
-                .push_next(&mut timeline)
-                .wait_semaphores(&semaphores)
-                .wait_dst_stage_mask(&stages)
-                .signal_semaphores(&semaphores)
-                .command_buffers(&commands);
-            self.submit_fenced(&[submit])?;
+                &vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )?;
         }
-        frame.commit(
-            0,
-            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-            vk::AccessFlags::TRANSFER_READ,
-            signal_values[0],
-        );
+        recode.record(self.cmd, self.queue_family, &source, export, vk::Extent2D { width, height });
+        unsafe { self.device.end_command_buffer(self.cmd)? };
+        source.submit(self.cmd, |submits| self.submit_fenced(submits))?;
+        source.commit(export);
         export.ready = true;
         Ok(())
     }

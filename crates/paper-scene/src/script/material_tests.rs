@@ -53,7 +53,7 @@ fn probe_host(scene: &mut serde_json::Value) -> SceneScripts {
         ),
     ]))
     .unwrap();
-    let assets = crate::effects::Assets::discover(Some(""));
+    let assets = crate::effects::Assets::new(None);
     let images = crate::model::ImageResources::new(&package, &assets);
     SceneScripts::load_with_storage(
         scene,

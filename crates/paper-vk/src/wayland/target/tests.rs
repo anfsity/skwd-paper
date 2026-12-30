@@ -1,6 +1,6 @@
 use super::{
     all_surfaces_presented_after, commit_due, desktop_is_kwin, input_passthrough_for,
-    return_free_buffer, session_flag_enabled, viewport_crop,
+    namespace_for, return_free_buffer, session_flag_enabled, viewport_crop,
 };
 use paper_geom::FillMode;
 
@@ -243,4 +243,20 @@ fn scene_reexec_keeps_retained_outputs() {
     super::retain_output_args(&mut args, &["DP-3".into()]).unwrap();
     assert_eq!(args[1], "DP-3");
     assert_eq!(args[4], "/scene/cat");
+}
+
+#[test]
+fn kwin_wallpaper_is_desktop() {
+    assert_eq!(namespace_for(None, true), "desktop");
+    assert_eq!(namespace_for(None, false), "skwd-wall-vk");
+    assert_eq!(namespace_for(Some("skwd-paper-backdrop".into()), true), "skwd-paper-backdrop");
+}
+
+#[test]
+fn reexec_stays_revealed() {
+    let mut args = vec!["skwd-wall-vk".to_owned()];
+    assert!(super::starts_hidden(true, &args));
+    assert!(!super::starts_hidden(false, &args));
+    args.push(super::REVEALED_ARG.to_owned());
+    assert!(!super::starts_hidden(true, &args));
 }

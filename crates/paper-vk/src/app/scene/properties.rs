@@ -83,10 +83,25 @@ impl Group {
         properties: &Properties,
         ctl: &mut crate::ctl::Ctl,
     ) -> bool {
-        if source.change(directory, properties)
-            == paper_scene::effects::customshader::Change::Unchanged
+        let reloads = paper_scene::settings::RELOAD_KEYS
+            .iter()
+            .any(|name| source.properties.get(*name) != properties.get(*name));
+        if reloads {
+            return false;
+        }
+        let started = std::time::Instant::now();
+        let scene = paper_scene::settings::scene_part(properties);
+        if paper_scene::settings::scene_part(&source.properties) == scene
+            || source.change(directory, properties)
+                == paper_scene::effects::customshader::Change::Unchanged
         {
+            self.apply_settings(directory, properties);
             source.properties.clone_from(properties);
+            tracing::info!(
+                update_us = started.elapsed().as_micros(),
+                settings_only = true,
+                "skwd-wall-vk: scene properties updated"
+            );
             return true;
         }
         if self.frozen
@@ -98,7 +113,6 @@ impl Group {
         self.sync_sound_states(ctl);
         let Some(scripts) = self.scripts.as_mut() else { return false };
         let Some(host) = scripts.host.as_mut() else { return false };
-        let started = std::time::Instant::now();
         let effective = resolved(directory, properties);
         match host.update_properties(&effective) {
             Ok(true) => {}
@@ -113,9 +127,8 @@ impl Group {
             tracing::warn!("scene properties need a rebuild: {error:#}");
             return false;
         }
-        for (id, op) in self.take_script_sounds() {
-            ctl.scene_sound(&id, op);
-        }
+        self.apply_script_sounds(ctl);
+        self.apply_settings(directory, properties);
         source.properties.clone_from(properties);
         tracing::info!(
             update_us = started.elapsed().as_micros(),

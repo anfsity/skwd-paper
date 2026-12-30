@@ -32,6 +32,8 @@ pub(crate) struct Cli {
     pub(crate) stream_logical: Vec<String>,
     #[arg(long = "stream-no-header")]
     pub(crate) stream_no_header: bool,
+    #[arg(long = "widgets-scene")]
+    pub(crate) widgets_scene: Option<String>,
 }
 
 impl Cli {

@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
+publish = false
 description = "Single-source sand grain transition GLSL, composed per graphics API dialect"
 
 [dependencies]

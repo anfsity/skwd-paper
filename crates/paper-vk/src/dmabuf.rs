@@ -1,7 +1,21 @@
 pub(crate) const FOURCC_XR24: u32 = 0x3432_5258;
+pub(crate) const BYTES_PER_PIXEL: u32 = 4;
 pub(crate) const FOURCC_NV12: u32 = 0x3231_564e;
 pub(crate) const DRM_MOD_LINEAR: u64 = 0;
 pub(crate) const DRM_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Colours {
+    Rgb,
+    Recoded,
+    Picture { full_range: bool },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Nv12Route {
+    Recode,
+    Declare,
+}
 
 pub(crate) fn format_supported(formats: &[(u32, u64)], fourcc: u32, modifier: u64) -> bool {
     formats

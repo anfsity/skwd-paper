@@ -71,19 +71,25 @@ fn offline_shortcuts_are_dropped() {
     assert_eq!(&commands[..count], &[Shortcut::Pause as u8]);
 }
 
-#[test]
-#[ignore = "requires isolated session bus"]
-fn mpris_shortcuts() {
-    let expected = std::env::var("SKWD_TEST_MEDIA_BUS").expect("private test bus");
-    assert_eq!(std::env::var("DBUS_SESSION_BUS_ADDRESS").unwrap(), expected);
-    let connection = Connection::new_session().unwrap();
+fn serve_player(
+    running: &Arc<std::sync::atomic::AtomicBool>,
+    calls: Option<std::sync::mpsc::Sender<String>>,
+) -> std::thread::JoinHandle<()> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    let connection = loop {
+        if let Ok(connection) = Connection::new_session() {
+            break connection;
+        }
+        assert!(std::time::Instant::now() < deadline, "player bus");
+        std::thread::sleep(Duration::from_millis(10));
+    };
     connection.request_name("org.mpris.MediaPlayer2.SkwdTest", false, true, false).unwrap();
-    let running = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let active = running.clone();
-    let (sent, received) = std::sync::mpsc::channel();
-    let server = std::thread::spawn(move || {
+    std::thread::spawn(move || {
         while active.load(std::sync::atomic::Ordering::Relaxed) {
-            connection.channel().read_write(Some(Duration::from_millis(20))).unwrap();
+            if connection.channel().read_write(Some(Duration::from_millis(20))).is_err() {
+                return;
+            }
             while let Some(message) = connection.channel().pop_message() {
                 if message.msg_type() != dbus::MessageType::MethodCall {
                     continue;
@@ -95,13 +101,25 @@ fn mpris_shortcuts() {
                         .insert("PlaybackStatus".into(), Variant(Box::new("Playing".to_owned())));
                     message.method_return().append1(properties)
                 } else {
-                    sent.send(method).unwrap();
+                    if let Some(calls) = &calls {
+                        calls.send(method).unwrap();
+                    }
                     message.method_return()
                 };
-                connection.channel().send(reply).unwrap();
+                let _ = connection.channel().send(reply);
             }
         }
-    });
+    })
+}
+
+#[test]
+#[ignore = "requires isolated session bus"]
+fn mpris_shortcuts() {
+    let expected = std::env::var("SKWD_TEST_MEDIA_BUS").expect("private test bus");
+    assert_eq!(std::env::var("DBUS_SESSION_BUS_ADDRESS").unwrap(), expected);
+    let running = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let (sent, received) = std::sync::mpsc::channel();
+    let server = serve_player(&running, Some(sent));
     let mut media = Media::start().unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while !media.has_pending() {
@@ -134,6 +152,8 @@ fn media_bus_reconnects() {
     assert_eq!(std::env::var("DBUS_SESSION_BUS_ADDRESS").unwrap(), expected);
     let marker = std::env::var("SKWD_TEST_MEDIA_EVENTS").expect("test progress path");
     let media = Media::start().unwrap();
+    let running = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let mut players = Vec::new();
     for (index, online) in [false, true, false, true].into_iter().enumerate() {
         let deadline = std::time::Instant::now() + Duration::from_secs(15);
         loop {
@@ -147,6 +167,13 @@ fn media_bus_reconnects() {
         }
         assert!(media.wake_fd().is_some());
         std::fs::write(&marker, index.to_string()).unwrap();
+        if !online {
+            players.push(serve_player(&running, None));
+        }
+    }
+    running.store(false, std::sync::atomic::Ordering::Relaxed);
+    for player in players {
+        player.join().unwrap();
     }
 }
 
@@ -155,4 +182,9 @@ fn missing_art_keeps_colours() {
     let event = thumbnail_event(None);
     assert_eq!(event["hasThumbnail"], false);
     assert_eq!(event["primaryColor"], serde_json::json!([0, 0, 0]));
+}
+
+#[test]
+fn idle_bus_status() {
+    assert_eq!(idle(), serde_json::json!({"mediaStatusChanged":{"enabled":false}}));
 }

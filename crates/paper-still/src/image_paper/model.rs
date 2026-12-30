@@ -10,6 +10,7 @@ use smithay_client_toolkit::{
     subcompositor::SubcompositorState,
 };
 use std::collections::HashMap;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use wayland_client::{
@@ -22,6 +23,8 @@ use wayland_protocols::wp::viewporter::client::{
 use wayland_protocols_wlr::layer_shell::v1::client::{
     zwlr_layer_shell_v1::ZwlrLayerShellV1, zwlr_layer_surface_v1::ZwlrLayerSurfaceV1,
 };
+
+pub(super) type PendingCommands = Arc<Mutex<std::collections::VecDeque<(Instant, StillCommand)>>>;
 
 pub(super) struct ReadyBuffer {
     pub(super) buffer: BufferSet,
@@ -71,8 +74,9 @@ pub(super) struct App {
     pub(super) transparent: Option<BufferSet>,
     pub(super) surfaces: Vec<SurfaceState>,
     pub(super) startup_readiness: StartupReadiness,
+    pub(super) swap_token: Option<u64>,
     pub(super) persist: bool,
-    pub(super) pending_cmd: Arc<Mutex<std::collections::VecDeque<StillCommand>>>,
+    pub(super) pending_cmd: PendingCommands,
     pub(super) namespace: String,
     pub(super) layer: paper_control::Layer,
     pub(super) blur: f32,
@@ -81,6 +85,10 @@ pub(super) struct App {
     pub(super) slide: Option<SlideAnim>,
     pub(super) pending_preload: Vec<String>,
     pub(super) retired: Vec<BufferSet>,
+    pub(super) orphaned: Arc<AtomicBool>,
+    pub(super) orphan_hold: Option<Duration>,
+    pub(super) hold_until: Option<Instant>,
+    pub(super) blanked: bool,
 }
 
 pub(super) struct SurfaceState {
