@@ -7,3 +7,8 @@ usr/share/licenses/skwd-paper/third-party/dav1d-BSD-2-Clause.txt
 usr/share/licenses/skwd-paper/third-party/ffmpeg-sys-the-third-LICENSE
 usr/share/licenses/skwd-paper/third-party/libyuv-BSD-3-Clause.txt
 usr/share/licenses/skwd-paper/third-party/three-js-LICENSE
+usr/share/licenses/skwd-paper/third-party/zstd-BSD-3-Clause.txt
+usr/share/licenses/skwd-paper/third-party/zstd-crate-MIT.txt
+usr/share/licenses/skwd-paper/third-party/zstd-safe-BSD-3-Clause.txt
+usr/share/licenses/skwd-paper/third-party/zstd-sys-BSD-3-Clause.txt
+usr/share/licenses/skwd-paper/third-party/zstd-sys-bindings-BSD-3-Clause.txt

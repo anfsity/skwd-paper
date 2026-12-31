@@ -1,5 +1,3 @@
-const vec3 CUTOUT_BLUE = vec3(0.72549020, 0.78431373, 1.0);
-const vec3 CUTOUT_ORANGE = vec3(1.0, 0.32941176, 0.18039216);
 const vec2 CUTOUT_ENTER = vec2(0.025, 0.17);
 const vec2 CUTOUT_SHIFT = vec2(0.32, 0.44);
 const vec2 CUTOUT_RELEASE = vec2(0.68, 0.965);
@@ -41,12 +39,12 @@ void main() {
     vec2 p = v_uv * u_res;
 
     vec4 result = texture(u_tex_old, v_uv);
-    result = studio_over(result, vec4(STUDIO_IVORY, 1.0), enter);
+    result = studio_over(result, vec4(SLOT_BACKDROP, 1.0), enter);
     if (p.x >= u_res.x * (1.0 - media)) {
-        result = studio_over(result, vec4(CUTOUT_BLUE, 1.0), enter);
+        result = studio_over(result, vec4(SLOT_PANEL, 1.0), enter);
     }
     if (p.y >= u_res.y * (1.0 - colour)) {
-        result = studio_over(result, vec4(CUTOUT_ORANGE, 1.0), enter);
+        result = studio_over(result, vec4(SLOT_SECOND_PANEL, 1.0), enter);
     }
 
     float radius = mix(unit * CUTOUT_RADIUS, length(u_res), release);

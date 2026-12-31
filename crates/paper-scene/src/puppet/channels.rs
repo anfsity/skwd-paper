@@ -13,6 +13,8 @@ pub const INDEX_BYTES: usize = size_of::<[u32; COMPONENTS]>();
 const UV_BYTES: usize = size_of::<[f32; COMPONENTS]>();
 pub const STRIDE: usize = POSITION_BYTES + INDEX_BYTES + UV_BYTES;
 const BOUNDS_BYTES: usize = size_of::<[f32; 6]>();
+const VERSIONS: [&[u8; 8]; 4] =
+    [super::MAGIC_17, super::MAGIC_19, super::MAGIC_21, super::MAGIC_23];
 
 #[derive(Debug, PartialEq)]
 pub struct Geometry {
@@ -58,16 +60,10 @@ pub(super) fn parse(bytes: &[u8], start: usize, end: usize) -> Result<Option<Geo
         return Ok(None);
     }
     ensure!(count == 2, "puppet auxiliary mesh count unsupported");
-    let version = match bytes.get(..super::MAGIC_23.len()) {
-        Some(version)
-            if version == super::MAGIC_23
-                || version == super::MAGIC_21
-                || version == super::MAGIC_19 =>
-        {
-            version
-        }
-        _ => return Err(anyhow!("puppet channel mesh version unsupported")),
-    };
+    let version = bytes
+        .get(..super::MAGIC_23.len())
+        .filter(|magic| VERSIONS.iter().any(|known| magic == known))
+        .ok_or_else(|| anyhow!("puppet channel mesh version unsupported"))?;
     let bytes = bytes.get(..end).ok_or_else(|| anyhow!("puppet channel mesh bounds"))?;
     let mut at = start;
     tail(bytes, &mut at, version)?;
@@ -116,19 +112,18 @@ fn validate(vertices: &[u8], rows: usize) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn clip(bytes: &[u8], at: &mut usize, duration: u32) -> Result<Clip> {
+pub(super) fn clip(bytes: &[u8], at: &mut usize, samples: usize) -> Result<Clip> {
     let count = read_u32(bytes, at)? as usize;
     ensure!(count <= MAX_ROWS * COMPONENTS, "puppet texture channel count exceeds limit");
-    Ok(Clip { tracks: tracks(bytes, at, duration, count)? })
+    Ok(Clip { tracks: tracks(bytes, at, samples, count)? })
 }
 
 pub(super) fn tracks(
     bytes: &[u8],
     at: &mut usize,
-    duration: u32,
+    samples: usize,
     count: usize,
 ) -> Result<Vec<Vec<f32>>> {
-    let samples = duration as usize + 1;
     ensure!(
         count.saturating_mul(samples) <= super::MAX_ANIMATION_SAMPLES,
         "puppet scalar samples exceed limit"

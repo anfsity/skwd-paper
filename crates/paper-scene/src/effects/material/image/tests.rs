@@ -42,7 +42,8 @@ fn instance_asset_material() {
         ("shaders/custom.vert",b"attribute vec3 a_Position;\nuniform mat4 g_ModelViewProjectionMatrix;\nvoid main(){gl_Position=mul(vec4(a_Position,1.0),g_ModelViewProjectionMatrix);}"),
         ("shaders/custom.frag",b"uniform sampler2D g_Texture0;\nuniform sampler2D g_Texture1;\nuniform vec3 g_Tint; // {\"material\":\"Tint\"}\nvoid main(){\n#if TINT\ngl_FragColor=texSample2D(g_Texture0,vec2(0.5))*texSample2D(g_Texture1,vec2(0.5))*vec4(g_Tint,1.0);\n#else\ngl_FragColor=vec4(1.0);\n#endif\n}"),
     ])).unwrap();
-    let model = crate::model::load_with(&package, &Assets::discover(dir.path().to_str())).unwrap();
+    let model =
+        crate::model::load_with(&package, &Assets::discover(dir.path().to_str(), None)).unwrap();
     assert!(model.skipped.is_empty(), "{:?}", model.skipped);
     let layer = &model.layers[0];
     assert_eq!(layer.texture_name.as_deref(), Some("green"));
@@ -61,9 +62,9 @@ fn instance_scene_input() {
         ("materials/base.json", br#"{"passes":[{"shader":"custom","textures":["red"]}]}"#),
         ("materials/red.tex", &texture),
         ("shaders/custom.vert", b"attribute vec3 a_Position; uniform mat4 g_ModelViewProjectionMatrix; void main(){gl_Position=mul(vec4(a_Position,1.0),g_ModelViewProjectionMatrix);}"),
-        ("shaders/custom.frag", b"uniform sampler2D g_Texture0; void main(){gl_FragColor=texSample2D(g_Texture0,vec2(0.5));}"),
+        ("shaders/custom.frag", b"uniform sampler2D g_Texture0;\nvoid main(){gl_FragColor=texSample2D(g_Texture0,vec2(0.5));}"),
     ])).unwrap();
-    let model = crate::model::load_with(&package, &Assets::discover(Some(""))).unwrap();
+    let model = crate::model::load_with(&package, &Assets::new(None)).unwrap();
     assert!(model.skipped.is_empty(), "{:?}", model.skipped);
     let layer = &model.layers[0];
     assert!(layer.texture_name.is_none());
@@ -89,8 +90,10 @@ fn instance_alias_constant() {
         ("shaders/custom.vert", b"attribute vec3 a_Position; uniform mat4 g_ModelViewProjectionMatrix; void main(){gl_Position=mul(vec4(a_Position,1.0),g_ModelViewProjectionMatrix);}"),
         ("shaders/custom.frag", b"uniform vec3 g_Tint; // {\"material\":\"Tint\"}\nvoid main(){gl_FragColor=vec4(g_Tint,1.0);}"),
     ])).unwrap();
-    let assets = Assets::discover(Some(""))
-        .with_properties(std::collections::BTreeMap::from([("tint".into(), vec![1.0, 0.0, 0.0])]));
+    let assets = Assets::new(None).with_properties(std::collections::BTreeMap::from([(
+        "tint".into(),
+        vec![1.0, 0.0, 0.0].into(),
+    )]));
     let model = crate::model::load_with(&package, &assets).unwrap();
     assert!(model.skipped.is_empty(), "{:?}", model.skipped);
     let pass = &model.layers[0].material.as_ref().unwrap().pass;
@@ -107,7 +110,7 @@ fn effect_media_slots_merge() {
     let overrides = serde_json::json!([{"usertextures":[null,null,{"type":"system","name":"$mediaPreviousThumbnail"}]}]);
     let passes = super::super::super::build_material(
         &package,
-        &Assets::discover(Some("")),
+        &Assets::new(None),
         &material,
         Some(&overrides),
         None,

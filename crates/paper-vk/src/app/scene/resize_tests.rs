@@ -95,6 +95,7 @@ enum Fault {
     Target,
     Effect,
     Compose,
+    Uploads,
 }
 
 thread_local! {
@@ -105,6 +106,14 @@ thread_local! {
 
 pub(crate) fn fail_next_effect() {
     FAULT.set(Fault::Effect);
+}
+
+pub(crate) fn fail_next_uploads() {
+    FAULT.set(Fault::Uploads);
+}
+
+pub(crate) fn after_uploads() -> Result<()> {
+    fail_at(Fault::Uploads)
 }
 
 pub(crate) fn after_target() -> Result<()> {

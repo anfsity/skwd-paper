@@ -1,0 +1,35 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x_id = 0, local_size_y_id = 1) in;
+layout(push_constant) uniform PC { int picture; } pc;
+layout(binding = 0) uniform sampler2D luma;
+layout(binding = 1) uniform sampler2D chroma;
+layout(binding = 2, r8) uniform writeonly image2D luma_out;
+layout(binding = 3, rg8) uniform writeonly image2D chroma_out;
+#include "picture.glsl"
+const float BT601_KR = 0.299;
+const float BT601_KB = 0.114;
+const vec3 BT601_LUMA = vec3(BT601_KR, 1.0 - BT601_KR - BT601_KB, BT601_KB);
+const vec2 BT601_CHROMA_SPAN = vec2(2.0 * (1.0 - BT601_KB), 2.0 * (1.0 - BT601_KR));
+const int SUBSAMPLE = 2;
+vec3 chroma_rgb(vec2 c) {
+    vec2 uv = picture_chroma(c, pc.picture);
+    return RGB_FROM_CB * uv.x + RGB_FROM_CR * uv.y;
+}
+void main() {
+    ivec2 site = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(site, imageSize(chroma_out)))) return;
+    vec3 shift = chroma_rgb(texelFetch(chroma, site, 0).rg);
+    vec2 recoded = (shift.br - dot(BT601_LUMA, shift)) / BT601_CHROMA_SPAN;
+    imageStore(chroma_out, site, vec4(CHROMA_CENTRE + recoded / CHROMA_GAIN, 0.0, 0.0));
+    vec2 texel = 1.0 / vec2(textureSize(chroma, 0) * SUBSAMPLE);
+    for (int dy = 0; dy < SUBSAMPLE; dy++) {
+        for (int dx = 0; dx < SUBSAMPLE; dx++) {
+            ivec2 pos = site * SUBSAMPLE + ivec2(dx, dy);
+            if (any(greaterThanEqual(pos, imageSize(luma_out)))) continue;
+            vec3 rgb = chroma_rgb(texture(chroma, (vec2(pos) + 0.5) * texel).rg);
+            float y = picture_luma(texelFetch(luma, pos, 0).r, pc.picture) + dot(BT601_LUMA, rgb);
+            imageStore(luma_out, pos, vec4(LUMA_FLOOR + y / LUMA_GAIN));
+        }
+    }
+}

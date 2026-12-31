@@ -101,7 +101,7 @@ fn sun_loop_emitted() {
         ("shaders/light.frag", fragment),
     ]))
     .unwrap();
-    let assets = crate::effects::Assets::discover(Some("/nonexistent"));
+    let assets = crate::effects::Assets::new(None);
     let model = crate::model::load_with(&package, &assets).unwrap();
     let pass = &model.layers[0].effects[0].passes[0];
     let source = &pass.hlsl.as_ref().unwrap().fragment;
@@ -126,7 +126,7 @@ fn cascade_loop_emitted() {
         ("shaders/light.frag", fragment),
     ]))
     .unwrap();
-    let assets = crate::effects::Assets::discover(Some("/nonexistent"));
+    let assets = crate::effects::Assets::new(None);
     let model = crate::model::load_with(&package, &assets).unwrap();
     assert!(model.skipped.is_empty(), "{:?}", model.skipped);
     let pass = &model.layers[0].effects[0].passes[0];

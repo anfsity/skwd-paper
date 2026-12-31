@@ -1,0 +1,12 @@
+{
+  "format": 1,
+  "decoders": {
+    "h264": { "h264": ["cuda", "vaapi", "vulkan"] },
+    "hevc": { "hevc": ["cuda", "vaapi", "vulkan"] },
+    "vp9": { "vp9": ["cuda", "vaapi", "vulkan"] },
+    "av1": { "av1": ["cuda", "vaapi", "vulkan"], "libdav1d": [] }
+  },
+  "encoders": ["av1_vaapi", "hevc_vaapi", "h264_vaapi", "hevc_vulkan", "h264_vulkan"],
+  "muxers": ["mp4"],
+  "shader_compiler": "lib/skwd-paper/libdxcompiler.so"
+}

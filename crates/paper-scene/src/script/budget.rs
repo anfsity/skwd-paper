@@ -20,7 +20,48 @@ impl Default for Limits {
     }
 }
 
+#[derive(Clone, Default)]
+pub(crate) enum Clock {
+    #[default]
+    Real,
+    #[cfg(test)]
+    Manual(Rc<Cell<Instant>>),
+}
+
+impl Clock {
+    pub(super) fn now(&self) -> Instant {
+        match self {
+            Self::Real => Instant::now(),
+            #[cfg(test)]
+            Self::Manual(now) => now.get(),
+        }
+    }
+}
+
+#[cfg(test)]
+impl Clock {
+    pub(super) const ADVANCE: &str = "advanceClock";
+
+    pub(super) fn manual() -> Self {
+        Self::Manual(Rc::new(Cell::new(Instant::now())))
+    }
+
+    pub(super) fn advance(&self, by: Duration) {
+        let Self::Manual(now) = self else { panic!("real clock") };
+        now.set(now.get() + by);
+    }
+
+    pub(super) fn bind(self, context: &rquickjs::Context) -> rquickjs::Result<()> {
+        let Self::Manual(_) = self else { return Ok(()) };
+        let advance = move |ms: u64| self.advance(Duration::from_millis(ms));
+        context.with(|ctx| {
+            ctx.globals().set(Self::ADVANCE, rquickjs::Function::new(ctx.clone(), advance)?)
+        })
+    }
+}
+
 pub(super) struct Budget {
+    clock: Clock,
     deadline: Cell<Instant>,
     allowance: Cell<Duration>,
     spent: Cell<Duration>,
@@ -28,13 +69,18 @@ pub(super) struct Budget {
 }
 
 impl Budget {
-    pub(super) fn new(allowance: Duration) -> Rc<Self> {
+    pub(super) fn new(allowance: Duration, clock: Clock) -> Rc<Self> {
         Rc::new(Self {
-            deadline: Cell::new(Instant::now() + allowance),
+            deadline: Cell::new(clock.now() + allowance),
+            clock,
             allowance: Cell::new(allowance),
             spent: Cell::new(Duration::ZERO),
             depth: Cell::new(0),
         })
+    }
+
+    pub(super) fn now(&self) -> Instant {
+        self.clock.now()
     }
 
     pub(super) fn get(&self) -> Instant {
@@ -42,11 +88,11 @@ impl Budget {
     }
 
     pub(super) fn exhausted(&self) -> bool {
-        Instant::now() >= self.deadline.get()
+        self.clock.now() >= self.deadline.get()
     }
 
     pub(super) fn enter(self: &Rc<Self>) -> Entry {
-        let started = Instant::now();
+        let started = self.clock.now();
         if self.depth.replace(self.depth.get() + 1) == 0 {
             self.deadline.set(started + self.allowance.get().saturating_sub(self.spent.get()));
         }
@@ -63,7 +109,7 @@ impl Budget {
     }
 
     pub(super) fn cleanup(&self) {
-        self.deadline.set(Instant::now() + CLEANUP_BUDGET);
+        self.deadline.set(self.clock.now() + CLEANUP_BUDGET);
     }
 
     pub(super) fn restore(&self, deadline: Instant) {
@@ -71,7 +117,7 @@ impl Budget {
     }
 
     pub(super) fn host(&self) -> Result<HostWork, &'static str> {
-        let started = Instant::now();
+        let started = self.clock.now();
         if started >= self.get() {
             return Err(HOST_EXHAUSTED);
         }
@@ -89,7 +135,8 @@ impl Drop for Entry {
         let depth = self.budget.depth.get() - 1;
         self.budget.depth.set(depth);
         if depth == 0 {
-            self.budget.spent.set(self.budget.spent.get() + self.started.elapsed());
+            let elapsed = self.budget.clock.now() - self.started;
+            self.budget.spent.set(self.budget.spent.get() + elapsed);
         }
     }
 }

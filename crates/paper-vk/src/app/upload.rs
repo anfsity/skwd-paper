@@ -1,9 +1,11 @@
 use super::readiness::{PresentationReadiness, signal_ready};
+use super::shared_upload::{Wait, wait_due};
+use crate::decode::picture::Picture;
 use crate::fill::mode_uv;
-use crate::timing::Pacer;
+use crate::timing::{Lag, Pacer};
 use crate::{ctl, decode, vk, wayland};
 use anyhow::{Context, Result, ensure};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 pub(super) fn run_upload(
     target: &mut wayland::Target,
@@ -20,10 +22,13 @@ pub(super) fn run_upload(
         && matches!(dec, decode::AnyDecoder::Vk(_));
     let (mut renderers, mut uvs, mut uploads) = build_render(target, &dec, dmabuf_path)?;
     let mut ctl = ctl::Ctl::start(video, mute, volume, true);
+    ctl.clock.set_timeline(dec.loop_length(), 1.0);
     let mut sw = ffmpeg_the_third::frame::Video::empty();
     let mut pacer = Pacer::new();
+    let mut lag = Lag::new(dec.loop_length());
     let mut readiness = PresentationReadiness::startup();
     let mut last_presented = None;
+    let mut held = None;
 
     loop {
         target.pump()?;
@@ -42,6 +47,8 @@ pub(super) fn run_upload(
                 &mut ctl,
             )?
         {
+            held = None;
+            lag = Lag::new(dec.loop_length());
             readiness.arm_swap();
         }
         target.sync_widgets(&mut ctl);
@@ -51,22 +58,38 @@ pub(super) fn run_upload(
             continue;
         }
         if was_paused {
-            pacer = Pacer::new();
+            pacer.realign();
         }
-        let pts = decode_frame(
-            &mut dec,
-            &mut sw,
-            &mut last_presented,
-            uploads.as_deref(),
-            &mut renderers,
-            &uvs,
-        )?;
-        let now = Instant::now();
-        let due = pacer.due(now, pts);
-        if due > now {
-            std::thread::sleep(due - now);
+        let pts = match held.take() {
+            Some(pts) => pts,
+            None => decode_frame(
+                &mut dec,
+                &mut sw,
+                &mut last_presented,
+                uploads.as_deref(),
+                &mut renderers,
+                &uvs,
+            )?,
+        };
+        let due = match wait_due(target, &mut pacer, &ctl, pts - dec.origin())? {
+            Wait::Due(due) => due,
+            Wait::Dropped => continue,
+            Wait::Interrupted => {
+                held = Some(pts);
+                continue;
+            }
+        };
+        let behind = lag.missed(due);
+        let picture = last_presented.as_ref().map(Picture::of).unwrap_or_default();
+        let requested = uploads.is_some() && target.request_presentation_feedback_at(0);
+        let drawn = paper_control::monotonic_ns();
+        draw_uploads(uploads.as_deref(), &mut renderers, &uvs, picture)?;
+        if requested {
+            pacer.latency.drawn(drawn);
         }
-        draw_uploads(uploads.as_deref(), &mut renderers, &uvs)?;
+        if behind {
+            lag.catch_up(&mut dec, &ctl.clock);
+        }
         if readiness.take_if_committed(true) {
             tracing::info!("skwd-wall-vk: upload-path source frame presented");
             signal_ready();
@@ -91,6 +114,7 @@ fn build_render(
     dmabuf_path: bool,
 ) -> Result<RenderSet> {
     let (video_w, video_h) = dec.dims();
+    let (shown_w, shown_h) = dec.shown_dims();
     let n_surf = if dmabuf_path { 1 } else { target.surface_count() };
     let mut renderers: Vec<vk::Renderer> = (0..n_surf)
         .map(|si| {
@@ -99,11 +123,12 @@ fn build_render(
         })
         .collect::<Result<_>>()
         .context("vulkan renderer")?;
+    super::readiness::swapchain_presentation();
     tracing::info!("skwd-wall-vk: {} renderer(s) up", renderers.len());
 
     let uvs: Vec<[f32; 4]> = renderers
         .iter()
-        .map(|rend| mode_uv(video_w, video_h, rend.extent.width, rend.extent.height))
+        .map(|rend| mode_uv(shown_w, shown_h, rend.extent.width, rend.extent.height))
         .collect();
     let uploads: Option<Vec<vk::UploadPath>> = if dmabuf_path {
         None
@@ -144,9 +169,10 @@ fn swap_upload(
     }
     *dec = nd;
     let (video_w, video_h) = dec.dims();
+    let (shown_w, shown_h) = dec.shown_dims();
     *uvs = renderers
         .iter()
-        .map(|rend| mode_uv(video_w, video_h, rend.extent.width, rend.extent.height))
+        .map(|rend| mode_uv(shown_w, shown_h, rend.extent.width, rend.extent.height))
         .collect();
     if let Some(old_ups) = uploads.take() {
         for (rend, up) in renderers.iter().zip(old_ups) {
@@ -159,8 +185,9 @@ fn swap_upload(
                 .collect::<Result<_>>()?,
         );
     }
-    *pacer = Pacer::new();
+    pacer.realign();
     ctl.swap_audio(to, true);
+    ctl.clock.set_timeline(dec.loop_length(), 1.0);
     tracing::info!("skwd-wall-vk: swapped to {to} (cut, upload path)");
     Ok(true)
 }
@@ -180,7 +207,8 @@ fn decode_frame(
         let (mapped, pts) = dec.next_frame_retained(last_presented)?;
         let r0 = &mut renderers[0];
         let imgs = r0.import_nv12(dec.width, dec.height, &mapped.luma, &mapped.chroma)?;
-        r0.draw(&imgs, uvs[0])?;
+        let picture = last_presented.as_ref().map(Picture::of).unwrap_or_default();
+        r0.draw(&imgs, picture, uvs[0])?;
         r0.destroy_frame(imgs);
         drop(mapped);
         return Ok(pts);
@@ -198,12 +226,13 @@ fn draw_uploads(
     uploads: Option<&[vk::UploadPath]>,
     renderers: &mut [vk::Renderer],
     uvs: &[[f32; 4]],
+    picture: Picture,
 ) -> Result<()> {
     let Some(ups) = uploads else {
         return Ok(());
     };
     for (si, (rend, up)) in renderers.iter_mut().zip(ups).enumerate() {
-        rend.draw_views(up.luma_view, up.chroma_view, uvs[si], false)?;
+        rend.draw_views(up.luma_view, up.chroma_view, uvs[si], false, picture)?;
     }
     Ok(())
 }

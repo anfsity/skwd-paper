@@ -3,6 +3,7 @@
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use anyhow::{Result, anyhow};
 use libloading::{Library, Symbol};
@@ -13,6 +14,8 @@ const PA_SAMPLE_FLOAT32LE: c_int = 5;
 pub const RATE: u32 = 48_000;
 pub const CHANNELS: u8 = 2;
 const FRAGMENT_FRAMES: usize = 1024;
+const PULSE_SIMPLE: &str = "libpulse-simple.so.0";
+const RECONNECT_DELAY: Duration = Duration::from_secs(1);
 
 #[repr(C)]
 struct SampleSpec {
@@ -54,8 +57,7 @@ unsafe impl Send for Simple {}
 
 impl Simple {
     fn open(source: &str) -> Result<Self> {
-        let library = unsafe { Library::new("libpulse-simple.so.0") }
-            .map_err(|error| anyhow!("libpulse-simple unavailable: {error}"))?;
+        let library = pulse_library()?;
         let spec = SampleSpec { format: PA_SAMPLE_FLOAT32LE, rate: RATE, channels: CHANNELS };
         let frame_bytes = u32::from(CHANNELS) * 4;
         let attr = BufferAttr {
@@ -113,6 +115,11 @@ impl Simple {
     }
 }
 
+fn pulse_library() -> Result<Library> {
+    unsafe { Library::new(PULSE_SIMPLE) }
+        .map_err(|error| anyhow!("libpulse-simple unavailable: {error}"))
+}
+
 impl Drop for Simple {
     fn drop(&mut self) {
         if let Ok(free) = unsafe { self.library.get::<FreeFn>(b"pa_simple_free\0") } {
@@ -128,25 +135,68 @@ pub struct MonitorCapture {
 
 impl MonitorCapture {
     pub fn start(source: &str, mut producer: ringbuf::HeapProd<f32>) -> Result<Self> {
-        let simple = Simple::open(source)?;
+        pulse_library()?;
+        let source = source.to_owned();
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = stop.clone();
         let thread = std::thread::Builder::new()
             .name("skwd-audio-monitor".into())
             .spawn(move || {
-                let mut buffer = vec![0.0f32; FRAGMENT_FRAMES * usize::from(CHANNELS)];
-                while !thread_stop.load(Ordering::Relaxed) {
-                    if let Err(error) = simple.read(&mut buffer) {
-                        tracing::warn!("skwd-wall-vk: audio monitor capture stopped: {error}");
-                        return;
-                    }
-                    for sample in &buffer {
-                        let _ = producer.try_push(*sample);
-                    }
-                }
+                pump(
+                    &thread_stop,
+                    &mut producer,
+                    || Simple::open(&source),
+                    |simple, buffer| simple.read(buffer),
+                    RECONNECT_DELAY,
+                );
             })
             .map_err(|error| anyhow!("spawn audio monitor thread: {error:?}"))?;
         Ok(Self { stop, thread: Some(thread) })
+    }
+}
+
+fn pump<S>(
+    stop: &AtomicBool,
+    producer: &mut ringbuf::HeapProd<f32>,
+    mut open: impl FnMut() -> Result<S>,
+    mut read: impl FnMut(&mut S, &mut [f32]) -> Result<()>,
+    retry: Duration,
+) {
+    let mut buffer = vec![0.0f32; FRAGMENT_FRAMES * usize::from(CHANNELS)];
+    let mut source = None;
+    let mut lost = false;
+    while !stop.load(Ordering::Relaxed) {
+        let Some(active) = source.as_mut() else {
+            match open() {
+                Ok(opened) => source = Some(opened),
+                Err(error) => {
+                    if !lost {
+                        tracing::warn!(
+                            "skwd-wall-vk: audio monitor unavailable, retrying: {error}"
+                        );
+                    }
+                    lost = true;
+                    std::thread::park_timeout(retry);
+                }
+            }
+            continue;
+        };
+        if let Err(error) = read(active, &mut buffer) {
+            if !lost {
+                tracing::warn!("skwd-wall-vk: audio monitor capture lost, reconnecting: {error}");
+            }
+            source = None;
+            lost = true;
+            std::thread::park_timeout(retry);
+            continue;
+        }
+        if lost {
+            tracing::info!("skwd-wall-vk: audio monitor reconnected");
+            lost = false;
+        }
+        for sample in &buffer {
+            let _ = producer.try_push(*sample);
+        }
     }
 }
 
@@ -154,7 +204,12 @@ impl Drop for MonitorCapture {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(thread) = self.thread.take() {
+            thread.thread().unpark();
             let _ = thread.join();
         }
     }
 }
+
+#[cfg(test)]
+#[path = "pulse_tests.rs"]
+mod tests;

@@ -1,17 +1,49 @@
 use super::fx_pool;
-use super::mesh::{MATRIX_TRANSLATION_X, MATRIX_TRANSLATION_Y};
 use super::{
     CompositeBuffer, EffectBind, FX_MODEL_MATRIX, FX_MODEL_PROJECTION, FxTargetId, Group,
-    MATRIX_COLUMN_COMPONENTS, Mat4, PresentView, Starvation, active_effect_counts,
-    background_projection, camera_projection, flip_clip_y, last_effect_pass, layer_puppet,
-    layer_view, mat4_mul, pixel_means, present_uniforms, scene_view_projection, size4, vk,
+    MATRIX_COLUMN_COMPONENTS, Mat4, PresentView, Presentation, Starvation, active_effect_counts,
+    background_projection, flip_clip_y, last_effect_pass, layer_puppet, layer_view, mat4_mul,
+    pixel_means, present_uniforms, scene_view_projection, size4, vk,
 };
 use anyhow::{Context, Result};
+
+struct Presented<'a> {
+    pipe: &'a vk::EffectPipeline,
+    meta: &'a paper_scene::effects::PassMeta,
+    views: &'a [(ash::vk::ImageView, ash::vk::Sampler)],
+    sizes: &'a [Option<[f32; 4]>],
+}
+
+impl Presented<'_> {
+    fn effect(
+        &self,
+        renderer: &vk::Renderer,
+        uniforms: &mut std::collections::BTreeMap<String, Vec<f32>>,
+        vertices: &vk::QuadBuffer,
+        present: &PresentView,
+        frame: (paper_scene::effects::FrameClock, (u32, u32)),
+    ) -> Result<vk::SceneEffect> {
+        let model: Mat4 = uniforms[FX_MODEL_MATRIX].as_slice().try_into().expect("model matrix");
+        let projection = present.projection(&model);
+        let bytes =
+            present_uniforms(uniforms, self.meta, projection, frame, self.sizes, present.d3d_clip);
+        renderer.write_effect_inputs(self.pipe, self.views, &bytes);
+        let effect = vk::SceneEffect::new(
+            self.pipe,
+            vertices,
+            self.meta
+                .matrix_offset(FX_MODEL_PROJECTION)
+                .map(|offset| present.binding(projection, model, offset)),
+        );
+        uniforms.remove(FX_MODEL_PROJECTION);
+        effect
+    }
+}
 
 pub(super) struct FxChain<'a> {
     pub index: usize,
     pub mirror: bool,
-    pub hidden_text: bool,
+    pub hidden: bool,
     pub snapshot: Option<(ash::vk::ImageView, ash::vk::Sampler, ash::vk::Extent2D)>,
     pub clock: paper_scene::effects::FrameClock,
     pub screen: (u32, u32),
@@ -26,7 +58,7 @@ impl Group {
         let FxChain {
             index,
             mirror,
-            hidden_text,
+            hidden,
             snapshot,
             clock,
             screen,
@@ -58,6 +90,7 @@ impl Group {
         let ndc_quad_d3d = self.ndc_quad_d3d.as_ref().context("ndc quad missing")?;
         let pool = &self.fx_pool;
         let cookie_sample = self.cookie_sample();
+        let history = self.history_binding();
         let fx_quad = if mirror { self.mirror_fx[index].quad } else { self.fx[index].quad };
         let quad = if mirror && !self.screen_quads.contains(&fx_quad) {
             let quad = self.view_quad(fx_quad);
@@ -72,6 +105,7 @@ impl Group {
             camera: self.camera.filter(|_| !self.screen_quads.contains(&quad)),
             view: layer_view(quad, self.bloom.quad, &self.screen_quads, clip),
             d3d_clip,
+            mirror: None,
         };
         let fx = if mirror { &mut self.mirror_fx[index] } else { &mut self.fx[index] };
         if fx.copy_background {
@@ -164,30 +198,15 @@ impl Group {
                 && !fx.passthrough
                 && !fx.copy_background
             {
-                let mut model: Mat4 =
+                let model: Mat4 =
                     fx.uniforms[FX_MODEL_MATRIX].as_slice().try_into().expect("model matrix");
                 let d3d_clip = pipe.hlsl && vk::d3d_clip_enabled();
-                let camera = self.camera.filter(|_| !self.screen_quads.contains(&fx.quad));
-                let projection = if let Some(camera) = camera {
-                    let view = layer_view(fx.quad, self.bloom.quad, &self.screen_quads, clip);
-                    if mirror {
-                        flip_clip_y(&mut model);
-                    }
-                    let mut projection =
-                        camera_projection(camera, self.canvas, &model, d3d_clip, view);
-                    if mirror {
-                        flip_clip_y(&mut projection);
-                    }
-                    projection
-                } else if mirror {
-                    model[MATRIX_TRANSLATION_X] = quad.rect[0];
-                    model[MATRIX_TRANSLATION_Y] = self.canvas.1 - quad.rect[1];
-                    flip_clip_y(&mut model);
-                    let mut projection = mat4_mul(&scene_view_projection(self.canvas), &model);
-                    if d3d_clip {
-                        flip_clip_y(&mut projection);
-                    }
-                    projection
+                let present = PresentView {
+                    mirror: mirror.then_some([quad.rect[0], quad.rect[1]]),
+                    ..present_view(fx.quad, d3d_clip)
+                };
+                let projection = if present.mirror.is_some() || present.camera.is_some() {
+                    present.projection(&model)
                 } else {
                     let mut projection = mat4_mul(&scene_view_projection(self.canvas), &model);
                     if !d3d_clip {
@@ -234,7 +253,7 @@ impl Group {
                         (target.view, target.sampler, target.extent)
                     }),
                     EffectBind::SceneHistory => {
-                        self.scene_history.as_ref().map(vk::SceneHistory::sample)
+                        history.map(|history| (history.view, history.sampler, history.extent))
                     }
                     EffectBind::SceneUnderLayer => fx.crop.as_ref().map(|storage| {
                         let crop = storage.get(pool);
@@ -251,13 +270,32 @@ impl Group {
                 }
             }
             if let Some(blend) = fx.mesh_blend.filter(|blend| blend.pass == slot) {
-                let grab = self.scene_grab.as_ref().context("puppet blend grab missing")?;
+                let grab = self.scene_grab.as_ref().context("blend grab missing")?;
                 let backdrop = paper_scene::effects::COLOR_BLEND_BACKDROP_SLOT;
                 let slots = views.len().max(backdrop + 1);
                 views.resize(slots, (grab.view, grab.sampler));
                 sizes.resize(slots, None);
                 views[backdrop] = (grab.view, grab.sampler);
                 sizes[backdrop] = Some(size4(grab.extent));
+                if blend.quad {
+                    let presented =
+                        Presented { pipe, meta: &fx.passes[slot], views: &views, sizes: &sizes };
+                    let present = PresentView {
+                        mirror: (mirror && !self.screen_quads.contains(&fx.quad))
+                            .then_some([quad.rect[0], quad.rect[1]]),
+                        ..present_view(fx.quad, false)
+                    };
+                    let effect = presented.effect(
+                        &self.renderer,
+                        &mut fx.uniforms,
+                        fx.verts.as_ref().expect("effect vertices"),
+                        &present,
+                        (clock, screen),
+                    )?;
+                    self.textures[fx.slot].effect = Some(effect.grabbing(grab.grab()));
+                    fx.apply_swaps(Some(slot));
+                    continue;
+                }
                 let model = fx.model_matrix();
                 let present = present_view(fx.quad, false);
                 let mut projection = present.projection(&model);
@@ -389,33 +427,49 @@ impl Group {
             if Some(slot) == final_pass
                 && let Some(scene_pipe) = &pipe.scene
             {
-                let model = fx.model_matrix();
-                let d3d_clip = scene_pipe.hlsl && vk::d3d_clip_enabled();
-                let present = present_view(fx.quad, d3d_clip);
-                let projection = present.projection(&model);
-                let uniforms = present_uniforms(
+                let present = present_view(fx.quad, scene_pipe.hlsl && vk::d3d_clip_enabled());
+                let presented = Presented {
+                    pipe: scene_pipe,
+                    meta: &fx.passes[slot],
+                    views: &views,
+                    sizes: &sizes,
+                };
+                let effect = presented.effect(
+                    &self.renderer,
                     &mut fx.uniforms,
-                    &fx.passes[slot],
-                    projection,
+                    fx.verts.as_ref().expect("effect vertices"),
+                    &present,
                     (clock, screen),
-                    &sizes,
-                    d3d_clip,
-                );
-                self.renderer.write_effect_inputs(scene_pipe, &views, &uniforms);
-                let meta = &fx.passes[slot];
+                )?;
                 fx.presentation_inputs = fx
                     .target_ids()
                     .filter(|id| views.iter().any(|(view, _)| *view == fx.target(*id, pool).view))
                     .collect();
-                fx.presentation = Some(slot);
-                self.textures[fx.slot].effect = Some(vk::SceneEffect::new(
-                    scene_pipe,
-                    fx.verts.as_ref().expect("effect vertices"),
-                    meta.matrix_offset(FX_MODEL_PROJECTION)
-                        .map(|offset| present.binding(projection, model, offset)),
-                )?);
-                fx.uniforms.remove(FX_MODEL_PROJECTION);
+                fx.presentation = Some(Presentation::Pass(slot));
+                self.textures[fx.slot].effect = Some(effect);
             }
+        }
+        if fx.presentation.is_none()
+            && fx.mesh_blend.is_none()
+            && let Some((composite, meta)) = &fx.composite
+            && let Some(scene_pipe) = &composite.scene
+        {
+            let present = present_view(fx.quad, scene_pipe.hlsl && vk::d3d_clip_enabled());
+            let presented = Presented {
+                pipe: scene_pipe,
+                meta,
+                views: &[(source.0, source.1)],
+                sizes: &[Some(size4(source.2))],
+            };
+            let effect = presented.effect(
+                &self.renderer,
+                &mut fx.uniforms,
+                fx.verts.as_ref().expect("effect vertices"),
+                &present,
+                (clock, screen),
+            )?;
+            fx.presentation = Some(Presentation::Composite);
+            self.textures[fx.slot].effect = Some(effect);
         }
         self.renderer.point_slot_at(&self.textures[fx.slot], source.0);
         if let Some(material) = self.materials.iter().find(|material| {
@@ -428,7 +482,7 @@ impl Group {
                 (source.0, source.1),
             );
         }
-        if !hidden_text && !mirror {
+        if !hidden && !mirror {
             self.quads[fx.quad].texture = fx.slot;
             if fx.resume(&mut self.quads[fx.quad], self.scripts.is_some())
                 && let Some(scripts) = &mut self.scripts

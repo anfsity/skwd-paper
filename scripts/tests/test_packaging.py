@@ -9,6 +9,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts/package-stage.sh"
 MANIFEST = ROOT / "packaging/manifest.txt"
+RECIPE_HELPERS = ROOT / "packaging/recipe.sh"
 FFMPEG_LICENSE = ROOT / "LICENSES/ffmpeg-sys-the-third-WTFPL.txt"
 FFMPEG_LICENSE_DESTINATION = (
     "usr/share/licenses/skwd-paper/third-party/ffmpeg-sys-the-third-LICENSE"
@@ -25,6 +26,11 @@ LICENSES = (
     "usr/share/licenses/skwd-paper/third-party/ffmpeg-sys-the-third-LICENSE",
     "usr/share/licenses/skwd-paper/third-party/libyuv-BSD-3-Clause.txt",
     "usr/share/licenses/skwd-paper/third-party/three-js-LICENSE",
+    "usr/share/licenses/skwd-paper/third-party/zstd-BSD-3-Clause.txt",
+    "usr/share/licenses/skwd-paper/third-party/zstd-crate-MIT.txt",
+    "usr/share/licenses/skwd-paper/third-party/zstd-safe-BSD-3-Clause.txt",
+    "usr/share/licenses/skwd-paper/third-party/zstd-sys-BSD-3-Clause.txt",
+    "usr/share/licenses/skwd-paper/third-party/zstd-sys-bindings-BSD-3-Clause.txt",
 )
 EXPECTED = BINARIES + LICENSES
 
@@ -166,6 +172,35 @@ class PackagingTests(unittest.TestCase):
             self.assertIn("not empty", result.stderr)
             self.assertEqual(sentinel.read_text(encoding="utf-8"), "keep\n")
             self.assertEqual(tuple(destination.iterdir()), (sentinel,))
+
+    def test_refuses_wrong_checksum(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            vendored = Path(temporary) / "vendored.tar.gz"
+            vendored.write_bytes(b"tampered")
+            result = subprocess.run(
+                ["bash", "-c", 'source "$1"; fetch_pinned_archive "$2" "$3" "$4" "$5"', "bash",
+                 str(RECIPE_HELPERS), "https://invalid.invalid/archive", "0" * 64, str(vendored),
+                 str(Path(temporary) / "archive")],
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("does not match the pinned sha256", result.stderr)
+
+    def test_stage_follows_profile(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            environment = {key: value for key, value in os.environ.items() if key != "SKWD_PAPER_BIN_DIR"}
+            environment["SKWD_CARGO_PROFILE"] = "absent"
+            result = subprocess.run(
+                ["sh", str(SCRIPT), str(Path(temporary) / "stage")],
+                env=environment,
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(f"{ROOT}/target/absent/skwd-paper", result.stderr)
 
 
 if __name__ == "__main__":

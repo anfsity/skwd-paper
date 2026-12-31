@@ -37,7 +37,7 @@ fn audio_uniforms_follow_effect_layers_after_scene_target_sorting() {
         bytes.extend_from_slice(value);
     }
     let package = paper_scene::pkg::Package::parse(bytes).unwrap();
-    let assets = paper_scene::effects::Assets::discover(None);
+    let assets = paper_scene::effects::Assets::new(None);
     let mut model = paper_scene::model::load_with(&package, &assets).unwrap();
     model.layers.reverse();
     assert_eq!(model.layers.iter().map(|layer| layer.id.as_str()).collect::<Vec<_>>(), ["2", "1"]);

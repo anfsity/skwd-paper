@@ -212,7 +212,7 @@ pub(super) fn matrices(
     if !layer.visible
         || layer.additive
         || !layer.blend.is_finite()
-        || !(0.0..=1.0).contains(&layer.blend)
+        || layer.blend < 0.0
         || !layer.rate.is_finite()
         || layer.rate < 0.0
         || !time.is_finite()
@@ -224,8 +224,7 @@ pub(super) fn matrices(
         return None;
     }
     let animation = mesh.animations.iter().find(|animation| animation.id == layer.id)?;
-    if animation.duration == 0
-        || !animation.fps.is_finite()
+    if !animation.fps.is_finite()
         || animation.fps <= 0.0
         || animation.tracks.len() != mesh.bones.len()
         || animation.disabled.as_ref().is_some_and(|mask| mask.iter().any(|disabled| *disabled))
@@ -248,7 +247,11 @@ pub(super) fn matrices(
     if !elapsed.is_finite() {
         return None;
     }
-    let mut frame = elapsed.rem_euclid(if animation.mirror { duration * 2.0 } else { duration });
+    let mut frame = if animation.duration == 0 {
+        0.0
+    } else {
+        elapsed.rem_euclid(if animation.mirror { duration * 2.0 } else { duration })
+    };
     if animation.mirror && frame > duration {
         frame = duration * 2.0 - frame;
     }

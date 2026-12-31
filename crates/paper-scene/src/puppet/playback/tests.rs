@@ -622,6 +622,7 @@ fn spring_frame_edits() {
             friction: 2.0,
             inertia: 0.5,
             maximum: 0.0,
+            locked: [false; 3],
         }),
         rotation: None,
         gravity: None,
@@ -642,8 +643,8 @@ fn spring_frame_edits() {
     assert_eq!(playback.bone_matrix(0, 0, true).unwrap(), local);
     playback.bone_frame(0.125);
     assert!(playback.step_springs(0, owner, 0.125));
-    assert_eq!(playback.bone_matrix(0, 0, false).unwrap()[12], 3.5);
-    assert_eq!(playback.bone_matrix(0, 1, false).unwrap()[12], 8.5);
+    assert!((playback.bone_matrix(0, 0, false).unwrap()[12] - 3.929_515).abs() < 1e-4);
+    assert!((playback.bone_matrix(0, 1, false).unwrap()[12] - 8.929_515).abs() < 1e-4);
     assert_eq!(playback.bone_matrix(0, 2, false).unwrap()[12], 20.0);
     assert_eq!(playback.bone_matrix(0, 0, true).unwrap(), local);
     assert!(playback.bone_palette("spring").is_some());
@@ -674,4 +675,12 @@ fn hidden_zero_bone_snapshot() {
     assert_eq!(playback.bone_matrix(0, 0, true), Some(raw));
     assert_eq!(playback.states("rig")[0].sample, Sample::Rest);
     assert_eq!(playback.sample("rig", 1), Some(Sample::Rest));
+}
+
+#[test]
+fn script_blend_unclamped() {
+    let mut playback = playback();
+    let handle = playback.descriptors()[0].clock;
+    assert_eq!(playback.blend(handle, Some(2.0)), Some(2.0));
+    assert_eq!(playback.blend(handle, Some(-1.0)), Some(0.0));
 }

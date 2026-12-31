@@ -110,7 +110,9 @@ fn corpus_shader_ratchet() {
             model.meshes.iter().flat_map(|layer| &layer.materials).map(|material| &material.pass);
         for pass in images.chain(meshes) {
             let label = format!("{}:{}", dir.display(), pass.name);
-            if pass.name == crate::effects::COLOR_BLEND_MESH_SHADER {
+            if [crate::effects::COLOR_BLEND_MESH_SHADER, crate::effects::COLOR_BLEND_SCREEN_SHADER]
+                .contains(&pass.name.as_str())
+            {
                 if glsl_pass(pass, &label, &mut log).is_err() {
                     *failed.entry(pass.name.clone()).or_default() += 1;
                 }
@@ -173,5 +175,73 @@ fn corpus_shader_ratchet() {
         fallbacks <= fallback_ceiling,
         "DXC fallbacks {fallbacks} exceed ratchet ceiling {fallback_ceiling}"
     );
-    let _ = Assets::discover(None);
+    let _ = Assets::new(None);
+}
+
+#[test]
+#[ignore = "requires a Workshop corpus"]
+fn perspective_follows_loader() {
+    use crate::model::{ProjectionMode, Properties, fixed_canvas, load_from_dir_with};
+    let root = workshop_root().expect("Workshop corpus");
+    let overrides = Properties::new();
+    let mut checked = 0;
+    for dir in std::fs::read_dir(root).unwrap().flatten().map(|entry| entry.path()) {
+        let Ok(path) = paper_control::we_project::Project::scene_package_at(&dir) else { continue };
+        let Ok(pkg) = Package::open(&path) else { continue };
+        let Ok(scene) = pkg.scene_json() else { continue };
+        if ProjectionMode::of(&scene) != ProjectionMode::Other {
+            continue;
+        }
+        let follows = fixed_canvas(&pkg, &dir, &overrides).unwrap().is_none();
+        let model = load_from_dir_with(&pkg, &dir, &overrides).unwrap();
+        assert_eq!(follows, model.camera.is_some(), "{}", dir.display());
+        checked += 1;
+    }
+    println!("perspective scenes checked {checked}");
+    assert!(checked > 0, "no perspective scene");
+}
+
+fn smooth_spin(rig: &crate::puppet::Mesh) -> bool {
+    const MAX_STEP: f32 = 0.1;
+    rig.animations.iter().flat_map(|clip| &clip.tracks).all(|track| {
+        track.windows(2).all(|pair| {
+            pair[0]
+                .rotation
+                .iter()
+                .zip(pair[1].rotation)
+                .all(|(from, to)| (to - from).abs() < MAX_STEP)
+        })
+    })
+}
+
+#[test]
+#[ignore = "requires a Workshop corpus"]
+fn skinned_v26_corpus() {
+    use crate::model::{Properties, load_from_dir_with};
+    let root = workshop_root().expect("Workshop corpus");
+    let mut parsed = 0;
+    let mut failed = Vec::new();
+    for scene in ["3081593255", "3737268876"] {
+        let dir = root.join(scene);
+        let pkg = Package::open(&dir.join("scene.pkg")).unwrap();
+        for entry in pkg.entries().iter().filter(|entry| entry.path.ends_with(".mdl")) {
+            let bytes = pkg.read(entry);
+            if bytes.starts_with(b"MDLV0026")
+                && bytes.get(9..13) == Some(&crate::model::mesh::SKINNED.to_le_bytes())
+            {
+                match crate::model::mesh::parse(bytes) {
+                    Ok(mesh) if entry.path.ends_with("windmill.mdl") => {
+                        assert!(smooth_spin(&mesh.rig.unwrap()), "{}", entry.path);
+                        parsed += 1;
+                    }
+                    Ok(_) => parsed += 1,
+                    Err(err) => failed.push(format!("{}: {err}", entry.path)),
+                }
+            }
+        }
+        let model = load_from_dir_with(&pkg, &dir, &Properties::new()).unwrap();
+        assert!(model.skipped.is_empty(), "{scene}: {:?}", model.skipped);
+    }
+    assert!(failed.is_empty(), "{failed:?}");
+    assert_eq!(parsed, 44);
 }

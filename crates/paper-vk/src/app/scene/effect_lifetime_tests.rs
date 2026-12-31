@@ -27,14 +27,19 @@ fn model_scene(scene: serde_json::Value, fragment: &[u8]) -> SceneModel {
 }
 
 pub(super) fn model_files(files: &[(&str, &[u8])]) -> SceneModel {
+    let configured = std::env::var(paper_control::we_project::WE_ASSETS_ENV).ok();
     paper_scene::model::load_with(
         &package_files(files),
-        &paper_scene::effects::Assets::discover(None),
+        &paper_scene::effects::Assets::discover(configured.as_deref(), None),
     )
     .unwrap()
 }
 
 pub(super) fn package_files(files: &[(&str, &[u8])]) -> paper_scene::pkg::Package {
+    paper_scene::pkg::Package::parse(package_bytes(files)).unwrap()
+}
+
+pub(super) fn package_bytes(files: &[(&str, &[u8])]) -> Vec<u8> {
     let mut bytes = Vec::new();
     bytes.extend_from_slice(&8u32.to_le_bytes());
     bytes.extend_from_slice(b"PKGV0007");
@@ -50,7 +55,7 @@ pub(super) fn package_files(files: &[(&str, &[u8])]) -> paper_scene::pkg::Packag
     for (_, data) in files {
         bytes.extend_from_slice(data);
     }
-    paper_scene::pkg::Package::parse(bytes).unwrap()
+    bytes
 }
 
 #[test]
@@ -74,8 +79,8 @@ fn user_shader_pixels() {
         (Some(vec![0.0, 1.0, 0.0]), [0, 255, 0, 255]),
         (None, [255, 255, 255, 255]),
     ] {
-        let properties = tint.map(|tint| ("tint".into(), tint)).into_iter().collect();
-        let assets = paper_scene::effects::Assets::discover(Some("")).with_properties(properties);
+        let properties = tint.map(|tint| ("tint".into(), tint.into())).into_iter().collect();
+        let assets = paper_scene::effects::Assets::new(None).with_properties(properties);
         let mut model = paper_scene::model::load_with(&package, &assets).unwrap();
         assert!(model.skipped.is_empty(), "{:?}", model.skipped);
         let mut group = build_group(&shared, &mut model, true, &[(64, 64)], FillMode::Fit).unwrap();
@@ -263,7 +268,7 @@ fn fluid_preview_renders() -> anyhow::Result<()> {
     let package = paper_scene::pkg::Package::parse(std::fs::read(scene)?)?;
     let mut model = paper_scene::model::load_with(
         &package,
-        &paper_scene::effects::Assets::discover(Some(&assets)),
+        &paper_scene::effects::Assets::discover(Some(&assets), None),
     )?;
     let effect = model.layers.iter().flat_map(|layer| &layer.effects).next().expect("fluid effect");
     assert_eq!(effect.passes.len(), 17);
@@ -353,7 +358,7 @@ fn bloom_postprocessing_paths() -> anyhow::Result<()> {
         let package = paper_scene::pkg::Package::parse(std::fs::read(path)?)?;
         let mut model = paper_scene::model::load_with(
             &package,
-            &paper_scene::effects::Assets::discover(Some(&assets)),
+            &paper_scene::effects::Assets::discover(Some(&assets), None),
         )?;
         assert_eq!(model.hdr, state == "ultra");
         let mut group = build_group(&shared, &mut model, true, &[(1920, 1080)], FillMode::Fit)?;
@@ -384,7 +389,7 @@ fn bloom_runtime_toggle() -> anyhow::Result<()> {
     let package = paper_scene::pkg::Package::parse(std::fs::read(path)?)?;
     let mut model = paper_scene::model::load_with(
         &package,
-        &paper_scene::effects::Assets::discover(Some(&assets)),
+        &paper_scene::effects::Assets::discover(Some(&assets), None),
     )?;
     assert!(model.layers.iter().all(|layer| layer.id != "@bloom"));
     let live_targets = vk::Renderer::scene_target_live_allocations();
@@ -429,7 +434,7 @@ fn bloom_activation_retry() -> anyhow::Result<()> {
     let package = paper_scene::pkg::Package::parse(std::fs::read(path)?)?;
     let mut model = paper_scene::model::load_with(
         &package,
-        &paper_scene::effects::Assets::discover(Some(&assets)),
+        &paper_scene::effects::Assets::discover(Some(&assets), None),
     )?;
     let live_targets = vk::Renderer::scene_target_live_allocations();
     let shared = crate::shared::test_device();
@@ -456,7 +461,7 @@ fn bloom_initially_on_toggle() -> anyhow::Result<()> {
     let package = paper_scene::pkg::Package::parse(std::fs::read(path)?)?;
     let mut model = paper_scene::model::load_with(
         &package,
-        &paper_scene::effects::Assets::discover(Some(&assets)),
+        &paper_scene::effects::Assets::discover(Some(&assets), None),
     )?;
     let live_targets = vk::Renderer::scene_target_live_allocations();
     let shared = crate::shared::test_device();
@@ -492,7 +497,7 @@ fn bloom_staged_values() -> anyhow::Result<()> {
         let package = paper_scene::pkg::Package::parse(std::fs::read(&path)?)?;
         let mut model = paper_scene::model::load_with(
             &package,
-            &paper_scene::effects::Assets::discover(Some(&assets)),
+            &paper_scene::effects::Assets::discover(Some(&assets), None),
         )?;
         let mut group = build_group(&shared, &mut model, true, &[size], FillMode::Fit)?;
         group.compose(0.5, 0.5)?;
@@ -599,7 +604,7 @@ fn material_alias_pixels() -> anyhow::Result<()> {
     let package = paper_scene::pkg::Package::parse(std::fs::read(path)?)?;
     let mut model = paper_scene::model::load_with(
         &package,
-        &paper_scene::effects::Assets::discover(Some(&assets)),
+        &paper_scene::effects::Assets::discover(Some(&assets), None),
     )?;
     assert!(model.layers.iter().all(|layer| layer.material.is_none()));
     let live_targets = vk::Renderer::scene_target_live_allocations();
@@ -1277,9 +1282,7 @@ fn effect_visibility_budget() {
     group.compose(1.0, 0.1).unwrap();
     assert_eq!(center(&mut group), [0, 255, 0, 255]);
     assert_eq!(group.fx[0].owner.last(), Some(&1));
-    if !group.unavailable_effects.is_empty() {
-        assert!(group.compose(2.0, 0.1).unwrap_err().to_string().contains("unavailable"));
-    }
+    group.compose(2.0, 0.1).unwrap();
     group.destroy();
 }
 
@@ -1356,7 +1359,47 @@ fn effect_visibility_invalid() {
     assert!(group.fx[0].fbos.is_empty());
     assert!(group.videos.is_empty());
     assert_eq!(group.textures.len(), 2);
-    assert!(group.compose(1.0, 0.1).unwrap_err().to_string().contains("unavailable"));
+    group.compose(1.0, 0.1).unwrap();
+    assert_eq!(center(&mut group), [0, 255, 0, 255]);
+    group.destroy();
+}
+
+#[test]
+#[ignore = "requires Vulkan"]
+fn uncompiled_effect_shown() {
+    let scene = serde_json::json!({
+        "general":{"orthogonalprojection":{"width":64,"height":64}},
+        "objects":[{"id":1,"name":"target","image":"models/flat.json","origin":"32 32 0","size":"64 64",
+            "effects":[{"file":"effects/invalid.json","visible":false},{"file":"effects/valid.json"}]},
+            {"id":2,"alpha":{"value":1,"script":"export function update(value){if(engine.runtime>=1)thisScene.getLayer('target').getEffect(0).visible=true;return value;}"}}]
+    }).to_string();
+    let mut model = model_files(&[
+        ("scene.json", scene.as_bytes()),
+        ("models/flat.json", br#"{"material":"materials/flat.json"}"#),
+        ("materials/flat.json", br#"{"passes":[{"shader":"valid"}]}"#),
+        ("effects/invalid.json", br#"{"passes":[{"material":"materials/invalid.json"}]}"#),
+        ("effects/valid.json", br#"{"passes":[{"material":"materials/valid.json"}]}"#),
+        ("materials/valid.json", br#"{"passes":[{"shader":"valid"}]}"#),
+        ("materials/invalid.json", br#"{"passes":[{"shader":"invalid"}]}"#),
+        (
+            "shaders/valid.vert",
+            b"attribute vec3 a_Position;\nvoid main(){gl_Position=vec4(a_Position,1.0);}",
+        ),
+        (
+            "shaders/invalid.vert",
+            b"attribute vec3 a_Position;\nvoid main(){gl_Position=vec4(a_Position,1.0);}",
+        ),
+        ("shaders/valid.frag", b"void main(){\ngl_FragColor=vec4(0.0,1.0,0.0,1.0);\n}"),
+        ("shaders/invalid.frag", b"void main(){\ngl_FragColor=undeclaredInput;\n}"),
+    ]);
+    let shared = crate::shared::test_device();
+    let mut group = build_group(&shared, &mut model, false, &[(64, 64)], FillMode::Fit).unwrap();
+    assert_eq!(group.unavailable_effects.len(), 1);
+    for time in [1.0, 2.0] {
+        group.compose(time, 0.1).unwrap();
+        assert_eq!(center(&mut group), [0, 255, 0, 255]);
+    }
+    assert!(group.unavailable_effects[0].1.visible);
     group.destroy();
 }
 
@@ -1414,7 +1457,9 @@ fn effect_visibility_missing() {
     let shared = crate::shared::test_device();
     let mut group = build_group(&shared, &mut model, true, &[(64, 64)], FillMode::Fit).unwrap();
     assert_eq!(center(&mut group), [255, 255, 255, 255]);
-    assert!(group.compose(1.0, 0.1).unwrap_err().to_string().contains("unavailable"));
+    group.compose(1.0, 0.1).unwrap();
+    assert_eq!(center(&mut group), [255, 255, 255, 255]);
+    assert!(group.unavailable_effects[0].1.visible);
     group.destroy();
 }
 
@@ -1583,7 +1628,7 @@ fn effect_direct_geometry() {
     group.renderer.destroy_scene_target(snapshot);
     assert_eq!(group.baked_fx_outputs.len(), 2);
     let output = group.baked_fx_outputs.last().unwrap();
-    assert_eq!((output.extent.width, output.extent.height), (160, 100));
+    assert_eq!((output.extent.width, output.extent.height), (240, 150));
     let (_, _, pixels) = group.renderer.read_scene_target(output).unwrap();
     assert!(pixels.chunks_exact(4).any(|pixel| pixel[1] > 0));
     group.destroy();
@@ -1718,14 +1763,14 @@ fn reordered_effect_inputs() {
     assert_eq!(group.fx.len(), 2);
     assert!(!group.fx[0].snapshot);
     assert!(group.fx[1].snapshot);
-    assert_eq!(group.fx[0].presentation, Some(1));
+    assert_eq!(group.fx[0].presentation, Some(Presentation::Pass(1)));
     assert_eq!(center(&mut group), [255, 0, 0, 255]);
     let output = group.fx[0].output.unwrap();
     group.fx[0].effects[0].visible = false;
     group.fx.rotate_left(1);
     eprintln!("prefix phase: changed owner inputs");
     group.compose(1.0, 1.0).unwrap();
-    assert_eq!(group.fx[1].presentation, Some(1));
+    assert_eq!(group.fx[1].presentation, Some(Presentation::Pass(1)));
     assert!(!group.fx[1].snapshot);
     assert_ne!(group.fx[1].output.unwrap(), output);
     let snapshot = group.scene_snapshot.as_ref().unwrap();
@@ -2052,7 +2097,7 @@ fn authored_puppet_lifetime() {
     let path = std::env::var_os("SKWD_PUPPET_SCENE_FIXTURE").expect("authored fixture path");
     let assets = std::env::var("SKWD_PUPPET_ASSET_ROOT").expect("authored assets path");
     let package = paper_scene::pkg::Package::parse(std::fs::read(path).unwrap()).unwrap();
-    let assets = paper_scene::effects::Assets::discover(Some(&assets));
+    let assets = paper_scene::effects::Assets::discover(Some(&assets), None);
     let shared = crate::shared::test_device();
     let baseline = vk::Renderer::effect_live_allocations();
     for invalid in [false, true] {
@@ -2282,11 +2327,11 @@ void main(){gl_FragColor=vec4(u_probeLevel,1.0-u_probeLevel,0.0,1.0);}"#),
     group.destroy();
 }
 
-fn clear_function_model(script: &str, alpha: &serde_json::Value) -> SceneModel {
+fn clear_function_model(script: &str, visible: &serde_json::Value) -> SceneModel {
     let scene = serde_json::json!({
         "general":{"orthogonalprojection":{"width":64,"height":64},"clearcolor":"0 0 0"},
         "objects":[
-            {"id":1,"name":"target","image":"models/flat.json","origin":"32 32 0","size":"64 64","alpha":alpha,
+            {"id":1,"name":"target","image":"models/flat.json","origin":"32 32 0","size":"64 64","visible":visible,
                 "effects":[{"file":"effects/cache.json","passes":[{"constantshadervalues":{"u_probeAlpha":1}}]}]},
             {"id":2,"alpha":{"value":0,"script":script}}
         ]
@@ -2331,7 +2376,7 @@ export function update(value) {
     }
     return value;
 }";
-    let mut model = clear_function_model(script, &serde_json::json!(1));
+    let mut model = clear_function_model(script, &serde_json::json!(true));
     let shared = crate::shared::test_device();
     let mut group = build_group(&shared, &mut model, true, &[(64, 64)], FillMode::Fit).unwrap();
     group.compose(0.0, 0.0).unwrap();
@@ -2375,8 +2420,8 @@ export function update(value) {
     }
     return value;
 }";
-    let alpha = serde_json::json!({"value":1,"script":"export function update(value){return engine.runtime<1||engine.runtime>=3?1:0;}"});
-    let mut model = clear_function_model(script, &alpha);
+    let visible = serde_json::json!({"value":true,"script":"export function update(value){return engine.runtime<1||engine.runtime>=3;}"});
+    let mut model = clear_function_model(script, &visible);
     let shared = crate::shared::test_device();
     let mut group = build_group(&shared, &mut model, true, &[(64, 64)], FillMode::Fit).unwrap();
     assert!(group.fx[0].sampled_targets.is_empty());
@@ -2666,7 +2711,8 @@ fn failed_target_strict() {
     assert_eq!(vk::Renderer::scene_target_live_allocations(), targets);
 }
 
-const TEXT_FONT: &[u8] = include_bytes!("../../../../paper-scene/src/fixtures/fonts/latin.ttf");
+pub(super) const TEXT_FONT: &[u8] =
+    include_bytes!("../../../../paper-scene/src/fixtures/fonts/latin.ttf");
 
 pub(super) const TEXT_EFFECT_SCENE: &str = r#"{"general":{"orthogonalprojection":{"width":64,"height":64}},"objects":[{"id":1,"text":"A","font":"fonts/Latin.ttf","pointsize":{"value":16,"script":"export function update(){return engine.runtime>=1?24:16;}"},"origin":"32 32 0","opaquebackground":true,"effects":[{"file":"effects/text.json"}]}]}"#;
 
@@ -2700,7 +2746,7 @@ fn failed_resize_keeps_targets() {
     for created in 0..group.fx[0].target_ids().count() {
         vk::Renderer::fail_scene_target_after(Some(created));
         let size = (extent.0 / 2, extent.1);
-        assert!(group.resize_text_effect(layer, size).is_err(), "failure {created}");
+        assert!(group.resize_text_effect(layer, size, [1.0; 2]).is_err(), "failure {created}");
         let ping = group.fx[0].ping.get(&group.fx_pool);
         assert_eq!((ping.view, (ping.extent.width, ping.extent.height)), (view, extent));
         assert_eq!(group.effect_target_allocation_bytes(), bytes);
@@ -2710,7 +2756,7 @@ fn failed_resize_keeps_targets() {
         assert_eq!(vk::Renderer::scene_target_live_allocations(), targets, "failure {created}");
     }
     vk::Renderer::fail_scene_target_after(None);
-    group.resize_text_effect(layer, (extent.0 / 2, extent.1)).unwrap();
+    group.resize_text_effect(layer, (extent.0 / 2, extent.1), [1.0; 2]).unwrap();
     group.destroy();
 }
 
@@ -2762,6 +2808,7 @@ fn puppet_clock_scheduling() {
                     friction: 1.0,
                     inertia: 1.0,
                     maximum: 0.0,
+                    locked: [false; 3],
                 }),
                 rotation: None,
                 gravity: None,
@@ -2802,6 +2849,68 @@ fn puppet_clock_scheduling() {
         }
         group.destroy();
     }
+}
+
+#[test]
+#[ignore = "requires Vulkan"]
+fn keyframed_owner_lags_spring() {
+    let shared = crate::shared::test_device();
+    let run = |jump: f32| {
+        let origin = serde_json::json!({"value":"32 32 0","animation":{
+            "options":{"fps":10,"length":20,"mode":"single"},
+            "c0":[{"frame":0,"value":32.0,"step":true},{"frame":10,"value":32.0 + jump,"step":true}],
+            "c1":[{"frame":0,"value":32.0,"step":true}],
+            "c2":[{"frame":0,"value":0.0,"step":true}]}});
+        let scene = serde_json::json!({
+            "general":{"orthogonalprojection":{"width":64,"height":64},"clearcolor":"0 0 0"},
+            "objects":[{"id":1,"image":"models/flat.json","origin":origin,"size":"64 64"}]
+        });
+        let mut source = model_scene(scene, b"void main(){gl_FragColor=vec4(1.0);}");
+        let layer = &mut source.layers[0];
+        layer.effects.clear();
+        layer.material = None;
+        let mut mesh = paper_scene::puppet::parse(include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../paper-scene/src/fixtures/a02/clock-step.mdl"
+        )))
+        .unwrap();
+        mesh.springs.push(paper_scene::puppet::spring::Definition {
+            bone: 0,
+            translation: Some(paper_scene::puppet::spring::Translation {
+                stiffness: 1.0,
+                friction: 1.0,
+                inertia: 1.0,
+                maximum: 0.0,
+                locked: [false; 3],
+            }),
+            rotation: None,
+            gravity: None,
+        });
+        layer.puppet = Some(paper_scene::model::Puppet {
+            cull: false,
+            cpu: false,
+            planar_owner: true,
+            world: paper_scene::matrix::model_matrix([32.0, 32.0, 0.0], [1.0; 3], [0.0; 3]),
+            mesh,
+            layers: Vec::new(),
+            size: (64.0, 64.0),
+            mask_textures: Vec::new(),
+        });
+        let mut group =
+            build_group(&shared, &mut source, true, &[(64, 64)], FillMode::Fill).unwrap();
+        let mut frames = Vec::new();
+        for frame in 0..=40 {
+            group.compose(frame as f32 / 30.0, 1.0 / 30.0).unwrap();
+            let puppet = &group.puppets[0];
+            frames.push((puppet.puppet.world, puppet.pose.positions.clone()));
+        }
+        group.destroy();
+        frames
+    };
+    let (moved, still) = (run(20.0), run(0.0));
+    let owner = moved.iter().zip(&still).position(|(a, b)| a.0 != b.0).unwrap();
+    let spring = moved.iter().zip(&still).position(|(a, b)| a.1 != b.1).unwrap();
+    assert_eq!(spring, owner + 1, "owner {owner} spring {spring}");
 }
 
 fn pooled_pair() -> SceneModel {
@@ -3103,4 +3212,26 @@ fn crop_never_presented() {
     }
     group.destroy();
     assert_eq!(vk::Renderer::scene_target_live_allocations(), targets);
+}
+
+#[test]
+#[ignore = "requires Vulkan"]
+fn downscaled_text_placed() {
+    let mut model = text_effect_model(TEXT_EFFECT_SCENE);
+    let shared = crate::shared::test_device();
+    let mut group = build_group(&shared, &mut model, false, &[(64, 64)], FillMode::Fit).unwrap();
+    let lit = |group: &mut super::Group| {
+        let rgba = group.read_canvas().unwrap().2;
+        rgba.chunks_exact(RGBA_CHANNELS).filter(|pixel| pixel[0] > u8::MAX / 2).count()
+    };
+    group.compose(0.5, 0.1).unwrap();
+    let before = lit(&mut group);
+    let layer = group.fx[0].quad;
+    let ping = group.fx[0].ping.get(&group.fx_pool).extent;
+    let image = [ping.width as f32, ping.height as f32];
+    group.resize_text_effect(layer, (ping.width / 2, ping.height / 2), image).unwrap();
+    group.compose(0.6, 0.1).unwrap();
+    assert!(before > 0);
+    assert_eq!(lit(&mut group), before);
+    group.destroy();
 }

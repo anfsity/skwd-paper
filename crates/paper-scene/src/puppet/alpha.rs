@@ -18,11 +18,11 @@ pub struct Uniforms {
     pub weights: Vec<f32>,
 }
 
-pub(super) fn clip(bytes: &[u8], at: &mut usize, duration: u32, flags: &[u32]) -> Result<Clip> {
+pub(super) fn clip(bytes: &[u8], at: &mut usize, samples: usize, flags: &[u32]) -> Result<Clip> {
     if take(bytes, at, 1)? == [0] {
         return Ok(Clip::default());
     }
-    let tracks = channels::tracks(bytes, at, duration, flags.len())?
+    let tracks = channels::tracks(bytes, at, samples, flags.len())?
         .into_iter()
         .zip(flags)
         .map(|(track, flag)| (flag & TRACK_MASK != DISABLED).then_some(track))

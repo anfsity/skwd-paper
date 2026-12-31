@@ -1,4 +1,6 @@
 use super::*;
+use paper_control::Face;
+use paper_widgets::{Place, Tones};
 use std::io::{Read, Seek};
 use std::os::unix::net::UnixDatagram;
 
@@ -26,7 +28,8 @@ fn painted((face, place): (Face, Place), extent: [u32; 2]) -> (Snapshot, Vec<u8>
         labels: &widget.labels,
     };
     let pixels = scene.paint(face, place, None).pixels.as_flattened().to_vec();
-    (Snapshot::paint(&scene, &[(face, place)], extent).unwrap().unwrap(), pixels)
+    let layer = Layer { face, place, tones: scene.tones, cut: None };
+    (Snapshot::paint(&scene, &[layer], extent).unwrap().unwrap(), pixels)
 }
 
 #[test]
@@ -51,12 +54,13 @@ fn preserves_canvas_bytes() {
 #[test]
 fn preflights_snapshot_budget() {
     let (face, mut place) = place();
+    let tones = Tones::over(&super::super::tests::scene().palette, 0.0);
     place.size = [1, (LIMIT - ENTRY_BYTES) / CHANNELS];
-    assert_eq!(snapshot_size(&[(face, place)]), Some(LIMIT));
+    assert_eq!(snapshot_size(&[Layer { face, place, tones, cut: None }]), Some(LIMIT));
     place.size[1] += 1;
-    assert_eq!(snapshot_size(&[(face, place)]), None);
+    assert_eq!(snapshot_size(&[Layer { face, place, tones, cut: None }]), None);
     place.size = [usize::MAX, usize::MAX];
-    assert_eq!(snapshot_size(&[(face, place)]), None);
+    assert_eq!(snapshot_size(&[Layer { face, place, tones, cut: None }]), None);
     assert_eq!(snapshot_size(&[]), Some(0));
 }
 

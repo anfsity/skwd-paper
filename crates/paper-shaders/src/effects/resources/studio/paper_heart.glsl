@@ -7,9 +7,10 @@ const vec2 HEART_COLOUR = vec2(0.435, 0.515);
 const vec2 HEART_VISIBLE = vec2(0.03, 0.16);
 const vec2 HEART_DRAW = vec2(0.28, 0.43);
 const vec2 HEART_END = vec2(0.94, 0.985);
-const vec3 HEART_WASH = vec3(0.10588235, 0.09411765, 0.14117647);
-const vec3 HEART_RED = vec3(0.91372549, 0.29411765, 0.25882353);
-const vec3 HEART_PINK = vec3(1.0, 0.74509804, 0.70196078);
+const vec3 HEART_OUTLINE_LIFT = vec3(22.0, 115.0, 113.0) / 255.0;
+const float HEART_OUTLINE_LIGHT = 0.6;
+const float HEART_OUTLINE_CONTRAST = 2.3;
+const float HEART_LUMA_OFFSET = 0.05;
 const int HEART_SEGMENTS = 48;
 const vec2 HEART_TIP = vec2(0.0, 0.83);
 const vec2 HEART_CLEFT = vec2(0.0, -0.48);
@@ -80,6 +81,21 @@ vec2 heart_edge(vec2 p, float radius) {
     return vec2((inside ? -closest : closest) * radius, phase);
 }
 
+vec3 heart_outline() {
+    vec3 lifted = clamp(SLOT_HEART + HEART_OUTLINE_LIFT, 0.0, 1.0);
+    vec3 dropped = clamp(SLOT_HEART - HEART_OUTLINE_LIFT, 0.0, 1.0);
+    vec3 outline = dot(SLOT_HEART, STUDIO_GRAY_WEIGHTS) > HEART_OUTLINE_LIGHT ? dropped : lifted;
+    vec3 linear = studio_linear(outline);
+    float heart = dot(studio_linear(SLOT_HEART), STUDIO_GRAY_WEIGHTS) + HEART_LUMA_OFFSET;
+    float luma = dot(linear, STUDIO_GRAY_WEIGHTS) + HEART_LUMA_OFFSET;
+    if (max(heart, luma) >= HEART_OUTLINE_CONTRAST * min(heart, luma)) return outline;
+    float crossover = sqrt(HEART_LUMA_OFFSET * (1.0 + HEART_LUMA_OFFSET));
+    float extreme = heart > crossover ? 0.0 : 1.0;
+    float reach = extreme > 0.0 ? HEART_OUTLINE_CONTRAST * heart : heart / HEART_OUTLINE_CONTRAST;
+    float mixed = clamp((reach - luma) / (extreme + HEART_LUMA_OFFSET - luma), 0.0, 1.0);
+    return studio_srgb(mix(linear, vec3(extreme), mixed));
+}
+
 void main() {
     float t = u_progress;
     if (t <= STUDIO_FIRST) {
@@ -109,7 +125,7 @@ void main() {
 
     vec4 result = studio_old(v_uv, 1.0 + HEART_CAMERA_ZOOM * p * (1.0 - expand), vec2(0.0));
     float wash = studio_pulse(t, HEART_WASH_PHASE) * HEART_WASH_ALPHA;
-    result = studio_over(result, vec4(HEART_WASH, 1.0), wash);
+    result = studio_over(result, vec4(SLOT_BACKDROP, 1.0), wash);
 
     float paper = 1.0 - print;
     if (visibility == 0.0) {
@@ -126,7 +142,7 @@ void main() {
     float edge_aa = fwidth(boundary.x);
     float fill = 1.0 - smoothstep(-edge_aa, edge_aa, boundary.x);
     if (fill > 0.0) {
-        vec4 body = vec4(HEART_RED, 1.0);
+        vec4 body = vec4(SLOT_HEART, 1.0);
         vec4 next_image = texture(u_tex_new, v_uv);
         body = studio_over(body, vec4(studio_mono(next_image.rgb, HEART_PRINT_CONTRAST), next_image.a), print);
         body = studio_over(body, next_image, colour);
@@ -135,7 +151,7 @@ void main() {
 
     float paper_line = unit * HEART_PAPER_LINE;
     float paper_stroke = 1.0 - smoothstep(paper_line * 0.5 - edge_aa, paper_line * 0.5 + edge_aa, abs(boundary.x));
-    result = studio_over(result, vec4(HEART_PINK, 1.0), visibility * paper * paper_stroke);
+    result = studio_over(result, vec4(heart_outline(), 1.0), visibility * paper * paper_stroke);
     if (paper > 0.0) {
         vec2 inner = heart_edge(local + radius * vec2(HEART_INNER_OFFSET), radius * HEART_INNER_SCALE);
         float inner_aa = fwidth(inner.x);

@@ -123,6 +123,7 @@ fn viewport_preserves_pyramid_plan() {
                     .into_iter()
                     .map(|binding| (binding.index, EffectBind::parse(binding.name, None)))
                     .collect(),
+                writes_alpha: false,
             })
             .collect();
         let mut effects = [Effect {

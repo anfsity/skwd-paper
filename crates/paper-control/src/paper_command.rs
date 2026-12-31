@@ -2,14 +2,18 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PaperCommand {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub drawing_photo: Option<String>,
+    #[serde(default, alias = "drawing_photo", skip_serializing_if = "Option::is_none")]
+    pub take_photo: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reveal: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blank: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot: Option<Box<FrameSnapshot>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drawing: Option<Box<crate::DrawingTransition>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub analysis: Option<Box<crate::AnalysisTake>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub surface: Option<Box<crate::SurfacePolicy>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -35,6 +39,8 @@ pub struct PaperCommand {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub colours: Option<crate::transitions::TransitionColours>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outputs: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub properties: Option<serde_json::Map<String, serde_json::Value>>,
@@ -42,6 +48,12 @@ pub struct PaperCommand {
     pub pointer: Option<PointerState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mirror: Option<Box<crate::MirrorTarget>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_before_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,8 +103,8 @@ pub struct SceneCapture {
 }
 
 impl PaperCommand {
-    pub fn drawing_photo(path: &str) -> Self {
-        Self { drawing_photo: Some(path.into()), ..Self::audio(None, None) }
+    pub fn take_photo(path: &str) -> Self {
+        Self { take_photo: Some(path.into()), ..Self::audio(None, None) }
     }
 
     pub fn capture_scene(source: &str, path: &str) -> Self {
@@ -102,11 +114,30 @@ impl PaperCommand {
     }
 
     #[must_use]
+    pub fn with_start(mut self, start: Option<crate::VideoStart>) -> Self {
+        self.start_ms = start.map(|start| start.start_ms);
+        self.anchor_ms = start.and_then(|start| start.anchor_ms);
+        self
+    }
+
+    #[must_use]
     pub fn with_properties(
         mut self,
         properties: Option<serde_json::Map<String, serde_json::Value>>,
     ) -> Self {
         self.properties = properties;
+        self
+    }
+
+    #[must_use]
+    pub fn with_colours(mut self, colours: crate::transitions::TransitionColours) -> Self {
+        self.colours = Some(colours);
+        self
+    }
+
+    #[must_use]
+    pub fn not_before(mut self, at_ms: Option<u64>) -> Self {
+        self.not_before_ms = at_ms;
         self
     }
 
@@ -124,12 +155,14 @@ impl PaperCommand {
 
     pub fn audio(mute: Option<bool>, volume: Option<u32>) -> Self {
         Self {
-            drawing_photo: None,
+            take_photo: None,
             surface: None,
             widgets: None,
             system_audio: None,
             drawing: None,
+            analysis: None,
             reveal: None,
+            blank: None,
             snapshot: None,
             to: String::new(),
             mute,
@@ -140,10 +173,14 @@ impl PaperCommand {
             freeze: None,
             shader: None,
             duration_ms: None,
+            colours: None,
             outputs: None,
             properties: None,
             pointer: None,
             mirror: None,
+            start_ms: None,
+            anchor_ms: None,
+            not_before_ms: None,
         }
     }
 
@@ -160,53 +197,11 @@ impl PaperCommand {
     }
 
     pub fn pause(paused: bool) -> Self {
-        Self {
-            drawing_photo: None,
-            surface: None,
-            widgets: None,
-            system_audio: None,
-            drawing: None,
-            reveal: None,
-            snapshot: None,
-            to: String::new(),
-            mute: None,
-            volume: None,
-            pause: Some(paused),
-            duck: None,
-            pointer: None,
-            mirror: None,
-            capture: None,
-            freeze: None,
-            shader: None,
-            duration_ms: None,
-            outputs: None,
-            properties: None,
-        }
+        Self { pause: Some(paused), ..Self::audio(None, None) }
     }
 
     pub fn duck(ducked: bool) -> Self {
-        Self {
-            drawing_photo: None,
-            surface: None,
-            widgets: None,
-            system_audio: None,
-            drawing: None,
-            reveal: None,
-            snapshot: None,
-            to: String::new(),
-            mute: None,
-            volume: None,
-            pause: None,
-            duck: Some(ducked),
-            capture: None,
-            freeze: None,
-            shader: None,
-            duration_ms: None,
-            outputs: None,
-            properties: None,
-            pointer: None,
-            mirror: None,
-        }
+        Self { duck: Some(ducked), ..Self::audio(None, None) }
     }
 
     pub fn snapshot(path: &str, output: &str) -> Self {
@@ -217,60 +212,17 @@ impl PaperCommand {
     }
 
     pub fn freeze(path: &str) -> Self {
-        Self {
-            drawing_photo: None,
-            surface: None,
-            widgets: None,
-            system_audio: None,
-            drawing: None,
-            reveal: None,
-            snapshot: None,
-            to: String::new(),
-            mute: None,
-            volume: None,
-            pause: None,
-            duck: None,
-            capture: None,
-            freeze: Some(path.to_string()),
-            shader: None,
-            duration_ms: None,
-            outputs: None,
-            properties: None,
-            pointer: None,
-            mirror: None,
-        }
+        Self { freeze: Some(path.to_string()), ..Self::audio(None, None) }
     }
 
     pub fn retain_outputs(outputs: &[String]) -> Self {
-        Self {
-            drawing_photo: None,
-            surface: None,
-            widgets: None,
-            system_audio: None,
-            drawing: None,
-            reveal: None,
-            snapshot: None,
-            to: String::new(),
-            mute: None,
-            volume: None,
-            pause: None,
-            duck: None,
-            capture: None,
-            freeze: None,
-            shader: None,
-            duration_ms: None,
-            outputs: Some(outputs.to_vec()),
-            properties: None,
-            pointer: None,
-            mirror: None,
-        }
+        Self { outputs: Some(outputs.to_vec()), ..Self::audio(None, None) }
     }
 
-    pub fn mirror(output: &str, socket: &str) -> Self {
+    pub fn mirror(target: &crate::MirrorTarget) -> Self {
         let mut command = Self::audio(None, None);
-        command.outputs = Some(vec![output.into()]);
-        command.mirror =
-            Some(Box::new(crate::MirrorTarget { output: output.into(), socket: socket.into() }));
+        command.outputs = Some(vec![target.output.clone()]);
+        command.mirror = Some(Box::new(target.clone()));
         command
     }
 

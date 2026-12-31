@@ -1,4 +1,4 @@
-use super::{RenderFrame, ff};
+use super::{RenderFrame, SendFrame, ff};
 use anyhow::{Context, Result, anyhow};
 use paper_geom::FillMode;
 use std::sync::{
@@ -13,6 +13,24 @@ pub(crate) struct StillDecoder {
     mode: FillMode,
     served: bool,
     pub(crate) abort: Option<Arc<AtomicBool>>,
+    prefetched: Option<Prefetch>,
+}
+
+struct Prefetch {
+    cancel: Arc<AtomicBool>,
+    worker: Option<std::thread::JoinHandle<Option<SendFrame>>>,
+}
+
+impl Prefetch {
+    fn join(mut self) -> Option<SendFrame> {
+        self.worker.take()?.join().ok().flatten()
+    }
+}
+
+impl Drop for Prefetch {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
 }
 
 pub(crate) struct StillPixels {
@@ -30,14 +48,54 @@ impl StillDecoder {
             mode,
             served: false,
             abort: None,
+            prefetched: None,
         })
     }
 
+    pub(crate) fn prefetch(path: &str, outputs: &[(u32, u32)], mode: FillMode) -> Option<Self> {
+        if paper_control::is_video_path(path) {
+            return None;
+        }
+        let mut decoder = Self::open(path, outputs, mode).ok()?;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut runner = Self {
+            path: decoder.path.clone(),
+            source: decoder.source,
+            outputs: decoder.outputs.clone(),
+            mode,
+            served: false,
+            abort: Some(Arc::clone(&cancel)),
+            prefetched: None,
+        };
+        let worker = std::thread::spawn(move || {
+            runner.next().ok().map(|(frame, pts)| SendFrame(frame, pts))
+        });
+        decoder.prefetched = Some(Prefetch { cancel, worker: Some(worker) });
+        Some(decoder)
+    }
+
+    pub(crate) fn matches(&self, path: &str, outputs: &[(u32, u32)], mode: FillMode) -> bool {
+        self.path == path && self.outputs == outputs && self.mode == mode
+    }
+
     pub(crate) fn next(&mut self) -> Result<(RenderFrame, f64)> {
-        if self.served || self.abort.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        if self.served || self.aborted() {
             return Err(anyhow!("still source exhausted"));
         }
         self.served = true;
+        if let Some(prefetch) = self.prefetched.take() {
+            let joined = prefetch.join();
+            if self.aborted() {
+                return Err(anyhow!("still decode cancelled"));
+            }
+            if let Some(SendFrame(frame, pts)) = joined {
+                if let Some(pixels) = frame.still_pixels() {
+                    self.source = pixels.source;
+                }
+                return Ok((frame, pts));
+            }
+            tracing::info!("skwd-wall-vk: still prefetch failed, decoding directly");
+        }
         let image = image::ImageReader::open(&self.path)?.with_guessed_format()?.decode()?;
         self.source = (image.width(), image.height());
         let size = texture_size(self.source, &self.outputs, self.mode);
@@ -47,7 +105,7 @@ impl StillDecoder {
             image.resize_exact(size.0, size.1, image::imageops::FilterType::Triangle)
         }
         .into_rgba8();
-        if self.abort.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        if self.aborted() {
             return Err(anyhow!("still decode cancelled"));
         }
         let frame = nv12(&image)?;
@@ -61,6 +119,10 @@ impl StillDecoder {
             0.0,
         ))
     }
+
+    fn aborted(&self) -> bool {
+        self.abort.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed))
+    }
 }
 
 pub(crate) fn texture_size(
@@ -69,8 +131,7 @@ pub(crate) fn texture_size(
     mode: FillMode,
 ) -> (u32, u32) {
     let (sw, sh) = source;
-    if sw == 0 || sh == 0 || outputs.is_empty() || matches!(mode, FillMode::Center | FillMode::Tile)
-    {
+    if sw == 0 || sh == 0 || outputs.is_empty() || mode.keeps_pixel_size() {
         return source;
     }
     if mode == FillMode::Stretch {
@@ -112,6 +173,7 @@ fn nv12(image: &image::RgbaImage) -> Result<ff::frame::Video> {
         h,
         ff::software::scaling::Flags::BILINEAR,
     )?;
+    paper_swscale::bt709(&mut scaler, true, false);
     let mut frame = ff::frame::Video::empty();
     scaler.run(&rgba, &mut frame)?;
     Ok(frame)

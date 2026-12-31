@@ -68,10 +68,10 @@ export function update() { return String(thisLayer.getAnimationLayer(0).getFrame
     )
     .unwrap()
     .unwrap();
-    host.tick(0.001_705_2, 0.001_705_2, [0.5; 2]).unwrap();
-    assert_eq!(host.scene["objects"][0]["text"], "0.2046239823102951");
-    host.tick(0.133_695_8, 0.131_990_6, [0.5; 2]).unwrap();
-    assert_eq!(host.scene["objects"][0]["text"], "16.043495178222656");
+    host.tick(0.000_538_1, 0.000_538_1, [0.5; 2]).unwrap();
+    assert_eq!(host.scene["objects"][0]["text"], "0.06457199901342392");
+    host.tick(0.034_005_7, 0.033_467_6, [0.5; 2]).unwrap();
+    assert_eq!(host.scene["objects"][0]["text"], "4.080683708190918");
 }
 
 #[test]

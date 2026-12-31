@@ -1,3 +1,16 @@
+#[cfg(feature = "shared-device")]
+mod analysis;
+#[cfg(feature = "shared-device")]
+pub use analysis::AnalysisMaps;
+pub(crate) use analysis::{ArtUniforms, Framing};
+#[cfg(feature = "shared-device")]
+mod camera;
+#[cfg(feature = "shared-device")]
+mod grains;
+#[cfg(all(test, feature = "shared-device"))]
+pub(crate) use grains::table as grain_placement;
+#[cfg(feature = "shared-device")]
+pub(crate) use grains::{Break, GrainSource, Plane, Title};
 mod clip_view;
 pub use clip_view::ClipView;
 mod depth;
@@ -14,6 +27,8 @@ mod images;
 #[cfg(feature = "shared-device")]
 mod nv12;
 mod pipelines;
+#[cfg(feature = "shared-device")]
+mod recode;
 mod renderer;
 #[cfg(feature = "shared-device")]
 mod sampling;
@@ -30,24 +45,27 @@ pub use shadow::{ShadowAlpha, ShadowAtlas, ShadowDraw, ShadowSample};
 pub use strokes::{DrawingStrokes, StrokeSpec};
 mod swapchain;
 #[cfg(feature = "shared-device")]
+mod takes;
+#[cfg(feature = "shared-device")]
 mod transition;
+mod ubo;
 mod upload;
 mod viewport;
 pub use viewport::SceneViewport;
 
 #[cfg(feature = "shared-device")]
-pub use draw::Src;
+pub use draw::{Grade, Src};
 #[cfg(feature = "shared-device")]
 pub use effect::{
     DynBuffer, EffectCoordinates, EffectDepth, EffectDraw, EffectGeometry, EffectPipelineSpec,
-    ParticleMesh, ParticlePipelineSpec, ScenePresent, d3d_clip_enabled,
+    ParticleMesh, ParticlePipelineSpec, ScenePresent, d3d_clip_enabled, hlsl_qualified,
 };
 pub use effect::{EffectPipeline, QuadBuffer};
 #[cfg(feature = "shared-device")]
 pub use export::{ExportImage, ExternalSemaphore, Nv12Export, ReadbackBuf, RenderTarget};
 pub use export::{FrameImages, FrameViews};
 #[cfg(feature = "shared-device")]
-pub use history::SceneHistory;
+pub use history::{HistoryBinding, SceneHistory};
 #[cfg(feature = "shared-device")]
 pub use nv12::Nv12Presenter;
 pub use renderer::Renderer;
@@ -58,7 +76,9 @@ pub use scene::{
     EffectProjection, LayerProjection, MeshGeometry, MipSampling, ParticleDraw, SceneEffect,
     SceneIndices, SceneLayers, SceneMesh, SceneQuad, SceneTexture,
 };
-pub use scene::{PresentedTarget, SceneBlend, SceneConfig, SceneTarget, SceneTargetSpec};
+pub use scene::{
+    PresentedTarget, SceneBlend, SceneConfig, SceneReadback, SceneTarget, SceneTargetSpec,
+};
 pub use upload::{FrameStream, UploadPath};
 
 pub fn device_lost(error: &anyhow::Error) -> bool {

@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
+publish = false
 description = "Process and observability support shared by standalone wallpaper renderers"
 
 [dependencies]
@@ -12,6 +13,9 @@ libc = "0.2"
 tempfile = { workspace = true }
 tracing = { workspace = true }
 paper-log = { path = "../paper-log" }
+
+[features]
+test-support = []
 
 [lints]
 workspace = true

@@ -1,8 +1,8 @@
 use super::{
     AUDIO_PREFIX, DAY_TIME_UNIFORM, FRAME_TIME_UNIFORM, FrameClock, IDENTITY_ROTATION,
     LAST_POINTER_UNIFORM, PARALLAX_UNIFORM, POINTER_STATE_UNIFORM, POINTER_UNIFORM, PassMeta,
-    SOURCE_COLOR_UNIFORM, TEXTURE_RESOLUTION, TEXTURE_ROTATION, TEXTURE_TRANSLATION, TIME_UNIFORM,
-    ZERO_TRANSLATION, texture_uniform,
+    SOURCE_COLOR_UNIFORM, TEXTURE_MIP_INFO, TEXTURE_RESOLUTION, TEXTURE_ROTATION,
+    TEXTURE_TRANSLATION, TIME_UNIFORM, ZERO_TRANSLATION, texture_uniform,
 };
 use crate::shader::{Uniform, UniformKind};
 use std::collections::BTreeMap;
@@ -126,6 +126,9 @@ fn reference(
                 .or_else(|| meta.resolutions.get(slot).copied().flatten())
                 .unwrap_or([w, h, w, h])
                 .to_vec(),
+            TEXTURE_MIP_INFO if !values.contains_key(&uniform.name) => {
+                vec![meta.mips.get(slot).copied().flatten().unwrap_or(1.0)]
+            }
             TEXTURE_ROTATION if !values.contains_key(&uniform.name) => IDENTITY_ROTATION.to_vec(),
             TEXTURE_TRANSLATION if !values.contains_key(&uniform.name) => ZERO_TRANSLATION.to_vec(),
             _ => continue,
@@ -232,7 +235,9 @@ fn meta() -> PassMeta {
             ("g_LPoint_Color".into(), (0..16).map(|value| value as f32 * 0.5).collect()),
         ]),
         resolutions: vec![None, Some([64.0, 32.0, 60.0, 30.0])],
+        mips: Vec::new(),
         ndc: false,
+        writes_alpha: false,
     }
 }
 

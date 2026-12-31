@@ -1,17 +1,18 @@
-use super::{Limits, Load, MAX_SCRIPT_BINDINGS, MAX_SCRIPT_SOURCE_BYTES, SceneScripts};
+use super::{Clock, Limits, Load, MAX_SCRIPT_BINDINGS, MAX_SCRIPT_SOURCE_BYTES, SceneScripts};
 use crate::model::Properties;
 use serde_json::{Value, json};
 use std::time::Duration;
 
 const COMPOSE: Duration = Duration::from_millis(100);
+const MAIN_STACK: usize = 8 * 1024 * 1024;
 
 fn load(scene: &mut Value) -> Option<SceneScripts> {
     SceneScripts::load(scene, &Properties::new(), &json!({})).unwrap()
 }
 
-fn limited(scene: &mut Value) -> SceneScripts {
+fn limited(scene: &mut Value, clock: Clock) -> SceneScripts {
     let limits = Limits { load: Duration::from_millis(500), compose: COMPOSE };
-    let options = Load { limits, ..Load::default() };
+    let options = Load { limits, clock, ..Load::default() };
     SceneScripts::load_with_storage(scene, &Properties::new(), &json!({}), options)
         .unwrap()
         .unwrap()
@@ -183,7 +184,7 @@ fn order_throw_stops_scripts() {
 #[test]
 fn init_listener_stall_loads() {
     let mut scene = json!({"objects":[{"id":1,"text":{"value":"authored","script":"scene.on('init', () => { while (true) {} });"}}]});
-    let host = limited(&mut scene);
+    let host = limited(&mut scene, Clock::Real);
     assert!(host.disabled);
     assert_eq!(scene["objects"][0]["text"], "authored");
 }
@@ -208,13 +209,16 @@ fn excess_bindings_load_static() {
 
 #[test]
 fn setup_failure_loads_static() {
-    let mut nested = json!(0);
-    for _ in 0..5000 {
-        nested = json!([nested]);
-    }
-    let mut scene = json!({"extra":nested,"objects":[{"id":1,"text":{"value":"authored","script":"export function update() { return 'x'; }"}}]});
-    assert!(load(&mut scene).is_none());
-    assert_eq!(scene["objects"][0]["text"], "authored");
+    let deep = || {
+        let mut nested = json!(0);
+        for _ in 0..8000 {
+            nested = json!([nested]);
+        }
+        let mut scene = json!({"extra":nested,"objects":[{"id":1,"text":{"value":"authored","script":"export function update() { return 'x'; }"}}]});
+        assert!(load(&mut scene).is_none());
+        assert_eq!(scene["objects"][0]["text"], "authored");
+    };
+    std::thread::Builder::new().stack_size(MAIN_STACK).spawn(deep).unwrap().join().unwrap();
 }
 
 #[test]
@@ -238,11 +242,10 @@ __boneWorlds.set(__layers[0], {world:null, edits:new Map(), slot:0, springs:fals
 #[test]
 fn compose_shares_deadline() {
     let mut scene = json!({"objects":[{"id":1,"text":{"value":"","script":r"
-const burn = () => { const start = Date.now(); while (Date.now() - start < 70) {} };
-export function resizeScreen() { burn(); }
-export function update() { burn(); return 'updated'; }
+export function resizeScreen() { advanceClock(70); }
+export function update() { advanceClock(70); return 'updated'; }
 "}}]});
-    let mut host = limited(&mut scene);
+    let mut host = limited(&mut scene, Clock::manual());
     assert!(!host.disabled);
     host.resize_screen([800, 600]);
     assert!(!host.disabled, "{:?}", host.diagnostics);
@@ -253,9 +256,9 @@ export function update() { burn(); return 'updated'; }
 #[test]
 fn fresh_compose_renews_deadline() {
     let mut scene = json!({"objects":[{"id":1,"text":{"value":"","script":r"
-export function update() { const start = Date.now(); while (Date.now() - start < 70) {} return 'updated'; }
+export function update() { advanceClock(70); return 'updated'; }
 "}}]});
-    let mut host = limited(&mut scene);
+    let mut host = limited(&mut scene, Clock::manual());
     for step in 1..4 {
         host.tick(step as f32, 0.016, [0.5; 2]).unwrap();
         host.finish_compose();
@@ -266,26 +269,41 @@ export function update() { const start = Date.now(); while (Date.now() - start <
 #[test]
 fn spent_loop_stops_host() {
     let objects: Vec<Value> = (0..4)
-        .map(|id| json!({"id":id,"text":{"value":"","script":r"
-export function update() { const start = Date.now(); while (Date.now() - start < 40) {} return 'updated'; }
-"}}))
+        .map(|id| {
+            json!({"id":id,"text":{"value":"","script":r"
+export function update() { advanceClock(40); return 'updated'; }
+"}})
+        })
         .collect();
-    let mut host = limited(&mut json!({"objects":objects}));
+    let clock = Clock::manual();
+    let mut host = limited(&mut json!({"objects":objects}), clock.clone());
     host.tick(0.5, 0.016, [0.5; 2]).unwrap();
     assert!(host.disabled);
-    let started = std::time::Instant::now();
+    let started = clock.now();
     host.tick(1.0, 0.016, [0.5; 2]).unwrap();
-    assert!(started.elapsed() < COMPOSE);
+    assert_eq!(clock.now(), started);
+}
+
+#[test]
+fn halted_host_idles() {
+    let halts: [fn(&mut SceneScripts); 2] =
+        [|host| host.disabled = true, |host| host.stop("halted".to_owned())];
+    for halt in halts {
+        let mut host = scripted("export function update() { return 'updated'; }");
+        halt(&mut host);
+        assert!(!host.tick(0.5, 0.016, [0.5; 2]).unwrap());
+        assert_eq!(text(&host), "");
+    }
 }
 
 #[test]
 fn stop_settles_retirement() {
     let mut scene = json!({"objects":[
-        {"id":1,"name":"victim","alpha":{"value":1,"script":"export function destroy() { while (true) {} }"}},
+        {"id":1,"name":"victim","alpha":{"value":1,"script":"export function destroy() { while (true) { advanceClock(1); } }"}},
         {"id":2,"name":"child","parent":1},
         {"id":3,"text":{"value":"","script":"let done = false; export function update() { if (!done) { done = true; thisScene.destroyLayer(thisScene.getLayer('victim')); } }"}}
     ]});
-    let mut host = limited(&mut scene);
+    let mut host = limited(&mut scene, Clock::manual());
     host.tick(0.5, 0.016, [0.5; 2]).unwrap();
     assert!(host.disabled);
     assert_eq!(host.scene["objects"][0]["visible"], false);

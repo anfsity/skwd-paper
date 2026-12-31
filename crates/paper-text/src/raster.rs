@@ -13,6 +13,8 @@ mod imp {
     const GRAY2_BITS: usize = 2;
     const GRAY4_BITS: usize = 4;
     const GRAY_BITS: usize = u8::BITS as usize;
+    const FT_16_16_SCALE: f64 = 65536.0;
+    const RING_MITER_LIMIT: f64 = 16.0;
 
     pub(crate) struct RasterFace {
         _bytes: Arc<[u8]>,
@@ -97,6 +99,87 @@ mod imp {
             let glyph = Glyph { width, height, xmin: slot.bitmap_left, ymin };
             Some((glyph, unsafe { alpha_bitmap(bitmap, width, height)? }))
         }
+
+        pub(crate) fn rasterize_ring(&mut self, id: u16, radius: f32) -> Option<(Glyph, Vec<u8>)> {
+            let radius = (f64::from(radius) * FT_26_6_SCALE).round();
+            if !radius.is_finite() || radius <= 0.0 || radius > ft::FT_Fixed::MAX as f64 {
+                return None;
+            }
+            if unsafe { ft::FT_Load_Glyph(self.face.as_ptr(), u32::from(id), ft::FT_LOAD_DEFAULT) }
+                != 0
+            {
+                return None;
+            }
+            let slot = NonNull::new(unsafe { self.face.as_ref().glyph })?;
+            let mut glyph = OwnedGlyph(ptr::null_mut());
+            if unsafe { ft::FT_Get_Glyph(slot.as_ptr(), &raw mut glyph.0) } != 0 {
+                return None;
+            }
+            let mut stroker = Stroker(ptr::null_mut());
+            if unsafe { ft::FT_Stroker_New(self.library.as_ptr(), &raw mut stroker.0) } != 0 {
+                return None;
+            }
+            unsafe {
+                ft::FT_Stroker_Set(
+                    stroker.0,
+                    radius as ft::FT_Fixed,
+                    ft::FT_STROKER_LINECAP_ROUND,
+                    ft::FT_STROKER_LINEJOIN_MITER_FIXED,
+                    (RING_MITER_LIMIT * FT_16_16_SCALE) as ft::FT_Fixed,
+                );
+            }
+            let outside = 0;
+            let destroy = 1;
+            if unsafe { ft::FT_Glyph_StrokeBorder(&raw mut glyph.0, stroker.0, outside, destroy) }
+                != 0
+            {
+                return None;
+            }
+            if unsafe {
+                ft::FT_Glyph_To_Bitmap(
+                    &raw mut glyph.0,
+                    ft::FT_RENDER_MODE_NORMAL,
+                    ptr::null_mut(),
+                    destroy,
+                )
+            } != 0
+            {
+                return None;
+            }
+            let ring = unsafe { NonNull::new(glyph.0.cast::<ft::FT_BitmapGlyphRec>())?.as_ref() };
+            let bitmap = &ring.bitmap;
+            let width = usize::try_from(bitmap.width).ok()?;
+            let height = usize::try_from(bitmap.rows).ok()?;
+            if width == 0 || height == 0 {
+                return Some((Glyph::default(), Vec::new()));
+            }
+            if width > MAX_EDGE as usize || height > MAX_EDGE as usize {
+                return None;
+            }
+            let ymin = ring.top.checked_sub(i32::try_from(height).ok()?)?;
+            let glyph = Glyph { width, height, xmin: ring.left, ymin };
+            Some((glyph, unsafe { alpha_bitmap(bitmap, width, height)? }))
+        }
+    }
+
+    struct OwnedGlyph(ft::FT_Glyph);
+
+    impl Drop for OwnedGlyph {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { ft::FT_Done_Glyph(self.0) };
+            }
+        }
+    }
+
+    struct Stroker(ft::FT_Stroker);
+
+    impl Drop for Stroker {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { ft::FT_Stroker_Done(self.0) };
+            }
+        }
     }
 
     unsafe fn alpha_bitmap(bitmap: &ft::FT_Bitmap, width: usize, height: usize) -> Option<Vec<u8>> {
@@ -166,10 +249,12 @@ mod imp {
     use std::sync::Arc;
 
     use swash::scale::{Render, ScaleContext, Source};
-    use swash::zeno::Format;
+    use swash::zeno::{Cap, Format, Join, Stroke, Style};
     use swash::{CacheKey, FontRef};
 
     use crate::{Glyph, MAX_EDGE};
+
+    const RING_MITER_LIMIT: f32 = 16.0;
 
     pub(crate) struct RasterFace {
         bytes: Arc<[u8]>,
@@ -192,16 +277,29 @@ mod imp {
             Some(Self { bytes, offset, key, em, height, context: ScaleContext::new() })
         }
 
+        #[expect(clippy::unnecessary_wraps, reason = "matches freetype signature")]
         pub(crate) fn height(&self) -> Option<f32> {
             Some(self.height)
         }
 
         pub(crate) fn rasterize(&mut self, id: u16) -> Option<(Glyph, Vec<u8>)> {
+            self.render(id, Style::Fill(swash::zeno::Fill::NonZero))
+        }
+
+        pub(crate) fn rasterize_ring(&mut self, id: u16, radius: f32) -> Option<(Glyph, Vec<u8>)> {
+            if !radius.is_finite() || radius <= 0.0 {
+                return None;
+            }
+            let mut stroke = Stroke::new(radius * 2.0);
+            stroke.cap(Cap::Round).join(Join::Miter).miter_limit(RING_MITER_LIMIT);
+            self.render(id, Style::Stroke(stroke))
+        }
+
+        fn render(&mut self, id: u16, style: Style<'_>) -> Option<(Glyph, Vec<u8>)> {
             let font = FontRef { data: &self.bytes, offset: self.offset, key: self.key };
             let mut scaler = self.context.builder(font).size(self.em).hint(true).build();
-            let Some(image) = Render::new(&[Source::Outline])
-                .format(Format::Alpha)
-                .render(&mut scaler, id)
+            let Some(image) =
+                Render::new(&[Source::Outline]).style(style).format(Format::Alpha).render(&mut scaler, id)
             else {
                 return Some((Glyph::default(), Vec::new()));
             };

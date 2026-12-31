@@ -1,11 +1,12 @@
 use crate::backend::RendererUnavailable;
 use crate::client::socket_path;
-use crate::manager::{ApplyTransaction, Manager, WorkerStatus};
+use crate::manager::{ApplyTransaction, Manager, TransitionRefused, WorkerStatus};
 use anyhow::{Context, Result, anyhow};
 use paper_control::{
     ApplyResponse, ApplyResult, AssignmentStatus, AudioSetResponse, AudioSetResult,
     CapabilitiesResponse, CapabilitiesResult, PauseResponse, PauseResult, Request, RequestParams,
-    Response, StatusResponse, StatusResult, StopResponse, StopResult, decode_ndjson, encode_ndjson,
+    Response, StartNotice, StatusResponse, StatusResult, StopResponse, StopResult, decode_ndjson,
+    encode_ndjson,
 };
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -16,6 +17,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 
 const MIRROR_FAILED: &str = "mirror_failed";
+const APPLY_FAILED: &str = "apply_failed";
 const SURFACE_FAILED: &str = "surface_failed";
 const WIDGETS_FAILED: &str = "widgets_failed";
 const MAX_REQUEST: u64 = 1024 * 1024;
@@ -76,6 +78,7 @@ fn run_with_manager(path: &Path, manager: Manager) -> Result<()> {
 enum Event {
     Connection(UnixStream),
     WorkerExit,
+    RevealDeadline,
     IdleDeadline,
 }
 
@@ -90,12 +93,13 @@ async fn serve(listener: StdUnixListener, path: &Path, mut manager: Manager) -> 
         match next_event(&listener, &mut manager, deadline).await? {
             Event::Connection(stream) => {
                 handled = true;
-                if let Err(error) = handle(stream, &listener, path, &mut manager).await {
+                if let Err(error) = Box::pin(handle(stream, &listener, path, &mut manager)).await {
                     tracing::warn!(error = %error, "Paper request failed");
                 }
                 last_handled = Some(Instant::now());
             }
             Event::WorkerExit => manager.refresh()?,
+            Event::RevealDeadline => {}
             Event::IdleDeadline => {
                 if manager.is_empty()
                     && last_handled.is_some_and(|instant| instant.elapsed() >= EMPTY_IDLE)
@@ -107,6 +111,7 @@ async fn serve(listener: StdUnixListener, path: &Path, mut manager: Manager) -> 
                 }
             }
         }
+        manager.settle().await;
     }
 }
 
@@ -115,6 +120,7 @@ async fn next_event(
     manager: &mut Manager,
     deadline: Option<Instant>,
 ) -> Result<Event> {
+    let reveal = manager.reveal_deadline();
     tokio::select! {
         biased;
         accepted = listener.accept() => {
@@ -122,6 +128,7 @@ async fn next_event(
             Ok(Event::Connection(stream))
         }
         () = manager.worker_exit() => Ok(Event::WorkerExit),
+        () = idle_sleep(reveal) => Ok(Event::RevealDeadline),
         () = idle_sleep(deadline) => Ok(Event::IdleDeadline),
     }
 }
@@ -154,7 +161,8 @@ async fn handle(
     socket: &Path,
     manager: &mut Manager,
 ) -> Result<()> {
-    if peer_credentials(&stream)?.uid != effective_uid() {
+    let peer = peer_credentials(&stream)?;
+    if peer.uid != effective_uid() {
         return Err(anyhow!("Paper request peer UID does not match"));
     }
     let request = read_request(&mut stream).await?;
@@ -167,34 +175,30 @@ async fn handle(
             let mut transaction = match manager.begin_apply(&apply, socket).await {
                 Ok(transaction) => transaction,
                 Err(error) => {
-                    return write_response(
+                    return reject_apply(
                         &mut stream,
-                        &ApplyResponse::failure(
-                            request.id,
-                            apply_rejection_code(&error),
-                            error.to_string(),
-                        ),
+                        request.id,
+                        apply_rejection_code(&error),
+                        &error,
                     )
                     .await;
                 }
             };
             let generation = transaction.generation();
-            if let Err(error) = wait_ready(listener, &mut transaction).await {
+            if let Err(error) = wait_ready(listener, &mut transaction, manager).await {
                 transaction.rollback().await;
-                return write_response(
-                    &mut stream,
-                    &ApplyResponse::failure(request.id, "apply_failed", error.to_string()),
-                )
-                .await;
+                return reject_apply(&mut stream, request.id, APPLY_FAILED, &error).await;
+            }
+            if let Some(starting_at_ms) = transaction.settle_start() {
+                let notice = StartNotice { id: request.id, starting_at_ms };
+                if let Err(error) = write_response(&mut stream, &notice).await {
+                    tracing::warn!(error = %format!("{error:#}"), "Paper start notice failed");
+                }
             }
             let assignments = match manager.commit(transaction).await {
                 Ok(assignments) => statuses(assignments),
                 Err(error) => {
-                    return write_response(
-                        &mut stream,
-                        &ApplyResponse::failure(request.id, "apply_failed", error.to_string()),
-                    )
-                    .await;
+                    return reject_apply(&mut stream, request.id, APPLY_FAILED, &error).await;
                 }
             };
             write_response(
@@ -255,7 +259,7 @@ async fn handle(
                 }
             };
             if let Some(mut transaction) = transaction.take() {
-                if let Err(error) = wait_ready(listener, &mut transaction).await {
+                if let Err(error) = wait_ready(listener, &mut transaction, manager).await {
                     transaction.rollback().await;
                     if pause.paused {
                         manager.abort_pause().await;
@@ -358,8 +362,34 @@ async fn handle(
             write_response(&mut stream, &CapabilitiesResponse::success(request.id, capabilities))
                 .await
         }
-        RequestParams::Ready(_) | RequestParams::Failed(_) => Ok(()),
+        RequestParams::Ready(ready) => {
+            if ready.pid == peer.pid {
+                manager.note_ready(&ready);
+            }
+            Ok(())
+        }
+        RequestParams::Failed(failed) => {
+            if failed.pid == peer.pid {
+                manager.note_failed(failed.pid);
+            }
+            Ok(())
+        }
+        RequestParams::Started(_) | RequestParams::Primed(_) | RequestParams::Mapped(_) => Ok(()),
+        RequestParams::Shortcut(shortcut) => {
+            if shortcut.pid == peer.pid {
+                relay(shortcut);
+            }
+            Ok(())
+        }
     }
+}
+
+fn relay(shortcut: paper_control::RendererShortcut) {
+    tokio::task::spawn_blocking(move || {
+        if let Err(error) = paper_control::relay_shortcut(shortcut) {
+            tracing::warn!(%error, "paper: shortcut relay failed");
+        }
+    });
 }
 
 async fn stop_assignment(
@@ -371,7 +401,7 @@ async fn stop_assignment(
     let Some((mut transaction, count)) = manager.begin_stop(request, socket).await? else {
         return manager.stop(request).await;
     };
-    if let Err(error) = wait_ready(listener, &mut transaction).await {
+    if let Err(error) = wait_ready(listener, &mut transaction, manager).await {
         transaction.rollback().await;
         return Err(error);
     }
@@ -380,21 +410,27 @@ async fn stop_assignment(
 }
 
 fn apply_rejection_code(error: &anyhow::Error) -> &'static str {
-    if error.downcast_ref::<RendererUnavailable>().is_some() {
+    if error.downcast_ref::<TransitionRefused>().is_some() {
+        paper_control::TRANSITION_UNAVAILABLE
+    } else if error.downcast_ref::<RendererUnavailable>().is_some() {
         "renderer_unavailable"
     } else {
         "apply_rejected"
     }
 }
 
-async fn wait_ready(listener: &UnixListener, transaction: &mut ApplyTransaction) -> Result<()> {
+async fn wait_ready(
+    listener: &UnixListener,
+    transaction: &mut ApplyTransaction,
+    manager: &mut Manager,
+) -> Result<()> {
     let timeout = std::env::var("SKWD_PAPER_READY_TIMEOUT_MS")
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
         .map_or(DEFAULT_READY_TIMEOUT, Duration::from_millis);
     let deadline = Instant::now() + timeout.max(transaction.load_timeout());
     loop {
-        if transaction.all_ready() && !transaction.prepare_next().await? {
+        if transaction.can_advance() && !transaction.prepare_next().await? {
             break;
         }
         if let Some(message) = transaction.failed()? {
@@ -413,13 +449,24 @@ async fn wait_ready(listener: &UnixListener, transaction: &mut ApplyTransaction)
         let Ok(request) = read_request(&mut stream).await else { continue };
         match request.params {
             RequestParams::Ready(ready) => {
-                if ready.pid == credentials.pid {
-                    transaction.note_ready(&ready);
+                if ready.pid == credentials.pid && !transaction.note_ready(&ready) {
+                    manager.note_ready(&ready);
+                }
+            }
+            RequestParams::Mapped(mapped) => {
+                if mapped.pid == credentials.pid {
+                    transaction.note_mapped(&mapped);
                 }
             }
             RequestParams::Failed(failed) => {
-                if failed.pid == credentials.pid {
-                    transaction.note_failed(&failed);
+                if failed.pid == credentials.pid && !transaction.note_failed(&failed) {
+                    manager.note_failed(failed.pid);
+                }
+            }
+            RequestParams::Started(_) => {}
+            RequestParams::Shortcut(shortcut) => {
+                if shortcut.pid == credentials.pid {
+                    relay(shortcut);
                 }
             }
             _ => {
@@ -558,6 +605,16 @@ async fn write_response<T: serde::Serialize>(stream: &mut UnixStream, response: 
         .await
         .context("write Paper response")??;
     Ok(())
+}
+
+async fn reject_apply(
+    stream: &mut UnixStream,
+    id: u64,
+    code: &str,
+    error: &anyhow::Error,
+) -> Result<()> {
+    tracing::warn!(code, error = %format!("{error:#}"), "Paper apply rejected");
+    write_response(stream, &ApplyResponse::failure(id, code, error.to_string())).await
 }
 
 async fn write_failure(stream: &mut UnixStream, id: u64, code: &str, message: &str) -> Result<()> {

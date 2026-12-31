@@ -14,7 +14,7 @@ struct Stream {
 }
 
 impl Stream {
-    fn open() -> Self {
+    fn open(extra: &[&str]) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let image = directory.path().join("wall.png");
         image::RgbaImage::from_pixel(320, 200, image::Rgba([32, 32, 32, 255]))
@@ -22,6 +22,7 @@ impl Stream {
             .unwrap();
         let mut child = Command::new(env!("CARGO_BIN_EXE_skwd-wall-still"))
             .args(["DP-1", image.to_str().unwrap(), "--frame-stream", "320x200"])
+            .args(extra)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -84,7 +85,7 @@ fn clock() -> WidgetScene {
 
 #[test]
 fn applies_fragmented_scene() {
-    let mut stream = Stream::open();
+    let mut stream = Stream::open(&[]);
     let bare = stream.frame();
     assert!(bare.chunks_exact(4).all(|pixel| pixel == [32, 32, 32, 255]));
     let scene = clock();
@@ -105,4 +106,12 @@ fn applies_fragmented_scene() {
     assert_eq!(stream.frame(), bare);
     stream.send(&scene);
     assert_ne!(stream.frame(), bare);
+}
+
+#[test]
+fn starts_with_widgets() {
+    let scene = serde_json::to_string(&clock()).unwrap();
+    let stream = Stream::open(&[paper_control::stream::WIDGETS, &scene]);
+    let first = stream.frame();
+    assert!(first.chunks_exact(4).any(|pixel| pixel != [32, 32, 32, 255]));
 }

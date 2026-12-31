@@ -1,7 +1,12 @@
 use super::{Group, Scripts};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use paper_scene::model::PreparedImage;
 use std::collections::HashMap;
+
+pub(in crate::app::scene) struct Rendered {
+    pub(super) depth: bool,
+    textures: Vec<usize>,
+}
 
 pub(super) fn reserve_order(
     order: &mut [(Option<usize>, usize)],
@@ -58,8 +63,24 @@ impl Group {
         let retired = host.take_destroyed_images();
         let models = host.take_created_models();
         let particles = host.take_created_particles();
+        let sounds = host.take_created_sounds();
+        let resources = host.image_resources();
+        for (slot, sound) in sounds {
+            if let Some(resources) = &resources
+                && !retired.contains(&slot)
+            {
+                self.add_created_sound(scripts, slot, sound, resources);
+            }
+        }
+        for slot in &retired {
+            if let Some((id, _)) = scripts.sounds.remove(slot) {
+                self.script_sounds.push(super::ScriptSound::Remove(id));
+            }
+        }
         if created.is_empty() && retired.is_empty() && models.is_empty() && particles.is_empty() {
-            host.acknowledge_destroyed(&[]);
+            if let Some(host) = &mut scripts.host {
+                host.acknowledge_destroyed(&[]);
+            }
             return Ok(false);
         }
         self.renderer.wait_render()?;
@@ -121,34 +142,18 @@ impl Group {
                     self.remap_scene_order(&remap);
                 }
             }
-            if let Some((quad, texture)) = scripts.images.remove(slot) {
-                release_order(&mut scripts.order, *slot);
-                self.animations.retain(|animation| animation.quad != quad);
-                scripts.text.retain(|(owner, _, _)| *owner != quad);
-                scripts.backdrops.retain(|entry| {
-                    let (owner, backdrop) = (entry.layer, entry.quad);
-                    if owner != quad {
-                        return true;
-                    }
-                    self.quads[backdrop].tint.fill(0.0);
-                    scripts.spare_backdrops.insert(quad, backdrop);
-                    false
-                });
-                self.quads[quad].tint.fill(0.0);
-                let previous = std::mem::replace(
-                    &mut self.textures[texture],
-                    crate::vk::SceneTexture::vacant(),
-                );
-                self.renderer.destroy_scene_texture(previous);
-                self.image_videos.remove(slot);
-                scripts.spare_images.push((quad, texture));
-            }
+            self.retire_image(scripts, *slot);
         }
         scripts.accept_backdrop(backdrop, &mut self.textures);
         for (slot, image, texture, video) in staged {
-            self.insert_image(scripts, slot, image, texture);
+            let (quad, mut layer) = self.insert_image(scripts, slot, image, texture);
             if let Some(video) = video {
                 self.image_videos.insert(slot, video);
+            }
+            if let Err(error) = self.render_created(scripts, slot, quad, &mut layer) {
+                self.retire_image(scripts, slot);
+                accepted.retain(|accepted| *accepted != slot);
+                scripts.discard_created(slot, error)?;
             }
         }
         for (slot, model) in models {
@@ -196,6 +201,32 @@ impl Group {
         Ok(true)
     }
 
+    fn add_created_sound(
+        &mut self,
+        scripts: &mut Scripts,
+        slot: usize,
+        sound: paper_scene::sound::SceneSound,
+        resources: &paper_scene::model::ImageResources,
+    ) {
+        let mut files = Vec::new();
+        for clip in &sound.clips {
+            let Some(bytes) = resources.asset(clip) else { continue };
+            match super::super::stage_clip(clip, bytes) {
+                Ok(file) => files.push(file),
+                Err(error) => tracing::warn!("scene: created sound {clip}: {error:#}"),
+            }
+        }
+        if files.is_empty() {
+            return;
+        }
+        let clips: Vec<String> =
+            files.iter().map(|file| file.path().to_string_lossy().into_owned()).collect();
+        tracing::info!(id = sound.id, clips = ?sound.clips, "scene: created sound voice");
+        let id = sound.id.clone();
+        self.script_sounds.push(super::ScriptSound::Add(super::super::scene_voice(sound, clips)));
+        scripts.sounds.insert(slot, (id, files));
+    }
+
     fn refresh_scene_targets(&mut self, scripts: &Scripts) -> Result<()> {
         #[cfg(test)]
         super::tests::fault(super::tests::Fault::Targets)?;
@@ -204,6 +235,137 @@ impl Group {
         let animation = self.scene_target_plan(false)?;
         self.effects_animated = animation.dynamic.iter().any(|dynamic| *dynamic);
         self.apply_scene_target_plan(&plan)
+    }
+
+    fn retire_image(&mut self, scripts: &mut Scripts, slot: usize) {
+        let Some((quad, texture)) = scripts.images.remove(&slot) else { return };
+        release_order(&mut scripts.order, slot);
+        self.animations.retain(|animation| animation.quad != quad);
+        scripts.text.retain(|(owner, _, _)| *owner != quad);
+        scripts.backdrops.retain(|entry| {
+            let (owner, backdrop) = (entry.layer, entry.quad);
+            if owner != quad {
+                return true;
+            }
+            self.quads[backdrop].tint.fill(0.0);
+            scripts.spare_backdrops.insert(quad, backdrop);
+            false
+        });
+        if let Some(rendered) = scripts.rendered.remove(&slot) {
+            if let Some(index) = self.fx.iter().position(|fx| fx.quad == quad) {
+                let mut fx = self.fx.remove(index);
+                fx.detach(&mut self.textures);
+                self.discard_layer_fx(fx);
+                self.release_empty_fx_quads();
+            }
+            self.materials.retain(|material| material.quad != quad);
+            for owned in rendered.textures {
+                let previous = self.textures.release(owned);
+                self.renderer.destroy_scene_texture(previous);
+            }
+        }
+        self.quads[quad].tint.fill(0.0);
+        self.quads[quad].texture = texture;
+        let previous =
+            std::mem::replace(&mut self.textures[texture], crate::vk::SceneTexture::vacant());
+        self.renderer.destroy_scene_texture(previous);
+        self.image_videos.remove(&slot);
+        scripts.spare_images.push((quad, texture));
+    }
+
+    fn render_created(
+        &mut self,
+        scripts: &mut Scripts,
+        slot: usize,
+        quad: usize,
+        layer: &mut paper_scene::model::Layer,
+    ) -> Result<()> {
+        if layer.material.is_none() && layer.effects.is_empty() {
+            return Ok(());
+        }
+        let depth = layer.composite_depth_test()
+            || layer.material.as_ref().is_some_and(|material| material.state.has_depth());
+        if depth {
+            self.enable_model_depth()?;
+        }
+        let mark = self.textures.mark();
+        self.textures.recycle(true);
+        let mut interner = super::super::TextureInterner::new(None);
+        let mut slots = [self.quads[quad].texture];
+        let built = (|| -> Result<()> {
+            let material = super::super::material::Build {
+                mirrored: false,
+                unreflected: std::collections::BTreeSet::new(),
+                renderer: &mut self.renderer,
+                interner: &mut interner,
+                textures: &mut self.textures,
+                slots: &mut slots,
+                quads: std::slice::from_mut(&mut self.quads[quad]),
+                screen: self.target.extent,
+                world: self.camera.is_some(),
+            }
+            .load_one(
+                0,
+                layer,
+                self.canvas,
+                self.fx_settings.scene_lights,
+                scripts.host.as_ref(),
+            )?;
+            if let Some(mut material) = material {
+                material.quad = quad;
+                self.materials.push(material);
+            }
+            if layer.effects.is_empty() {
+                return Ok(());
+            }
+            self.ensure_fx_quads()?;
+            let host = scripts.host.as_ref().context("created layer effects need scripts")?;
+            let settings = self.fx_settings;
+            let mut skipped = Vec::new();
+            let mut chains = settings.dynamic_chains;
+            let built = super::super::fx_builder::FxBuilder {
+                renderer: &mut self.renderer,
+                interner: &mut interner,
+                textures: &mut self.textures,
+                quads: &mut self.quads,
+                materials: &mut self.materials,
+                skipped: &mut skipped,
+                dimensions: settings.dimensions,
+                canvas: self.canvas,
+                scene: &host.scene,
+                properties: &host.properties,
+                scene_lights: settings.scene_lights,
+                pointer_scene: settings.pointer_scene,
+                strict: false,
+                mirror: false,
+                scripted: true,
+                world: self.camera.is_some(),
+                pass_cap: settings.pass_cap,
+                fx_limit: settings.fx_limit,
+                dynamic_chains: &mut chains,
+            }
+            .layer(
+                layer,
+                quad,
+                &super::super::fx_builder::FxInput {
+                    layer_slot: slots[0],
+                    text_prefix_dynamic: false,
+                    text_prefix_clock: false,
+                    source_keyframes: false,
+                    mesh: None,
+                    puppeted: false,
+                },
+            )?;
+            self.fx_settings.dynamic_chains = chains;
+            for reason in skipped {
+                tracing::warn!("scene: script layer {slot}: {reason}");
+            }
+            self.fx.extend(built);
+            Ok(())
+        })();
+        self.textures.recycle(false);
+        scripts.rendered.insert(slot, Rendered { depth, textures: self.textures.since(&mark) });
+        built
     }
 
     fn stage_image(
@@ -246,10 +408,11 @@ impl Group {
         slot: usize,
         image: PreparedImage,
         texture: crate::vk::SceneTexture,
-    ) {
+    ) -> (usize, paper_scene::model::Layer) {
         let PreparedImage { mut layer, layout } = image;
         let (rank, remap) = reserve_order(&mut scripts.order);
         self.remap_scene_order(&remap);
+        layer.scene_order = rank;
         let (quad, texture_slot) = if let Some((quad, texture_slot)) = scripts.spare_images.pop() {
             self.textures[texture_slot] = texture;
             let previous_rank = self.quad_scene_order[quad];
@@ -286,6 +449,11 @@ impl Group {
             scripts.order.push((Some(slot), rank));
             (quad, texture_slot)
         };
+        if let Some(&media) =
+            super::super::MediaKey::of(&layer.texture).and_then(|key| self.media_slots.get(&key))
+        {
+            self.quads[quad].texture = media;
+        }
         if paper_scene::model::reflection_gap(&layer) {
             self.reflection_excluded.insert(quad);
         } else {
@@ -309,6 +477,7 @@ impl Group {
             fx.source_keyframes |= fx.copy_background && fx.scene_order > rank;
         }
         scripts.images.insert(slot, (quad, texture_slot));
+        (quad, layer)
     }
 }
 

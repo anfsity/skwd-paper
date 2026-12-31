@@ -1,11 +1,32 @@
 use crate::ctl;
+use crate::decode::picture;
+use crate::wayland::{Still, offer_still};
 use anyhow::{Context, Result, anyhow};
 use ffmpeg_the_third as ff;
+use paper_geom::View;
 use paper_runtime::snapshot::{write_error, write_rgba as write_rgba_ppm};
-use std::io::Write;
 use std::path::Path;
+use std::time::Instant;
+
+const NOT_PRESENTED: &str = "no frame presented yet";
+
+type Pending = (paper_control::MirrorTarget, Instant);
+
+#[derive(Debug)]
+pub(crate) struct NotPresented;
+
+impl std::fmt::Display for NotPresented {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(NOT_PRESENTED)
+    }
+}
+
+impl std::error::Error for NotPresented {}
 
 pub(crate) fn write_requested(ctl: &mut ctl::Ctl, frame: &ff::frame::Video) -> Result<bool> {
+    if let Some(pending) = ctl.take_mirror() {
+        return Ok(offer(pending, rgba_frame(frame), None));
+    }
     let Some((path, paused)) = ctl.take_freeze() else {
         return Ok(false);
     };
@@ -32,20 +53,29 @@ pub(crate) fn write_last_requested(
     if !ctl.freeze_pending() {
         return Ok(false);
     }
-    let frame = frame.ok_or_else(|| anyhow!("freeze requested before a frame was presented"))?;
+    let Some(frame) = frame else {
+        if ctl.mirror_pending() {
+            return Ok(false);
+        }
+        return Err(anyhow!("freeze requested before a frame was presented"));
+    };
     write_requested(ctl, frame)
 }
 
 pub(crate) fn write_rgba_requested(
     ctl: &mut ctl::Ctl,
-    width: u32,
-    height: u32,
+    (width, height): (u32, u32),
     pixels: &[u8],
+    view: Option<View>,
 ) -> Result<bool> {
+    if let Some(pending) = ctl.take_mirror() {
+        return Ok(offer(pending, rgba_image(width, height, pixels.to_vec()), None));
+    }
     let Some((path, paused)) = ctl.take_freeze() else {
         return Ok(false);
     };
-    if let Err(error) = write_rgba_ppm(Path::new(&path), width, height, pixels) {
+    let note = view.map(|view| view.to_string());
+    if let Err(error) = write_rgba_ppm(Path::new(&path), (width, height), pixels, note.as_deref()) {
         let message = format!("{error:#}");
         let _ = write_error(Path::new(&format!("{path}.error")), &message);
         if paused {
@@ -66,7 +96,16 @@ pub(crate) fn write_view_requested(
     mut frame: image::RgbaImage,
     size: (u32, u32),
     crop: Option<[u32; 4]>,
+    view: Option<View>,
 ) -> Result<bool> {
+    if let Some(pending) = ctl.take_mirror() {
+        let (width, height) = frame.dimensions();
+        return Ok(offer(pending, Ok(frame), Some(crop.unwrap_or([0, 0, width, height]))));
+    }
+    let view = view.map(|view| match crop {
+        Some(area) => view.then(View::crop(area, frame.dimensions())),
+        None => view,
+    });
     if let Some([x, y, width, height]) = crop {
         frame = image::imageops::crop_imm(&frame, x, y, width, height).to_image();
     }
@@ -74,10 +113,17 @@ pub(crate) fn write_view_requested(
         frame =
             image::imageops::resize(&frame, size.0, size.1, image::imageops::FilterType::Triangle);
     }
-    write_rgba_requested(ctl, size.0, size.1, frame.as_raw())
+    write_rgba_requested(ctl, size, frame.as_raw(), view)
 }
 
 pub(crate) fn fail_requested(ctl: &mut ctl::Ctl, error: &anyhow::Error) {
+    if ctl.mirror_pending() && error.downcast_ref::<NotPresented>().is_some() {
+        return;
+    }
+    if let Some(pending) = ctl.take_mirror() {
+        missed(&pending, error);
+        return;
+    }
     let Some((path, paused)) = ctl.take_freeze() else {
         return;
     };
@@ -89,7 +135,30 @@ pub(crate) fn fail_requested(ctl: &mut ctl::Ctl, error: &anyhow::Error) {
     tracing::error!(path, error = %message, "skwd-wall-vk: scene freeze frame failed");
 }
 
+fn offer(pending: Pending, image: Result<image::RgbaImage>, source: Option<[u32; 4]>) -> bool {
+    match image {
+        Ok(image) => {
+            let (target, asked) = pending;
+            offer_still(Still { target, asked, image, source });
+            true
+        }
+        Err(error) => missed(&pending, &error),
+    }
+}
+
+fn missed(pending: &Pending, error: &anyhow::Error) -> bool {
+    tracing::warn!(output = %pending.0.output, error = %format!("{error:#}"), "skwd-wall-vk: mirror readback failed");
+    crate::wayland::refuse_still(&pending.0);
+    false
+}
+
 fn write_frame(path: &Path, frame: &ff::frame::Video) -> Result<()> {
+    let image = rgba_frame(frame)?;
+    write_rgba_ppm(path, image.dimensions(), image.as_raw(), None)?;
+    Ok(())
+}
+
+fn rgba_frame(frame: &ff::frame::Video) -> Result<image::RgbaImage> {
     let transferred;
     let source = if matches!(frame.format(), ff::format::Pixel::VULKAN | ff::format::Pixel::VAAPI) {
         transferred = transfer_hardware(frame)?;
@@ -97,28 +166,23 @@ fn write_frame(path: &Path, frame: &ff::frame::Video) -> Result<()> {
     } else {
         frame
     };
-    let mut rgb = ff::frame::Video::empty();
-    let mut scaler = ff::software::scaling::Context::get(
-        source.format(),
-        source.width(),
-        source.height(),
-        ff::format::Pixel::RGB24,
-        source.width(),
-        source.height(),
-        ff::software::scaling::Flags::BILINEAR,
-    )
-    .context("freeze-frame scaler")?;
-    scaler.run(source, &mut rgb).context("freeze-frame conversion")?;
-    write_rgb_ppm(path, rgb.width(), rgb.height(), rgb.data(0), rgb.stride(0))
+    let raster =
+        picture::Raster { size: picture::shown_size(source), flags: paper_swscale::BILINEAR_EXACT };
+    picture::upright_rgba(source, raster).context("freeze-frame conversion")
+}
+
+fn rgba_image(width: u32, height: u32, pixels: Vec<u8>) -> Result<image::RgbaImage> {
+    image::RgbaImage::from_raw(width, height, pixels)
+        .ok_or_else(|| anyhow!("mirror frame is truncated"))
 }
 
 fn transfer_hardware(frame: &ff::frame::Video) -> Result<ff::frame::Video> {
     let context = unsafe {
         let reference = (*frame.as_ptr()).hw_frames_ctx;
-        if reference.is_null() || (*reference).data.is_null() {
+        let Some(context) = paper_ffvk::hw_frames_context(reference) else {
             return Err(anyhow!("freeze-frame hardware context is unavailable"));
-        }
-        &*(*reference).data.cast::<ff::ffi::AVHWFramesContext>()
+        };
+        &*context
     };
     let format = ff::format::Pixel::from(context.sw_format);
     let mut transferred = ff::frame::Video::new(format, frame.width(), frame.height());
@@ -133,24 +197,8 @@ fn transfer_hardware(frame: &ff::frame::Video) -> Result<ff::frame::Video> {
             context.height
         ));
     }
+    picture::carry(frame, &mut transferred)?;
     Ok(transferred)
-}
-
-fn write_rgb_ppm(path: &Path, width: u32, height: u32, pixels: &[u8], stride: usize) -> Result<()> {
-    let row = usize::try_from(width)?.checked_mul(3).ok_or_else(|| anyhow!("frame too wide"))?;
-    let rows = usize::try_from(height)?;
-    if stride < row || pixels.len() < stride.saturating_mul(rows) {
-        return Err(anyhow!("freeze-frame RGB payload is truncated"));
-    }
-    let parent = path.parent().ok_or_else(|| anyhow!("freeze-frame path has no parent"))?;
-    let mut temporary = tempfile::NamedTempFile::new_in(parent).context("create freeze frame")?;
-    write!(temporary, "P6\n{width} {height}\n255\n")?;
-    for y in 0..rows {
-        temporary.write_all(&pixels[y * stride..y * stride + row])?;
-    }
-    temporary.as_file_mut().sync_all()?;
-    temporary.persist_noclobber(path).map_err(|error| error.error)?;
-    Ok(())
 }
 
 pub(crate) fn capture_scene(
@@ -184,19 +232,27 @@ mod tests {
     fn ppm_atomic_row_padding() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("frame.ppm");
-        let pixels = [255, 0, 0, 0, 255, 0, 9, 9, 9];
-        write_rgb_ppm(&path, 2, 1, &pixels, 9).unwrap();
+        let mut frame = ff::frame::Video::new(ff::format::Pixel::RGB24, 2, 2);
+        let stride = frame.stride(0);
+        assert!(stride > 6, "padded rows");
+        let plane = frame.data_mut(0);
+        plane.fill(9);
+        for (row, pixels) in [[255, 0, 0, 0, 255, 0], [0, 0, 255, 255, 255, 0]].iter().enumerate() {
+            plane[row * stride..row * stride + pixels.len()].copy_from_slice(pixels);
+        }
+        write_frame(&path, &frame).unwrap();
         let image = image::open(&path).unwrap().into_rgb8();
-        assert_eq!(image.dimensions(), (2, 1));
-        assert_eq!(image.into_raw(), [255, 0, 0, 0, 255, 0]);
-        assert!(write_rgb_ppm(&path, 2, 1, &pixels, 9).is_err());
+        assert_eq!(image.dimensions(), (2, 2));
+        assert_eq!(image.into_raw(), [255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 0]);
+        assert!(write_frame(&path, &frame).is_err());
     }
+
     #[test]
     fn ppm_from_rgba() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("frame.ppm");
         let pixels = [255, 0, 0, 9, 0, 255, 0, 8];
-        write_rgba_ppm(&path, 2, 1, &pixels).unwrap();
+        write_rgba_ppm(&path, (2, 1), &pixels, None).unwrap();
         let image = image::open(&path).unwrap().into_rgb8();
         assert_eq!(image.dimensions(), (2, 1));
         assert_eq!(image.into_raw(), [255, 0, 0, 0, 255, 0]);

@@ -225,6 +225,7 @@ fn spring_scripted_owner_scope() {
                 friction: 2.0,
                 inertia: 0.5,
                 maximum: 2.0,
+                locked: [false; 3],
             }),
             rotation: None,
             gravity: None,
@@ -246,5 +247,76 @@ fn spring_scripted_owner_scope() {
         assert_eq!(host.scene["objects"][1]["text"], "1");
         assert!(host.diagnostics.iter().any(|error| error.contains("Puppet spring pose invalid")));
         assert!(!host.animated());
+    }
+}
+
+#[test]
+fn local_origin_angles() {
+    let script = r"
+export function update() {
+    thisLayer.setLocalBoneOrigin(1, new Vec3(4, 5, 0));
+    thisLayer.setLocalBoneAngles(1, new Vec3(0, 0, 90));
+    const origin = thisLayer.getLocalBoneOrigin(1), angles = thisLayer.getLocalBoneAngles(1);
+    return [origin.x, origin.y, Math.round(angles.z)].join();
+}";
+    let mut scene = json!({"objects":[{"id":20,"text":{"value":"","script":script}}]});
+    let mut host = host(&mut scene, 0);
+    host.tick(0.1, 0.1, [0.5; 2]).unwrap();
+    assert!(host.diagnostics.is_empty(), "{:?}", host.diagnostics);
+    assert_eq!(host.scene["objects"][0]["text"], "4,5,90");
+}
+
+#[test]
+fn bone_impulse_swings() {
+    let swing = |call: &str| {
+        let script = format!(
+            "let count=0; export function update() {{ if (++count === 2) {{ {call} }} return String(count); }}"
+        );
+        let mut scene = json!({"objects":[{"id":20,"text":{"value":"","script":script}}]});
+        let mut mesh = crate::puppet::tests::hierarchy_fixture();
+        mesh.springs.push(crate::puppet::spring::Definition {
+            bone: 1,
+            translation: None,
+            rotation: Some(crate::puppet::spring::Rotation {
+                stiffness: 50.0,
+                friction: 10.0,
+                inertia: 0.5,
+                tip: [10.0, 0.0, 0.0],
+                locked: [true, true, false],
+                limits: None,
+                torque: None,
+                rigid: false,
+            }),
+            gravity: None,
+        });
+        let mut puppets = Playback::default();
+        puppets.install_rig(0, "20".into(), mesh);
+        let mut host = SceneScripts::load_with_storage(
+            &mut scene,
+            &Properties::new(),
+            &json!({}),
+            Load { puppets: Some(puppets), ..Load::default() },
+        )
+        .unwrap()
+        .unwrap();
+        for frame in 1..=4 {
+            host.tick(frame as f32 / 60.0, 1.0 / 60.0, [0.5; 2]).unwrap();
+        }
+        assert!(host.diagnostics.is_empty(), "{:?}", host.diagnostics);
+        host.puppet_bone_world("20").unwrap().1[1][1]
+    };
+    let rest = swing("");
+    for call in [
+        "thisLayer.applyBonePhysicsImpulse(1, new Vec3(), new Vec3(0, 0, 30));",
+        "thisLayer.applyBonePhysicsImpulse('child', new Vec3(), new Vec3(0, 0, 30));",
+        "thisLayer.applyBonePhysicsImpulse('', new Vec3(), new Vec3(0, 0, 30));",
+    ] {
+        assert!((swing(call) - rest).abs() > 0.01, "{call}");
+    }
+    for call in [
+        "thisLayer.applyBonePhysicsImpulse(2, new Vec3(), new Vec3(0, 0, 30));",
+        "thisLayer.applyBonePhysicsImpulse('child', new Vec3(), new Vec3(0, 0, 30)); thisLayer.resetBonePhysicsSimulation('child');",
+    ] {
+        assert!((swing(call) - rest).abs() < 1e-6, "{call}");
     }
 }

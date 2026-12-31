@@ -74,7 +74,7 @@ pub(crate) fn load(source: Source<'_>) -> (Option<Layer>, Vec<String>) {
         }
     }
     if !effects.iter().any(|effect| !effect.passes.is_empty()) {
-        skipped.push(UNAVAILABLE.into());
+        skipped.push(assets.skip_reason(UNAVAILABLE.into()));
         return (None, skipped);
     }
     (
@@ -105,11 +105,14 @@ pub(crate) fn load(source: Source<'_>) -> (Option<Layer>, Vec<String>) {
             spritesheet: false,
             passthrough: true,
             fullscreen: false,
+            effect_gated: false,
             copy_background: true,
             compose_depth: false,
             solid: false,
             base_scene_input: false,
             effects,
+            composite: None,
+            text_composite: None,
         }),
         skipped,
     )

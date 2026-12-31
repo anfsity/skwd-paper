@@ -14,7 +14,7 @@ pub struct Layout {
     pub text: bool,
     pub hidden_without_fx: bool,
     pub puppet: bool,
-    pub fullscreen: bool,
+    pub fullscreen: Option<[f32; 4]>,
 }
 
 pub struct Frame {
@@ -81,10 +81,6 @@ pub(super) fn particle_frame(
     let transform = resolve_transform(object, by_id, props, parallax, attachments);
     let ancestors = ancestor_chain(object, by_id);
     let visible = super::visible_chain(&ancestors, props);
-    let scale_z = ancestors
-        .iter()
-        .map(|node| vec3(node.get("scale"), props).map_or(1.0, |scale| scale.2))
-        .product();
     ParticleFrame {
         parallax: {
             let root = ancestors.last().copied().unwrap_or(object);
@@ -94,7 +90,7 @@ pub(super) fn particle_frame(
         visible,
         origin: transform.origin,
         angle: transform.angle,
-        scale: [transform.scale.0, transform.scale.1, scale_z],
+        scale: [transform.scale.0, transform.scale.1, transform.depth_scale],
         spatial: transform.spatial,
     }
 }
@@ -143,7 +139,12 @@ impl Layout {
             hidden_without_fx: layer.passthrough
                 || (layer.solid && layer.effects.iter().any(|effect| effect.state.visible)),
             puppet: layer.puppet.is_some(),
-            fullscreen: layer.fullscreen,
+            fullscreen: layer.fullscreen.then_some([
+                layer.center.0,
+                layer.center.1,
+                layer.size.0,
+                layer.size.1,
+            ]),
         }
     }
 }
@@ -173,31 +174,33 @@ pub fn frames(
                 vec3(node.get(super::ANGLES_FIELD), props)
                     .is_none_or(|(x, y, _)| x == 0.0 && y == 0.0)
             });
-            let mut color = vec3(object.get("color"), props).unwrap_or((1.0, 1.0, 1.0));
+            let mut color = vec3(object.get("color"), props)
+                .filter(|_| !(layout.text && crate::text::decorated(object, props)))
+                .unwrap_or((1.0, 1.0, 1.0));
             if hdr && !layout.text {
                 let brightness = number(object.get(super::hdr::BRIGHTNESS_FIELD), props, 1.0);
                 color = (color.0 * brightness, color.1 * brightness, color.2 * brightness);
             }
             let alpha = number(object.get("alpha"), props, 1.0).clamp(0.0, 1.0);
-            let geometry = (!layout.fullscreen).then(|| {
-                super::Geometry::new(t, (layout.size[0], layout.size[1]), layout.offset, canvas)
-            });
-            let rect =
-                geometry.map_or([canvas.0 * 0.5, canvas.1 * 0.5, canvas.0, canvas.1], |geometry| {
-                    [
-                        geometry.transform.x,
-                        geometry.transform.y,
-                        layout.size[0] * t.scale.0,
-                        layout.size[1] * t.scale.1,
-                    ]
-                });
+            let (geometry, rect) = if let Some(rect) = layout.fullscreen {
+                (None, rect)
+            } else {
+                let geometry = super::Geometry::new(
+                    t,
+                    (layout.size[0], layout.size[1]),
+                    layout.offset,
+                    canvas,
+                );
+                let [width, height] = [layout.size[0] * t.scale.0, layout.size[1] * t.scale.1];
+                (Some(geometry), [geometry.transform.x, geometry.transform.y, width, height])
+            };
             Some(Frame {
                 planar_owner,
                 origin: [t.origin.0, t.origin.1],
                 geometry,
                 visible,
                 rect,
-                angle: if layout.fullscreen { 0.0 } else { -t.angle },
+                angle: if layout.fullscreen.is_some() { 0.0 } else { -t.angle },
                 tint: [color.0, color.1, color.2, if visible { alpha } else { 0.0 }],
                 source_tint: [color.0, color.1, color.2, alpha],
                 scale: [t.scale.0, t.scale.1],

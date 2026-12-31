@@ -31,9 +31,9 @@ fn bad_channel_sizes() {
     bytes.extend(0_u32.to_le_bytes());
     bytes.extend(8_u32.to_le_bytes());
     bytes.extend([0.0_f32, 1.0].into_iter().flat_map(f32::to_le_bytes));
-    assert_eq!(clip(&bytes, &mut 0, 1).unwrap().tracks, [vec![0.0, 1.0]]);
-    assert!(clip(&bytes, &mut 0, 2).is_err());
-    assert!(clip(&bytes[..bytes.len() - 1], &mut 0, 1).is_err());
+    assert_eq!(clip(&bytes, &mut 0, 2).unwrap().tracks, [vec![0.0, 1.0]]);
+    assert!(clip(&bytes, &mut 0, 3).is_err());
+    assert!(clip(&bytes[..bytes.len() - 1], &mut 0, 2).is_err());
 }
 
 #[test]
@@ -50,5 +50,33 @@ fn authored_texture_channels() {
         );
         assert_eq!(mesh.animations[0].channels.tracks[0], vec![weight; 451]);
         assert_eq!(mesh.morph.as_ref().unwrap().shapes.len(), 1);
+    }
+}
+
+#[test]
+fn version_17_mesh() {
+    let mut vertex = [0.0_f32, 0.0, 0.0].into_iter().flat_map(f32::to_le_bytes).collect::<Vec<_>>();
+    vertex.extend([0_u32; COMPONENTS].into_iter().flat_map(u32::to_le_bytes));
+    vertex.extend([0.0_f32, 1.0, 0.5, 0.5].into_iter().flat_map(f32::to_le_bytes));
+    for version in [super::super::MAGIC_17, super::super::MAGIC_19] {
+        let mut bytes = version.to_vec();
+        bytes.resize(MESH_COUNT_OFFSET, 0);
+        bytes.extend(2_u32.to_le_bytes());
+        let start = bytes.len();
+        bytes.extend(b"materials/a_channelmap.json\0");
+        bytes.extend(CHANNEL_MESH.to_le_bytes());
+        bytes.extend(1_u32.to_le_bytes());
+        bytes.extend([0; BOUNDS_BYTES]);
+        bytes.extend(VERTEX_FLAGS.to_le_bytes());
+        bytes.extend((3 * STRIDE as u32).to_le_bytes());
+        bytes.extend(vertex.repeat(3));
+        bytes.extend(6_u32.to_le_bytes());
+        bytes.extend([0_u16, 1, 2].into_iter().flat_map(u16::to_le_bytes));
+        let geometry = parse(&bytes, start, bytes.len()).unwrap().unwrap();
+        assert_eq!(geometry.material, "materials/a_channelmap.json");
+        assert_eq!(
+            (geometry.rows, geometry.vertices, geometry.indices),
+            (1, vertex.repeat(3), vec![0, 1, 2])
+        );
     }
 }

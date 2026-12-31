@@ -31,7 +31,7 @@ impl Drop for PointerSurface {
 #[derive(Clone, Copy)]
 pub(super) struct PointerLayer(usize);
 
-fn clear_buffer(
+pub(super) fn clear_buffer(
     shm: &wl_shm::WlShm,
     qh: &QueueHandle<App>,
     index: usize,
@@ -119,13 +119,17 @@ impl Target {
     }
 }
 
+fn pointer_namespace(configured: Option<String>) -> String {
+    format!("{}{POINTER_NAMESPACE_SUFFIX}", super::target::namespace_for(configured, false))
+}
+
 impl App {
     fn pointer_surfaces(&mut self, qh: &QueueHandle<Self>) -> Result<usize> {
         let compositor = self.compositor.clone().context("no wl_compositor")?;
         let shell = self.layer_shell.clone().context("no zwlr_layer_shell_v1")?;
         let viewporter = self.viewporter.clone().context("no wp_viewporter")?;
         let shm = self.shm.clone().context("no wl_shm")?;
-        let namespace = format!("{}{POINTER_NAMESPACE_SUFFIX}", super::target::namespace());
+        let namespace = pointer_namespace(super::target::configured_namespace());
         for (index, ui) in self.surfaces.iter().enumerate() {
             if ui.closed {
                 continue;
@@ -253,3 +257,6 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

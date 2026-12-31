@@ -22,7 +22,6 @@ fn cover_uv_center_identity() {
     assert_eq!(scale_x, width as f32 / 1920.0);
     assert_eq!(scale_y, 1.0);
     assert_eq!(offset_x, x as f32 / 1920.0);
-    // Odd discarded-pixel counts keep the extra pixel at the far edge in both renderers.
     assert!((scale_x * 0.5 + offset_x - 0.5).abs() <= 0.5 / 1920.0);
     assert_eq!(offset_y, 0.0);
 
@@ -39,14 +38,4 @@ fn fit_and_stretch() {
     assert!(offset_y + scale_y > 1.0);
 
     assert_eq!(mode_uv_for(3440, 1440, 2560, 1440, FillMode::Stretch), [1.0, 1.0, 0.0, 0.0]);
-}
-
-#[test]
-fn shader_flags_map_fill_modes() {
-    assert_eq!(flag_for(FillMode::Fill), 0);
-    assert_eq!(flag_for(FillMode::Span), 0);
-    assert_eq!(flag_for(FillMode::Stretch), 0);
-    assert_eq!(flag_for(FillMode::Fit), 1);
-    assert_eq!(flag_for(FillMode::Center), 1);
-    assert_eq!(flag_for(FillMode::Tile), 2);
 }

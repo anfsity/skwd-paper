@@ -9,6 +9,7 @@ const LOGICAL_COUNT: &str = "each --frame-stream needs its own --stream-logical"
 
 pub(crate) fn run() -> Result<()> {
     paper_runtime::init_process();
+    crate::ipc::signal_started();
 
     let cli = Cli::read();
     tracing::info!(file = %cli.file, output = %cli.output, "starting skwd-wall-still");
@@ -53,6 +54,7 @@ pub(crate) fn run() -> Result<()> {
             blur: cli.blur,
             dim: cli.dim,
             header: !cli.stream_no_header,
+            widgets: cli.widgets_scene.as_deref().map(serde_json::from_str).transpose()?,
         });
     }
 

@@ -8,16 +8,22 @@ pub(crate) fn set_fill_mode(mode: FillMode) {
     let _ = FILL_MODE.set(mode);
 }
 
-pub(crate) fn fill_mode() -> FillMode {
-    FILL_MODE.get().copied().unwrap_or_default()
+#[cfg(test)]
+thread_local! {
+    static TEST_MODE: std::cell::Cell<Option<FillMode>> = const { std::cell::Cell::new(None) };
 }
 
-fn flag_for(mode: FillMode) -> i32 {
-    match mode {
-        FillMode::Fit | FillMode::Center => 1,
-        FillMode::Tile => 2,
-        _ => 0,
+#[cfg(test)]
+pub(crate) fn use_test_mode(mode: FillMode) {
+    TEST_MODE.set(Some(mode));
+}
+
+pub(crate) fn fill_mode() -> FillMode {
+    #[cfg(test)]
+    if let Some(mode) = TEST_MODE.get() {
+        return mode;
     }
+    FILL_MODE.get().copied().unwrap_or_default()
 }
 
 static CLAMP_OVERRIDE: OnceLock<Option<i32>> = OnceLock::new();
@@ -32,7 +38,7 @@ fn clamp_override() -> Option<i32> {
 }
 
 pub(crate) fn fill_flag() -> i32 {
-    clamp_override().unwrap_or_else(|| flag_for(fill_mode()))
+    clamp_override().unwrap_or_else(|| paper_geom::fill_flag(fill_mode()))
 }
 
 fn mode_uv_for(

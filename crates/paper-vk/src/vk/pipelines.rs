@@ -2,6 +2,8 @@ use anyhow::{Context, Result};
 use ash::vk;
 
 use super::Renderer;
+#[cfg(feature = "shared-device")]
+use paper_control::transitions::TakeShape;
 
 const SHADER_ENTRY: &std::ffi::CStr = c"main";
 const PUPPET_UV_OFFSET: u32 = std::mem::size_of::<[f32; 2]>() as u32;
@@ -110,37 +112,79 @@ impl Renderer {
         device: &ash::Device,
         format: vk::Format,
         headless: bool,
+        depth: bool,
     ) -> Result<vk::RenderPass> {
         unsafe {
-            let attachment = [vk::AttachmentDescription::default()
-                .format(format)
-                .samples(vk::SampleCountFlags::TYPE_1)
-                .load_op(vk::AttachmentLoadOp::CLEAR)
-                .store_op(vk::AttachmentStoreOp::STORE)
-                .initial_layout(vk::ImageLayout::UNDEFINED)
-                .final_layout(if headless {
-                    vk::ImageLayout::GENERAL
-                } else {
-                    vk::ImageLayout::PRESENT_SRC_KHR
-                })];
+            let mut attachments = vec![
+                vk::AttachmentDescription::default()
+                    .format(format)
+                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .load_op(vk::AttachmentLoadOp::CLEAR)
+                    .store_op(vk::AttachmentStoreOp::STORE)
+                    .initial_layout(vk::ImageLayout::UNDEFINED)
+                    .final_layout(if headless {
+                        vk::ImageLayout::GENERAL
+                    } else {
+                        vk::ImageLayout::PRESENT_SRC_KHR
+                    }),
+            ];
+            if depth {
+                attachments.push(
+                    vk::AttachmentDescription::default()
+                        .format(super::depth::FORMAT)
+                        .samples(vk::SampleCountFlags::TYPE_1)
+                        .load_op(vk::AttachmentLoadOp::CLEAR)
+                        .store_op(vk::AttachmentStoreOp::DONT_CARE)
+                        .initial_layout(vk::ImageLayout::UNDEFINED)
+                        .final_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL),
+                );
+            }
             let color_ref = [vk::AttachmentReference::default()
                 .attachment(0)
                 .layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)];
-            let subpass = [vk::SubpassDescription::default()
+            let depth_ref = vk::AttachmentReference::default()
+                .attachment(1)
+                .layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+            let mut subpass = vk::SubpassDescription::default()
                 .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
-                .color_attachments(&color_ref)];
-            let dependencies = [vk::SubpassDependency::default()
-                .src_subpass(0)
-                .dst_subpass(vk::SUBPASS_EXTERNAL)
-                .src_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
-                .dst_stage_mask(vk::PipelineStageFlags::TRANSFER)
-                .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
-                .dst_access_mask(vk::AccessFlags::TRANSFER_READ)];
+                .color_attachments(&color_ref);
+            if depth {
+                subpass = subpass.depth_stencil_attachment(&depth_ref);
+            }
+            let subpass = [subpass];
+            let tests = vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
+                | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS;
+            let mut dependencies = Vec::new();
+            if headless {
+                dependencies.push(
+                    vk::SubpassDependency::default()
+                        .src_subpass(0)
+                        .dst_subpass(vk::SUBPASS_EXTERNAL)
+                        .src_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
+                        .dst_stage_mask(vk::PipelineStageFlags::TRANSFER)
+                        .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+                        .dst_access_mask(vk::AccessFlags::TRANSFER_READ),
+                );
+            }
+            if depth {
+                dependencies.push(
+                    vk::SubpassDependency::default()
+                        .src_subpass(vk::SUBPASS_EXTERNAL)
+                        .dst_subpass(0)
+                        .src_stage_mask(tests)
+                        .dst_stage_mask(tests)
+                        .src_access_mask(vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE)
+                        .dst_access_mask(
+                            vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
+                                | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                        ),
+                );
+            }
             let render_pass = device.create_render_pass(
                 &vk::RenderPassCreateInfo::default()
-                    .attachments(&attachment)
+                    .attachments(&attachments)
                     .subpasses(&subpass)
-                    .dependencies(if headless { &dependencies } else { &[] }),
+                    .dependencies(&dependencies),
                 None,
             )?;
             Ok(render_pass)
@@ -151,13 +195,13 @@ impl Renderer {
         device: &ash::Device,
         extent: vk::Extent2D,
         render_pass: vk::RenderPass,
-        desc_layout: vk::DescriptorSetLayout,
+        side_layout: vk::DescriptorSetLayout,
     ) -> Result<(vk::PipelineLayout, vk::Pipeline, vk::PipelineLayout)> {
         unsafe {
-            let layouts = [desc_layout];
+            let layouts = [side_layout];
             let push = [vk::PushConstantRange::default()
                 .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)
-                .size(48)];
+                .size(super::draw::BLIT_PUSH_BYTES)];
             let pipeline_layout = device.create_pipeline_layout(
                 &vk::PipelineLayoutCreateInfo::default()
                     .set_layouts(&layouts)
@@ -170,7 +214,7 @@ impl Renderer {
             let sand_push = [vk::PushConstantRange::default()
                 .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)
                 .size(super::draw::EFFECT_PUSH_BYTES)];
-            let sand_sets = [desc_layout, desc_layout];
+            let sand_sets = [side_layout, side_layout];
             let pipeline_layout_sand = device.create_pipeline_layout(
                 &vk::PipelineLayoutCreateInfo::default()
                     .set_layouts(&sand_sets)
@@ -193,8 +237,8 @@ impl Renderer {
             self.pipeline_fade = build_pipeline(
                 &device,
                 &PipelineSpec {
-                    vert: include_bytes!(concat!(env!("OUT_DIR"), "/fullscreen.vert.spv")),
-                    frag: include_bytes!(concat!(env!("OUT_DIR"), "/nv12.frag.spv")),
+                    vert: FULLSCREEN_VERT,
+                    frag: NV12_FRAG,
                     topology: vk::PrimitiveTopology::TRIANGLE_LIST,
                     blend: vk::PipelineColorBlendAttachmentState::default()
                         .color_write_mask(vk::ColorComponentFlags::RGBA)
@@ -210,6 +254,7 @@ impl Renderer {
                     render_pass,
                     extent,
                     vertex: None,
+                    depth: None,
                 },
             )?;
 
@@ -225,32 +270,25 @@ impl Renderer {
                     render_pass,
                     extent,
                     vertex: None,
-                },
-            )?;
-
-            self.pipeline_base = build_pipeline(
-                &device,
-                &PipelineSpec {
-                    vert: include_bytes!(concat!(env!("OUT_DIR"), "/sand_base.vert.spv")),
-                    frag: include_bytes!(concat!(env!("OUT_DIR"), "/sand_base.frag.spv")),
-                    topology: vk::PrimitiveTopology::TRIANGLE_LIST,
-                    blend: vk::PipelineColorBlendAttachmentState::default()
-                        .color_write_mask(vk::ColorComponentFlags::RGBA),
-                    dynamic: &[],
-                    layout: self.pipeline_layout_sand,
-                    render_pass,
-                    extent,
-                    vertex: None,
+                    depth: None,
                 },
             )?;
         }
+        self.pipeline_base = opaque_pipeline(
+            &device,
+            [SAND_BASE_VERT, SAND_BASE_FRAG],
+            self.pipeline_layout_sand,
+            (render_pass, extent),
+            &[],
+        )?;
         Ok(())
     }
 
     #[cfg(feature = "shared-device")]
     pub fn retire_effect(&mut self, effect: usize) -> Result<()> {
         self.wait_render()?;
-        if let Some(pipeline) = self.effect_pipes.remove(&effect) {
+        let retired = [self.effect_pipes.remove(&effect), self.base_pipes.remove(&effect)];
+        for pipeline in retired.into_iter().flatten() {
             unsafe {
                 self.device.destroy_pipeline(pipeline, None);
             }
@@ -263,6 +301,17 @@ impl Renderer {
         if let Some(pipe) = self.effect_pipes.get(&fx) {
             return Ok(*pipe);
         }
+        if let Some(take) = super::takes::take(fx) {
+            let pipe = self.take_pipeline(take.spec.shape, [take.vert, take.frag], None)?;
+            self.effect_pipes.insert(fx, pipe);
+            if let Some(base) = take.base {
+                let triangles = Some(vk::PrimitiveTopology::TRIANGLE_LIST);
+                let base =
+                    self.take_pipeline(take.spec.shape, [SAND_BASE_VERT, base], triangles)?;
+                self.base_pipes.insert(fx, base);
+            }
+            return Ok(pipe);
+        }
         let layout = if paper_shaders::effect_requires_environment(fx) {
             self.transition_layout()?
         } else {
@@ -270,27 +319,145 @@ impl Renderer {
         };
         let spv =
             EFFECT_SPV.get(fx).ok_or_else(|| anyhow::anyhow!("effect index {fx} out of range"))?;
-        let pipe = unsafe {
-            build_pipeline(
-                &self.device,
-                &PipelineSpec {
-                    vert: include_bytes!(concat!(env!("OUT_DIR"), "/sand_base.vert.spv")),
-                    frag: spv,
-                    topology: vk::PrimitiveTopology::TRIANGLE_LIST,
-                    blend: vk::PipelineColorBlendAttachmentState::default()
-                        .color_write_mask(vk::ColorComponentFlags::RGBA),
-                    dynamic: &[],
-                    layout,
-                    render_pass: self.render_pass,
-                    extent: self.extent,
-                    vertex: None,
-                },
-            )?
-        };
+        let pipe = opaque_pipeline(
+            &self.device,
+            [SAND_BASE_VERT, spv],
+            layout,
+            (self.render_pass, self.extent),
+            &[],
+        )?;
         self.effect_pipes.insert(fx, pipe);
         Ok(pipe)
     }
+
+    #[cfg(feature = "shared-device")]
+    pub(super) fn prepass_pipeline(
+        &mut self,
+        prepass: Prepass,
+        (render_pass, extent): (vk::RenderPass, vk::Extent2D),
+        layout: vk::PipelineLayout,
+    ) -> Result<vk::Pipeline> {
+        if let Some(pipe) = self.prepass_pipes.get(&prepass) {
+            return Ok(*pipe);
+        }
+        let pipe = opaque_pipeline(
+            &self.device,
+            [SAND_BASE_VERT, prepass.spv()],
+            layout,
+            (render_pass, extent),
+            &PREPASS_DYNAMIC,
+        )?;
+        self.prepass_pipes.insert(prepass, pipe);
+        Ok(pipe)
+    }
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum Prepass {
+    RainMesh,
+    RainDrops,
+    GrainGround,
+}
+
+impl Prepass {
+    fn spv(self) -> &'static [u8] {
+        match self {
+            Self::RainMesh => RAIN_MESH_FRAG,
+            Self::RainDrops => RAIN_DROPS_FRAG,
+            Self::GrainGround => GRAIN_GROUND_FRAG,
+        }
+    }
+}
+
+#[cfg(feature = "shared-device")]
+const PREPASS_DYNAMIC: [vk::DynamicState; 2] =
+    [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+
+static SAND_BASE_VERT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sand_base.vert.spv"));
+static SAND_BASE_FRAG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sand_base.frag.spv"));
+static RAIN_MESH_FRAG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rain_mesh.frag.spv"));
+static RAIN_DROPS_FRAG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rain_drops.frag.spv"));
+static GRAIN_GROUND_FRAG: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/grain_ground.frag.spv"));
+static FULLSCREEN_VERT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fullscreen.vert.spv"));
+static NV12_FRAG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/nv12.frag.spv"));
+
+#[cfg(feature = "shared-device")]
+struct TakeRaster {
+    topology: vk::PrimitiveTopology,
+    blend: vk::PipelineColorBlendAttachmentState,
+    layout: vk::PipelineLayout,
+    render_pass: vk::RenderPass,
+    depth: Option<super::DepthOrder>,
+}
+
+#[cfg(feature = "shared-device")]
+impl Renderer {
+    fn take_raster(&mut self, shape: TakeShape) -> Result<TakeRaster> {
+        let plain = vk::PipelineColorBlendAttachmentState::default()
+            .color_write_mask(vk::ColorComponentFlags::RGBA);
+        Ok(match shape {
+            TakeShape::Fullscreen => TakeRaster {
+                topology: vk::PrimitiveTopology::TRIANGLE_LIST,
+                blend: plain,
+                layout: self.pipeline_layout_sand,
+                render_pass: self.render_pass,
+                depth: None,
+            },
+            TakeShape::Sprites { .. } => TakeRaster {
+                topology: vk::PrimitiveTopology::POINT_LIST,
+                blend: particle_blend(),
+                layout: self.pipeline_layout_sand,
+                render_pass: self.render_pass,
+                depth: None,
+            },
+            TakeShape::Camera(_) | TakeShape::Grains(_) => {
+                let objects = self.camera_objects()?;
+                let order = if matches!(shape, TakeShape::Grains(_)) {
+                    super::DepthOrder::LessOrEqual
+                } else {
+                    super::DepthOrder::Less
+                };
+                TakeRaster {
+                    topology: vk::PrimitiveTopology::POINT_LIST,
+                    blend: plain,
+                    layout: objects.layout,
+                    render_pass: objects.pass,
+                    depth: Some(order),
+                }
+            }
+        })
+    }
+
+    fn take_pipeline(
+        &mut self,
+        shape: TakeShape,
+        [vert, frag]: [&[u8]; 2],
+        topology: Option<vk::PrimitiveTopology>,
+    ) -> Result<vk::Pipeline> {
+        let raster = self.take_raster(shape)?;
+        let topology = topology.unwrap_or(raster.topology);
+        unsafe {
+            build_pipeline(
+                &self.device,
+                &PipelineSpec {
+                    vert,
+                    frag,
+                    topology,
+                    blend: raster.blend,
+                    dynamic: &[],
+                    layout: raster.layout,
+                    render_pass: raster.render_pass,
+                    extent: self.extent,
+                    vertex: None,
+                    depth: raster.depth,
+                },
+            )
+        }
+    }
+}
+
+pub(crate) type TakeStages = (&'static [u8], &'static [u8], Option<&'static [u8]>);
 
 #[cfg(feature = "shared-device")]
 include!(concat!(env!("OUT_DIR"), "/effects_gen.rs"));
@@ -334,20 +501,31 @@ fn create_video_pipeline(
     render_pass: vk::RenderPass,
     layout: vk::PipelineLayout,
 ) -> Result<vk::Pipeline> {
+    opaque_pipeline(device, [FULLSCREEN_VERT, NV12_FRAG], layout, (render_pass, extent), &[])
+}
+
+fn opaque_pipeline(
+    device: &ash::Device,
+    [vert, frag]: [&[u8]; 2],
+    layout: vk::PipelineLayout,
+    (render_pass, extent): (vk::RenderPass, vk::Extent2D),
+    dynamic: &[vk::DynamicState],
+) -> Result<vk::Pipeline> {
     unsafe {
         build_pipeline(
             device,
             &PipelineSpec {
-                vert: include_bytes!(concat!(env!("OUT_DIR"), "/fullscreen.vert.spv")),
-                frag: include_bytes!(concat!(env!("OUT_DIR"), "/nv12.frag.spv")),
+                vert,
+                frag,
                 topology: vk::PrimitiveTopology::TRIANGLE_LIST,
                 blend: vk::PipelineColorBlendAttachmentState::default()
                     .color_write_mask(vk::ColorComponentFlags::RGBA),
-                dynamic: &[],
+                dynamic,
                 layout,
                 render_pass,
                 extent,
                 vertex: None,
+                depth: None,
             },
         )
     }
@@ -375,6 +553,7 @@ pub(super) struct PipelineSpec<'a> {
     pub render_pass: vk::RenderPass,
     pub extent: vk::Extent2D,
     pub vertex: Option<&'a vk::PipelineVertexInputStateCreateInfo<'a>>,
+    pub depth: Option<super::DepthOrder>,
 }
 
 fn raster_pipeline_info<'a>(
@@ -434,7 +613,12 @@ pub(super) unsafe fn build_pipeline(
     let blend_att = [spec.blend];
     let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_att);
     let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(spec.dynamic);
-    let depth = vk::PipelineDepthStencilStateCreateInfo::default();
+    let depth = spec.depth.map_or_else(vk::PipelineDepthStencilStateCreateInfo::default, |order| {
+        vk::PipelineDepthStencilStateCreateInfo::default()
+            .depth_test_enable(true)
+            .depth_write_enable(true)
+            .depth_compare_op(order.compare())
+    });
     let mut info = raster_pipeline_info(&vp, &rs, &ms)
         .stages(&stages)
         .vertex_input_state(vi)
@@ -1113,6 +1297,7 @@ impl Renderer {
                     render_pass: self.render_pass,
                     extent,
                     vertex: None,
+                    depth: None,
                 },
             )?;
             candidate.pipelines.push(pipeline);
@@ -1136,6 +1321,7 @@ impl Renderer {
                     render_pass: self.render_pass,
                     extent,
                     vertex: None,
+                    depth: None,
                 },
             )?;
             candidate.pipelines.push(fade);

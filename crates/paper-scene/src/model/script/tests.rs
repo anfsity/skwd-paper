@@ -9,7 +9,7 @@ fn particles_inherit_ancestor_placement_scale_and_visibility() {
         {"id":3,"origin":"80 90 0","visible":false},
         {"id":4,"parent":3,"particle":"particles/stars.json"}
     ]});
-    let props = Properties::from([("language".into(), vec![1.0])]);
+    let props = Properties::from([("language".into(), vec![1.0].into())]);
     let states = particle_frames(
         &scene,
         ["2", "4"].into_iter(),
@@ -22,7 +22,7 @@ fn particles_inherit_ancestor_placement_scale_and_visibility() {
     assert_eq!(first.scale, [10.0, 18.0, 28.0]);
     assert!(first.visible);
     assert!(!states[1].as_ref().unwrap().visible);
-    let props = Properties::from([("language".into(), vec![2.0])]);
+    let props = Properties::from([("language".into(), vec![2.0].into())]);
     let states = particle_frames(
         &scene,
         ["2"].into_iter(),
@@ -131,7 +131,7 @@ fn attached_frames_inherit() {
         text: false,
         hidden_without_fx: false,
         puppet: false,
-        fullscreen: false,
+        fullscreen: None,
     };
     let states = super::frames(&scene, &[layout], (800.0, 600.0), &props, &attachments);
     let layer = states[0].as_ref().unwrap();
@@ -162,7 +162,7 @@ fn affine_frames_preserve_size() {
         text: false,
         hidden_without_fx: false,
         puppet: false,
-        fullscreen: false,
+        fullscreen: None,
     };
     for scale in [0.0, -3.0, 2.0] {
         scene["objects"][0]["scale"] = json!(format!("{scale} 2 1"));
@@ -198,7 +198,7 @@ fn keyframed_parent_scope() {
         text: false,
         hidden_without_fx: false,
         puppet: false,
-        fullscreen: false,
+        fullscreen: None,
     };
     let mut bindings = crate::keyframe::Bindings::parse(&mut scene).unwrap();
     for (time, supported) in [(0.0, true), (1.0, false)] {
@@ -248,7 +248,7 @@ fn fullscreen_ignores_transform() {
         text: false,
         hidden_without_fx: false,
         puppet: false,
-        fullscreen: true,
+        fullscreen: Some([400.0, 300.0, 800.0, 600.0]),
     };
     let props = Properties::new();
     let states =
@@ -257,4 +257,48 @@ fn fullscreen_ignores_transform() {
     assert_eq!(frame.rect, [400.0, 300.0, 800.0, 600.0]);
     assert_eq!(frame.angle, 0.0);
     assert!(frame.geometry.is_none());
+}
+
+#[test]
+fn outlined_text_untinted() {
+    let scene = json!({"objects":[
+        {"id":1,"color":"1 0 0","text":"A"},
+        {"id":2,"color":"1 0 0","text":"A","outline":true,"outlinecolor":"0 0 1"}
+    ]});
+    let layouts = ["1", "2"].map(|id| super::Layout {
+        id: id.into(),
+        size: [8.0, 6.0],
+        offset: [0.0; 2],
+        text: true,
+        hidden_without_fx: false,
+        puppet: false,
+        fullscreen: None,
+    });
+    let states = super::frames(
+        &scene,
+        &layouts,
+        (800.0, 600.0),
+        &Properties::new(),
+        &crate::model::Attachments::new(),
+    );
+    assert_eq!(states[0].as_ref().unwrap().tint, [1.0, 0.0, 0.0, 1.0]);
+    assert_eq!(states[1].as_ref().unwrap().tint, [1.0; 4]);
+}
+
+#[test]
+fn fullscreen_keeps_crop() {
+    let scene = serde_json::json!({"objects":[{"id":3}]});
+    let layout = super::Layout {
+        id: "3".into(),
+        size: [8.0, 6.0],
+        offset: [0.0; 2],
+        text: false,
+        hidden_without_fx: false,
+        puppet: false,
+        fullscreen: Some([1920.0, 360.0, 1280.0, 720.0]),
+    };
+    let props = Properties::new();
+    let states =
+        super::frames(&scene, &[layout], (3840.0, 720.0), &props, &super::Attachments::new());
+    assert_eq!(states[0].as_ref().unwrap().rect, [1920.0, 360.0, 1280.0, 720.0]);
 }

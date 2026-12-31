@@ -8,6 +8,10 @@ use wayland_protocols::ext::idle_notify::v1::client::{
     ext_idle_notification_v1::{self, ExtIdleNotificationV1},
     ext_idle_notifier_v1::{self, ExtIdleNotifierV1},
 };
+use wayland_protocols::wp::color_representation::v1::client::{
+    wp_color_representation_manager_v1::{self, WpColorRepresentationManagerV1},
+    wp_color_representation_surface_v1::{self, WpColorRepresentationSurfaceV1},
+};
 use wayland_protocols::wp::content_type::v1::client::{
     wp_content_type_manager_v1::{self, WpContentTypeManagerV1},
     wp_content_type_v1::{self, WpContentTypeV1},
@@ -37,6 +41,9 @@ use wayland_protocols_wlr::layer_shell::v1::client::{
 const XDG_OUTPUT_MANAGER: &str = "zxdg_output_manager_v1";
 const XDG_OUTPUT_VERSION: u32 = 3;
 const SUBCOMPOSITOR: &str = "wl_subcompositor";
+const PLASMA_SHELL: &str = "org_kde_plasma_shell";
+const COLOR_REPRESENTATION: &str = "wp_color_representation_manager_v1";
+const COLOR_REPRESENTATION_VERSION: u32 = 1;
 
 impl Dispatch<wl_registry::WlRegistry, ()> for App {
     fn event(
@@ -79,6 +86,15 @@ impl Dispatch<wl_registry::WlRegistry, ()> for App {
                     state.content_type_manager =
                         Some(registry.bind::<WpContentTypeManagerV1, _, _>(name, 1, qh, ()));
                 }
+                COLOR_REPRESENTATION => {
+                    state.colour_manager =
+                        Some(registry.bind::<WpColorRepresentationManagerV1, _, _>(
+                            name,
+                            COLOR_REPRESENTATION_VERSION,
+                            qh,
+                            (),
+                        ));
+                }
                 "wl_shm" => {
                     state.shm = Some(registry.bind::<wl_shm::WlShm, _, _>(name, 1, qh, ()));
                 }
@@ -92,8 +108,6 @@ impl Dispatch<wl_registry::WlRegistry, ()> for App {
                         Some(registry.bind::<WpPresentation, _, _>(name, version.min(1), qh, ()));
                 }
                 "zwp_linux_dmabuf_v1" => {
-                    // v3 carries the modifier events the presentation code reads; the extra v4
-                    // binding only reports the preferred DRM device.
                     state.dmabuf =
                         Some(registry.bind::<ZwpLinuxDmabufV1, _, _>(name, version.min(3), qh, ()));
                     if version >= 4 {
@@ -111,6 +125,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for App {
                         name: String::new(),
                         scale: 1,
                         mode: (0, 0),
+                        refresh_mhz: 0,
                         geometry_position: None,
                         logical_position: None,
                         xdg_output: None,
@@ -124,6 +139,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for App {
                     state.seat =
                         Some(registry.bind::<wl_seat::WlSeat, _, _>(name, version.min(5), qh, ()));
                 }
+                PLASMA_SHELL => state.kwin = true,
                 _ => {}
             }
         }
@@ -162,7 +178,7 @@ impl Dispatch<wl_output::WlOutput, ()> for App {
                     }
                 }
             }
-            wl_output::Event::Mode { flags, width, height, .. } => {
+            wl_output::Event::Mode { flags, width, height, refresh } => {
                 if let wayland_client::WEnum::Value(fl) = flags
                     && fl.contains(wl_output::Mode::Current)
                     && width > 0
@@ -171,6 +187,7 @@ impl Dispatch<wl_output::WlOutput, ()> for App {
                         state.outputs.iter_mut().find(|info| info.output.id() == output.id())
                 {
                     info.mode = (width as u32, height as u32);
+                    info.refresh_mhz = refresh;
                     for surface in
                         state.surfaces.iter_mut().filter(|surface| surface.output == *output)
                     {
@@ -404,6 +421,37 @@ fn parse_dmabuf_format_table(bytes: &[u8]) -> Vec<(u32, u64)> {
         .collect()
 }
 
+impl Dispatch<WpColorRepresentationManagerV1, ()> for App {
+    fn event(
+        state: &mut Self,
+        _: &WpColorRepresentationManagerV1,
+        event: wp_color_representation_manager_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wp_color_representation_manager_v1::Event::SupportedCoefficientsAndRanges {
+            coefficients: wayland_client::WEnum::Value(coefficients),
+            range: wayland_client::WEnum::Value(range),
+        } = event
+        {
+            state.supported.push((coefficients, range));
+        }
+    }
+}
+
+impl Dispatch<WpColorRepresentationSurfaceV1, ()> for App {
+    fn event(
+        _: &mut Self,
+        _: &WpColorRepresentationSurfaceV1,
+        _: wp_color_representation_surface_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
 impl Dispatch<WpContentTypeManagerV1, ()> for App {
     fn event(
         _: &mut Self,
@@ -535,11 +583,8 @@ impl Dispatch<wl_buffer::WlBuffer, (usize, usize, u64)> for App {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let wl_buffer::Event::Release = event
-            && state.buffer_generations.release(*generation)
-            && let Some(surf) = state.surfaces.get_mut(*si)
-        {
-            surf.give_back(*bi);
+        if let wl_buffer::Event::Release = event {
+            state.release_buffer((*si, *bi, *generation));
         }
     }
 }

@@ -29,8 +29,14 @@ fn limited_bt709_shader_preserves_primary_and_neutral_pixels() -> anyhow::Result
     let result = (|| {
         for ([y, u, v], expected) in fixtures {
             renderer.upload_nv12(&upload, &[y; 16], 4, &[u, v, u, v, u, v, u, v], 4)?;
-            renderer
-                .render_video_texture(&target, &Src::Views(upload.luma_view, upload.chroma_view))?;
+            renderer.render_video_texture(
+                &target,
+                &Src::Views(
+                    upload.luma_view,
+                    upload.chroma_view,
+                    crate::decode::picture::Picture::default(),
+                ),
+            )?;
             let (width, height, pixels) = renderer.read_scene_target(&target)?;
             anyhow::ensure!((width, height) == (4, 4), "unexpected readback dimensions");
             anyhow::ensure!(pixels.len() == 4 * 4 * 4, "truncated pixel readback");

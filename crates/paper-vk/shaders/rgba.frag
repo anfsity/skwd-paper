@@ -1,8 +1,53 @@
 #version 450
 layout(location = 0) in vec2 v_uv;
 layout(location = 0) out vec4 frag;
-layout(push_constant) uniform PC { vec2 uv_scale; vec2 uv_off; int fill; float blur; float dim; float background_blur; vec4 background; } pc;
+layout(push_constant) uniform PC { vec2 uv_scale; vec2 uv_off; int fill; float blur; float dim; float background_blur; vec4 background; vec4 texel; int picture; vec4 grade; float lut_strength; int grade_flags; } pc;
 layout(binding = 0) uniform sampler2D src;
+layout(binding = 1) uniform sampler2D lut;
+const int GRADE_COLOUR = 1;
+const int GRADE_LUT = 2;
+const float LUT_SIZE = 32.0;
+const vec3 GREY = vec3(0.5);
+const vec4 HSV_K = vec4(1.0, 2.0 / 3.0, 1.0 / 3.0, 3.0);
+const float HSV_EPSILON = 1e-10;
+const float HUE_SECTORS = 6.0;
+vec3 hsv2rgb(vec3 c) {
+    vec3 p = abs(fract(c.xxx + HSV_K.xyz) * HUE_SECTORS - HSV_K.www);
+    return c.z * mix(HSV_K.xxx, clamp(p - HSV_K.xxx, 0.0, 1.0), c.y);
+}
+vec3 rgb2hsv(vec3 rgb) {
+    vec4 p = (rgb.g < rgb.b) ? vec4(rgb.bg, -1.0, HSV_K.y) : vec4(rgb.gb, 0.0, -HSV_K.z);
+    vec4 q = (rgb.r < p.x) ? vec4(p.xyw, rgb.r) : vec4(rgb.r, p.yzx);
+    float chroma = q.x - min(q.w, q.y);
+    float hue = abs((q.w - q.y) / (HUE_SECTORS * chroma + HSV_EPSILON) + q.z);
+    return vec3(hue, chroma / (q.x + HSV_EPSILON), q.x);
+}
+vec3 lut_sample(vec3 colour) {
+    vec3 c = clamp(colour, 0.0, 1.0);
+    float slice = c.b * (LUT_SIZE - 1.0);
+    float lower = floor(slice);
+    float upper = min(lower + 1.0, LUT_SIZE - 1.0);
+    vec2 cell = (c.rg * (LUT_SIZE - 1.0) + 0.5) / LUT_SIZE;
+    vec3 below = texture(lut, vec2(cell.x, (lower + cell.y) / LUT_SIZE)).rgb;
+    vec3 above = texture(lut, vec2(cell.x, (upper + cell.y) / LUT_SIZE)).rgb;
+    return mix(below, above, slice - lower);
+}
+vec3 graded(vec3 albedo) {
+    if ((pc.grade_flags & GRADE_COLOUR) != 0) {
+        albedo = mix(GREY, albedo, pc.grade.y);
+        vec3 hsv = rgb2hsv(albedo);
+        hsv.z *= pc.grade.x;
+        hsv.y *= pc.grade.z;
+        hsv.x += pc.grade.w;
+        albedo = hsv2rgb(hsv);
+    }
+    if ((pc.grade_flags & GRADE_LUT) != 0) {
+        vec3 overbright = max(vec3(0.0), albedo - vec3(1.0));
+        vec3 filtered = lut_sample(albedo) * (1.0 + dot(overbright, vec3(1.0)));
+        albedo = mix(albedo, filtered, pc.lut_strength);
+    }
+    return albedo;
+}
 vec4 filtered(sampler2D source, vec2 uv, float radius) {
     if (radius <= 0.0) return texture(source, uv);
     const vec2 offsets[48] = vec2[48](
@@ -42,5 +87,5 @@ void main() {
         radius = float(min(textureSize(src, 0).x, textureSize(src, 0).y)) * 0.035;
     }
     if (pc.fill == 2) uv = fract(uv);
-    frag = vec4(filtered(src, uv, radius).rgb * (1.0 - pc.dim), 1.0);
+    frag = vec4(graded(filtered(src, uv, radius).rgb) * (1.0 - pc.dim), 1.0);
 }

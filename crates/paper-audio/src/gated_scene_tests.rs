@@ -44,6 +44,26 @@ fn unavailable_voice_reports_stopped() {
 }
 
 #[test]
+fn failed_output_keeps_intent() {
+    let mut song = voice("/nonexistent/skwd-test-clip.mp3");
+    song.autostart = false;
+    let mut gated =
+        GatedScene::new(vec![song], SceneConfig { mute: false, volume: 80, wake: None, tap: None });
+    gated.fault_opens = Some(0);
+    for _ in 0..3 {
+        assert!(gated.voice("1", VoiceOp::Play));
+        assert!(gated.voice_playing("1"));
+        assert!(gated.voice("1", VoiceOp::Stop));
+        assert!(!gated.voice_playing("1"));
+    }
+    assert_eq!(gated.fault_opens, Some(1));
+    gated.voice("1", VoiceOp::Play);
+    gated.set_volume(60);
+    assert_eq!(gated.fault_opens, Some(2));
+    assert!(!gated.pipeline_running());
+}
+
+#[test]
 fn empty_scene_inert() {
     let mut gated =
         GatedScene::new(Vec::new(), SceneConfig { mute: false, volume: 80, wake: None, tap: None });
@@ -116,4 +136,17 @@ fn paused_scene_stays_inert() {
     gated.set_pause(false);
     assert!(!gated.pipeline_running());
     assert!(gated.ducked());
+}
+
+#[test]
+fn runtime_voice_lifecycle() {
+    let mut gated =
+        GatedScene::new(Vec::new(), SceneConfig { mute: true, volume: 80, wake: None, tap: None });
+    gated.add_voice(voice("/nonexistent/skwd-test-clip.mp3"));
+    gated.add_voice(voice("/nonexistent/other.mp3"));
+    assert_eq!(gated.voice_states(), [("1".to_owned(), true)]);
+    gated.voice("1", VoiceOp::Stop);
+    assert_eq!(gated.voice_states(), [("1".to_owned(), false)]);
+    gated.remove_voice("1");
+    assert!(gated.voice_states().is_empty());
 }

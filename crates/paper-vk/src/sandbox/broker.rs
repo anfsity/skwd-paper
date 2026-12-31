@@ -195,6 +195,7 @@ fn run(requests: &mpsc::Receiver<Request>, control: &Control) {
                         arguments.iter().map(|argument| argument.as_ptr()).collect();
                     pointers.push(std::ptr::null());
                     let executable = CString::new(SELF).expect("executable path");
+                    paper_log::flush();
                     unsafe {
                         libc::execv(executable.as_ptr(), pointers.as_ptr());
                     }

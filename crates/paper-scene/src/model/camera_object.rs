@@ -155,6 +155,12 @@ impl CameraSource {
         self.scripted |= scripted;
     }
 
+    pub fn set_fov(&mut self, fov: f32) {
+        if let Some(stored) = &mut self.stored {
+            stored.fov = Some(fov);
+        }
+    }
+
     pub fn flat_view(&self, view: CameraView) -> CameraView {
         match self.stored.filter(|_| self.scripted && !self.on_object) {
             Some(stored) => CameraView {

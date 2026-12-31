@@ -8,7 +8,7 @@ fn fixture(version: &str, format: u32, index: u16, x: f32) -> Vec<u8> {
     }
     data.extend(b"materials/a.json\0materials/b.json\0");
     data.extend(0_u32.to_le_bytes());
-    if version == VERSION17 || version == VERSION23 {
+    if [VERSION17, VERSION23, VERSION26].contains(&version) {
         for value in [0.0_f32, 0.0, 0.0, 1.0, 1.0, 1.0] {
             data.extend(value.to_le_bytes());
         }
@@ -46,8 +46,11 @@ fn fixture(version: &str, format: u32, index: u16, x: f32) -> Vec<u8> {
     for value in [0_u16, 1, index] {
         data.extend(value.to_le_bytes());
     }
-    if version == VERSION23 {
+    if version == VERSION23 || version == VERSION26 {
         data.extend([0; PART_TRAILER_BYTES]);
+    }
+    if version == VERSION26 {
+        data.extend([0; MODEL_TAIL_BYTES]);
     }
     if version != VERSION4 {
         data.push(0);
@@ -57,7 +60,7 @@ fn fixture(version: &str, format: u32, index: u16, x: f32) -> Vec<u8> {
 
 #[test]
 fn versions_and_layouts() {
-    for version in [VERSION4, VERSION14, VERSION16, VERSION17, VERSION23] {
+    for version in [VERSION4, VERSION14, VERSION16, VERSION17, VERSION23, VERSION26] {
         for format in [
             POSITION_UV,
             POSITION_NORMAL_UV,
@@ -92,7 +95,7 @@ fn versions_and_layouts() {
                 assert_eq!(part.format, VertexFormat::TangentLightmap);
                 assert_eq!(part.vertices[1].secondary_uv, Some([0.0, 1.0]));
             }
-            assert_eq!(part.bounds.is_some(), version == VERSION17 || version == VERSION23);
+            assert_eq!(part.bounds.is_some(), [VERSION17, VERSION23, VERSION26].contains(&version));
         }
     }
 }
@@ -106,11 +109,22 @@ fn distinct_version_layouts() {
         (VERSION17, VERSION16),
         (VERSION17, VERSION23),
         (VERSION23, VERSION17),
+        (VERSION23, VERSION26),
+        (VERSION26, VERSION23),
     ] {
         let mut data = fixture(layout, POSITION_UV, 2, 0.0);
         data[..version.len()].copy_from_slice(version.as_bytes());
         assert!(parse(&data).is_err(), "{version} as {layout}");
     }
+}
+
+#[test]
+fn version_26_tail() {
+    let mut bytes = fixture(VERSION26, POSITION_UV, 2, 0.0);
+    assert_eq!(parse(&bytes).unwrap().parts.len(), 1);
+    let reserved = bytes.len() - MODEL_TAIL_BYTES - 1;
+    bytes[reserved] = 1;
+    assert!(parse(&bytes).is_err());
 }
 
 #[test]
@@ -336,14 +350,128 @@ fn wide_indices_parse() {
 
 const SPRING: &str = r#"{"se":true,"t":true,"ts":200,"tf":10,"ti":30,"tm":200}"#;
 
-fn skeletal(constraint: &str) -> Vec<u8> {
-    let mut data = VERSION23.as_bytes().to_vec();
+const ANIMATION7: &str = "MDLA0007";
+const LOOPED: u32 = 4;
+const MORPH_NORMALS: u32 = 0x400;
+const MODEL_TAIL_BYTES: usize = 2 * size_of::<u32>();
+
+struct Clip {
+    field: u32,
+    duration: u32,
+    samples: Vec<[f32; 2]>,
+    morph: Vec<u8>,
+    range: Vec<u8>,
+    events: Vec<u8>,
+    records: u32,
+}
+
+impl Default for Clip {
+    fn default() -> Self {
+        Self {
+            field: 0,
+            duration: 2,
+            samples: vec![[0.0, 0.0], [10.0, 0.0], [0.0, 0.0]],
+            morph: Vec::new(),
+            range: Vec::new(),
+            events: 0_u32.to_le_bytes().to_vec(),
+            records: 0,
+        }
+    }
+}
+
+struct Rig<'a> {
+    version: &'a str,
+    constraint: &'a str,
+    flags: u32,
+    model: [u32; 2],
+    attachment: Option<&'a str>,
+    animation: &'a str,
+    clips: Vec<Clip>,
+    lists: Vec<u8>,
+    morph: Option<Vec<u8>>,
+}
+
+impl Default for Rig<'_> {
+    fn default() -> Self {
+        Self {
+            version: VERSION23,
+            constraint: NO_CONSTRAINT,
+            flags: 0,
+            model: [0; 2],
+            attachment: None,
+            animation: "MDLA0006",
+            clips: vec![Clip::default()],
+            lists: Vec::new(),
+            morph: None,
+        }
+    }
+}
+
+fn v26(clips: Vec<Clip>) -> Rig<'static> {
+    Rig {
+        version: VERSION26,
+        animation: ANIMATION7,
+        clips,
+        lists: vec![0; 3 * size_of::<u32>()],
+        ..Rig::default()
+    }
+}
+
+fn looped() -> Clip {
+    Clip { field: LOOPED, samples: vec![[0.0, 0.0], [10.0, 0.0]], ..Clip::default() }
+}
+
+fn range(source: u16, start: u32, end: u32, bone: i32) -> Vec<u8> {
+    let mut data = source.to_le_bytes().to_vec();
+    for value in [start, end, 0] {
+        data.extend(value.to_le_bytes());
+    }
+    data.extend(bone.to_le_bytes());
+    data
+}
+
+fn clip_bytes(id: u32, clip: &Clip, records: bool) -> Vec<u8> {
+    let mut data = Vec::new();
+    for value in [id, 0] {
+        data.extend(value.to_le_bytes());
+    }
+    data.extend(b"move\0loop\0");
+    data.extend(30.0_f32.to_le_bytes());
+    let tracks = u32::from(!clip.samples.is_empty());
+    for value in [clip.duration, clip.field, tracks] {
+        data.extend(value.to_le_bytes());
+    }
+    if tracks == 1 {
+        data.extend(0_u32.to_le_bytes());
+        data.extend(u32::try_from(clip.samples.len() * 36).unwrap().to_le_bytes());
+        for [x, angle] in &clip.samples {
+            for value in [*x, 0.0, 0.0, 0.0, 0.0, *angle, 1.0, 1.0, 1.0] {
+                data.extend(value.to_le_bytes());
+            }
+        }
+    }
+    data.extend(0_u32.to_le_bytes());
+    data.push(0);
+    data.push(u8::from(!clip.morph.is_empty()));
+    data.extend(&clip.morph);
+    data.extend([0; 24]);
+    data.push(0);
+    data.extend(&clip.range);
+    data.extend(&clip.events);
+    if records {
+        data.extend(clip.records.to_le_bytes());
+    }
+    data
+}
+
+fn rig_bytes(rig: &Rig) -> Vec<u8> {
+    let mut data = rig.version.as_bytes().to_vec();
     data.push(0);
     for value in [SKINNED, 1, 1] {
         data.extend(value.to_le_bytes());
     }
     data.extend(b"materials/a.json\0");
-    data.extend(0_u32.to_le_bytes());
+    data.extend(rig.flags.to_le_bytes());
     for value in [0.0_f32, 0.0, 0.0, 1.0, 1.0, 0.0] {
         data.extend(value.to_le_bytes());
     }
@@ -362,6 +490,9 @@ fn skeletal(constraint: &str) -> Vec<u8> {
     data.extend(6_u32.to_le_bytes());
     data.extend([0_u16, 1, 2].into_iter().flat_map(u16::to_le_bytes));
     data.extend([0; PART_TRAILER_BYTES]);
+    if rig.version == VERSION26 {
+        data.extend(rig.model.into_iter().flat_map(u32::to_le_bytes));
+    }
     data.extend(b"MDLS0004\0");
     let animation_offset = data.len();
     data.extend(0_u32.to_le_bytes());
@@ -373,30 +504,54 @@ fn skeletal(constraint: &str) -> Vec<u8> {
     for value in crate::matrix::model_matrix([0.0; 3], [1.0; 3], [0.0; 3]) {
         data.extend(value.to_le_bytes());
     }
-    data.extend(constraint.as_bytes());
+    data.extend(rig.constraint.as_bytes());
     data.push(0);
     let animation = u32::try_from(data.len()).unwrap();
     data[animation_offset..animation_offset + 4].copy_from_slice(&animation.to_le_bytes());
-    data.extend(b"MDLA0006\0");
-    let animation_end = data.len();
-    for value in [0_u32, 1, 1, 0] {
-        data.extend(value.to_le_bytes());
-    }
-    data.extend(b"move\0loop\0");
-    data.extend(30.0_f32.to_le_bytes());
-    for value in [2_u32, 0, 1, 0, 108] {
-        data.extend(value.to_le_bytes());
-    }
-    for x in [0.0_f32, 10.0, 0.0] {
-        for value in [x, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0] {
+    if let Some(name) = rig.attachment {
+        let start = data.len();
+        data.extend(b"MDAT0001\0");
+        data.extend(0_u32.to_le_bytes());
+        data.extend(1_u16.to_le_bytes());
+        data.extend(0_u16.to_le_bytes());
+        data.extend(name.as_bytes());
+        data.push(0);
+        for value in crate::matrix::model_matrix([0.0, 2.0, 0.0], [1.0; 3], [0.0; 3]) {
             data.extend(value.to_le_bytes());
         }
+        let end = u32::try_from(data.len()).unwrap();
+        data[start + 9..start + 13].copy_from_slice(&end.to_le_bytes());
     }
-    data.resize(data.len() + 35, 0);
+    data.extend(rig.animation.as_bytes());
+    data.push(0);
+    let animation_end = data.len();
+    data.extend(0_u32.to_le_bytes());
+    data.extend(u32::try_from(rig.clips.len()).unwrap().to_le_bytes());
+    for (id, clip) in (1..).zip(&rig.clips) {
+        data.extend(clip_bytes(id, clip, rig.animation == ANIMATION7));
+    }
+    data.extend(&rig.lists);
     let end = u32::try_from(data.len()).unwrap();
     data[animation_end..animation_end + 4].copy_from_slice(&end.to_le_bytes());
+    if let Some(body) = &rig.morph {
+        data.extend(b"MDMP0001\0");
+        let end = data.len() + size_of::<u32>() + body.len();
+        data.extend(u32::try_from(end).unwrap().to_le_bytes());
+        data.extend(body);
+    }
     data.push(0);
     data
+}
+
+fn skeletal(constraint: &str) -> Vec<u8> {
+    rig_bytes(&Rig { constraint, ..Rig::default() })
+}
+
+fn palette_x(rig: &crate::puppet::Mesh, id: u32, frame: f32, blend: f32) -> f32 {
+    let layer =
+        crate::puppet::AnimationLayer { visible: true, id, rate: 1.0, blend, additive: false };
+    let palette = crate::puppet::palette(rig, layer, frame / 30.0).unwrap();
+    palette[0].unwrap().matrix()[12]
 }
 
 #[test]
@@ -404,7 +559,7 @@ fn spring_bones_parse() {
     let mesh = parse(&skeletal(SPRING)).unwrap();
     assert_eq!(mesh.rig.unwrap().springs.len(), 1);
     assert_eq!(
-        parse(&skeletal(r#"{"ik":true}"#)).err().unwrap().to_string(),
+        parse(&skeletal(r#"{"se":true,"r":true}"#)).err().unwrap().to_string(),
         CONSTRAINTS_UNSUPPORTED
     );
 }
@@ -421,8 +576,7 @@ fn skinned_model(mesh: &[u8], objects: &str) -> crate::model::SceneModel {
         ("shaders/skin.frag", b"void main(){gl_FragColor=vec4(1.0);}"),
     ]))
     .unwrap();
-    crate::model::load_with(&package, &crate::effects::Assets::discover(Some("/nonexistent")))
-        .unwrap()
+    crate::model::load_with(&package, &crate::effects::Assets::new(None)).unwrap()
 }
 
 #[test]
@@ -451,26 +605,13 @@ fn attachment_mounts_resolve() {
 
 #[test]
 fn authored_clip_parses() {
-    let authored = |length: u32| {
-        let mut data = skeletal("");
-        let header: Vec<u8> = [2_u32, 0, 1].into_iter().flat_map(u32::to_le_bytes).collect();
-        let field = data.windows(header.len()).position(|window| window == header).unwrap() + 4;
-        data[field..field + 4].copy_from_slice(&0x401_u32.to_le_bytes());
-        let mut tail = 0_u32.to_le_bytes().to_vec();
-        tail.extend(0_u16.to_le_bytes());
-        for value in [length, 0, u32::MAX] {
-            tail.extend(value.to_le_bytes());
-        }
-        let section = data.windows(9).position(|window| window == b"MDLA0006\0").unwrap() + 9;
-        let end = u32::from_le_bytes(data[section..section + 4].try_into().unwrap());
-        data[section..section + 4]
-            .copy_from_slice(&(end + u32::try_from(tail.len()).unwrap()).to_le_bytes());
-        let events = end as usize - 4;
-        data.splice(events..events, tail);
-        parse(&data)
+    let baked = |start: u32, end: u32| {
+        let clip = Clip { field: 0x401, range: range(0, start, end, -1), ..Clip::default() };
+        parse(&rig_bytes(&Rig { clips: vec![clip], ..Rig::default() }))
     };
-    assert!(authored(2).is_ok());
-    assert_eq!(authored(3).err().unwrap().to_string(), "unsupported authored puppet clip");
+    assert!(baked(0, 2).is_ok());
+    assert!(baked(1, 3).is_ok());
+    assert!(baked(0, 3).is_err());
 }
 
 fn swinging_rig() -> crate::puppet::sampler::Sampler {
@@ -551,7 +692,7 @@ const PART_FLAG_OFFSET: usize = 38;
 #[test]
 fn part_flag_keeps_width() {
     let mut data = skeletal(NO_CONSTRAINT);
-    data[PART_FLAG_OFFSET..PART_FLAG_OFFSET + 4].copy_from_slice(&UNNAMED_PART_FLAG.to_le_bytes());
+    data[PART_FLAG_OFFSET..PART_FLAG_OFFSET + 4].copy_from_slice(&MORPH_NORMALS.to_le_bytes());
     let parts = parse(&data).unwrap().parts;
     assert!(matches!(parts[0].indices, Indices::U16(_)));
     data[PART_FLAG_OFFSET..PART_FLAG_OFFSET + 4].copy_from_slice(&2_u32.to_le_bytes());
@@ -573,32 +714,6 @@ fn version_21_short_trailer() {
         data[at..at + 4].copy_from_slice(&value.to_le_bytes());
     }
     assert!(parse(&data).unwrap().rig.is_some());
-}
-
-#[test]
-fn morph_section_reported() {
-    let mut data = skeletal(NO_CONSTRAINT);
-    assert!(!parse(&data).unwrap().rig.unwrap().skipped_morphs);
-    data.pop();
-    let end = u32::try_from(data.len() + 9 + 4).unwrap();
-    data.extend(b"MDMP0001\0");
-    data.extend(end.to_le_bytes());
-    data.push(0);
-    assert!(parse(&data).unwrap().rig.unwrap().skipped_morphs);
-    let model = skinned_model(&data, r#"[{"id":1,"name":"rig","model":"models/mesh.mdl"}]"#);
-    assert_eq!(model.meshes.len(), 1);
-    assert_eq!(model.skipped, [format!("rig: {}", crate::model::MESH_MORPH_GAP)]);
-    let mut other = skeletal(NO_CONSTRAINT);
-    other.pop();
-    other.extend(b"OTHER");
-    assert!(parse(&other).is_err());
-    let mut trailing = data.clone();
-    trailing.extend(b"MDLE0002");
-    assert!(parse(&trailing).is_err());
-    let mut bare = skeletal(NO_CONSTRAINT);
-    bare.pop();
-    bare.extend(b"MDMP");
-    assert!(parse(&bare).is_err());
 }
 
 const BIND_AFTER_SKELETON: usize = 30;
@@ -645,4 +760,227 @@ fn model_snapshot_raw() {
     playback.install_rig(0, "rig".into(), scaled_rig());
     playback.blend(0, Some(0.0));
     assert_eq!(playback.bone_matrix(0, 0, true), Some(scaled_bind()));
+}
+
+#[test]
+fn skinned_v26_parses() {
+    let rig = parse(&rig_bytes(&v26(vec![looped()]))).unwrap().rig.unwrap();
+    assert_eq!(rig.animations[0].tracks[0].len(), 3);
+    assert!((palette_x(&rig, 1, 1.5, 1.0) - 5.0).abs() < 1e-4);
+}
+
+#[test]
+fn model_tail_rejected() {
+    assert!(parse(&rig_bytes(&v26(vec![looped()]))).is_ok());
+    for model in [[1, 0], [0, 1]] {
+        assert!(parse(&rig_bytes(&Rig { model, ..v26(vec![looped()]) })).is_err());
+    }
+}
+
+#[test]
+fn loop_unwraps_rotation() {
+    let clip = Clip {
+        field: LOOPED,
+        duration: 3,
+        samples: vec![[0.0, 0.0], [0.0, 3.0], [0.0, 6.2]],
+        ..Clip::default()
+    };
+    let rig = parse(&rig_bytes(&v26(vec![clip]))).unwrap().rig.unwrap();
+    let closing = rig.animations[0].tracks[0][3].rotation[2];
+    assert!((closing - std::f32::consts::TAU).abs() < 1e-6, "{closing}");
+}
+
+#[test]
+fn reference_clip_resolves() {
+    let reference = |duration: u32, range: Vec<u8>, samples: Vec<[f32; 2]>| {
+        let clip = Clip { field: 1, duration, samples, range, ..Clip::default() };
+        parse(&rig_bytes(&v26(vec![looped(), clip])))
+    };
+    let rig = reference(0, range(0, 1, 1, -1), Vec::new()).unwrap().rig.unwrap();
+    assert_eq!(rig.animations[1].tracks[0], [rig.animations[0].tracks[0][1]]);
+    assert_eq!(palette_x(&rig, 2, 7.3, 1.0), 10.0);
+    assert!((palette_x(&rig, 2, 7.3, 0.5) - 5.0).abs() < 1e-4);
+    for (duration, range, samples) in [
+        (0, range(0, 1, 1, -1), vec![[0.0, 0.0]]),
+        (0, range(0, 2, 1, -1), Vec::new()),
+        (0, range(0, 0, 1, -1), Vec::new()),
+        (0, range(0, 1, 1, 0), Vec::new()),
+        (0, range(0, 3, 3, -1), Vec::new()),
+        (0, range(5, 1, 1, -1), Vec::new()),
+    ] {
+        assert!(reference(duration, range, samples).is_err());
+    }
+}
+
+#[test]
+fn clip_records_rejected() {
+    assert!(parse(&rig_bytes(&v26(vec![looped()]))).is_ok());
+    let recorded = Clip { records: 1, ..looped() };
+    assert!(parse(&rig_bytes(&v26(vec![recorded]))).is_err());
+    for list in 0..3 {
+        let mut rig = v26(vec![looped()]);
+        rig.lists[list * size_of::<u32>()] = 1;
+        assert!(parse(&rig_bytes(&rig)).is_err(), "list {list}");
+    }
+}
+
+#[test]
+fn field_bits_rejected() {
+    assert!(parse(&rig_bytes(&v26(vec![looped()]))).is_ok());
+    for field in [0xc, 0x8, 0x4000, 0x1_0000, 0x800] {
+        let clip = Clip { field, ..looped() };
+        assert!(parse(&rig_bytes(&v26(vec![clip]))).is_err(), "{field:#x}");
+    }
+    let masked = Rig { clips: vec![Clip { field: LOOPED, ..Clip::default() }], ..Rig::default() };
+    let rig = parse(&rig_bytes(&masked)).unwrap().rig.unwrap();
+    assert_eq!(rig.animations[0].tracks[0].len(), 3);
+}
+
+#[test]
+fn v26_mounts_resolve() {
+    let rig = Rig { attachment: Some("Grip"), ..v26(vec![looped()]) };
+    let model = skinned_model(
+        &rig_bytes(&rig),
+        r#"[{"id":10,"name":"rig","model":"models/mesh.mdl"},{"id":1,"name":"hat","model":"models/mesh.mdl","parent":10,"attachment":"Grip"},{"id":3,"name":"feather","model":"models/mesh.mdl","parent":1}]"#,
+    );
+    assert!(model.skipped.is_empty(), "{:?}", model.skipped);
+    let mount = |id: &str| model.meshes.iter().find(|mesh| mesh.id == id).unwrap().mount.clone();
+    for (id, depth) in [("1", 0), ("3", 1)] {
+        assert_eq!(
+            mount(id),
+            Some(crate::model::MeshMount { owner: "10".into(), attachment: "Grip".into(), depth })
+        );
+    }
+}
+
+fn morph_body(samples: u32, normals: bool) -> Vec<u8> {
+    let mut body = 2_u16.to_le_bytes().to_vec();
+    body.extend(1.5_f32.to_le_bytes());
+    body.extend(samples.to_le_bytes());
+    for name in ["length-", "width-"] {
+        body.extend(0_u64.to_le_bytes());
+        body.extend(name.as_bytes());
+        body.push(0);
+        for _ in 0..=usize::from(normals) {
+            body.extend((samples * 6).to_le_bytes());
+            body.extend((0..samples * 3).flat_map(|value| (value as i16).to_le_bytes()));
+        }
+    }
+    body
+}
+
+fn morphed(body: Vec<u8>, clips: Vec<Clip>) -> Vec<u8> {
+    rig_bytes(&Rig { flags: MORPH_NORMALS, morph: Some(body), clips, ..Rig::default() })
+}
+
+const RIG_OBJECT: &str = r#"[{"id":1,"name":"rig","model":"models/mesh.mdl"}]"#;
+
+#[test]
+fn skinned_morph_parses() {
+    let model = skinned_model(&morphed(morph_body(3, true), vec![Clip::default()]), RIG_OBJECT);
+    assert_eq!(model.meshes.len(), 1);
+    assert!(model.skipped.is_empty(), "{:?}", model.skipped);
+    let mut truncated = morph_body(3, true);
+    truncated.truncate(truncated.len() - 2);
+    let mut moved = morphed(morph_body(3, true), vec![Clip::default()]);
+    let at = moved.windows(4).position(|window| window == b"MDMP").unwrap() + 9;
+    let end = u32::from_le_bytes(moved[at..at + 4].try_into().unwrap()) - 1;
+    moved[at..at + 4].copy_from_slice(&end.to_le_bytes());
+    for data in [
+        morphed(truncated, vec![Clip::default()]),
+        morphed(morph_body(3, false), vec![Clip::default()]),
+        morphed(morph_body(4, true), vec![Clip::default()]),
+        moved,
+    ] {
+        assert!(parse(&data).is_err());
+    }
+    let mut other = skeletal(NO_CONSTRAINT);
+    other.pop();
+    other.extend(b"OTHER");
+    assert!(parse(&other).is_err());
+}
+
+#[test]
+fn skinned_morph_driven() {
+    let mut track = 1_u32.to_le_bytes().to_vec();
+    track.extend(1.0_f32.to_le_bytes());
+    track.extend(1_u16.to_le_bytes());
+    track.extend(0_u16.to_le_bytes());
+    track.extend(12_u32.to_le_bytes());
+    track.extend([0.0_f32, 0.5, 1.0].into_iter().flat_map(f32::to_le_bytes));
+    let driven = Clip { morph: track, ..Clip::default() };
+    let gap = [format!("rig: {}", crate::model::MESH_MORPH_GAP)];
+    let model = skinned_model(&morphed(morph_body(3, true), vec![driven]), RIG_OBJECT);
+    assert_eq!(model.meshes.len(), 1);
+    assert_eq!(model.skipped, gap);
+    let scripted = r#"[{"id":1,"name":"rig","model":"models/mesh.mdl","scale":{"script":"export function update(value) { thisLayer.setBlendShapeWeight('width-', 1); return value; }","value":"1 1 1"}}]"#;
+    let model = skinned_model(&morphed(morph_body(3, true), vec![Clip::default()]), scripted);
+    assert_eq!(model.skipped, gap);
+}
+
+#[test]
+fn model_layers_scripted() {
+    let objects = r#"[{"id":1,"name":"rig","model":"models/mesh.mdl","animationlayers":[{"animation":1,"name":"Idle","rate":1,"visible":true}]},
+        {"id":2,"text":{"value":"","script":"export function init() { const rig = thisScene.getLayer('rig'); const idle = rig.getAnimationLayer('Idle'); idle.pause(); idle.setFrame(1); return [rig.getAnimationLayerCount(), idle.getFrame(), idle.isPlaying()].join(); }"}}]"#;
+    let model = skinned_model(&skeletal(NO_CONSTRAINT), objects);
+    let host = model.scripts.as_ref().unwrap();
+    assert!(host.diagnostics.is_empty(), "{:?}", host.diagnostics);
+    assert_eq!(host.scene["objects"][1]["text"], "1,1,false");
+    let states = host.puppet_states("1");
+    assert_eq!(states.len(), 1);
+    let crate::puppet::playback::Sample::Frame(seconds) = states[0].sample else {
+        panic!("idle sample")
+    };
+    assert!((seconds - 1.0 / 30.0).abs() < f32::EPSILON);
+}
+
+#[test]
+fn model_layer_timeline() {
+    let objects = r#"[{"id":1,"name":"rig","model":"models/mesh.mdl","animationlayers":[{"animation":1,"name":"Idle","rate":1,"visible":true,
+        "blend":{"value":0,"animation":{"options":{"fps":30,"length":30,"mode":"single","name":"glance","startpaused":true},"c0":[{"frame":0,"value":0},{"frame":30,"value":1}]},
+            "script":"export function init(value) { thisObject.getAnimation('glance').play(); shared.seen = [thisObject.getAnimation() === thisObject.getAnimation('glance'), thisObject.getAnimation('glance').isPlaying()].join(); return value; }"}}]},
+        {"id":2,"text":{"value":"","script":"export function update() { return shared.seen + ',' + thisScene.getLayer('rig').getAnimationLayerCount(); }"}}]"#;
+    let mut model = skinned_model(&skeletal(NO_CONSTRAINT), objects);
+    let host = model.scripts.as_mut().unwrap();
+    host.tick(0.1, 0.1, [0.5; 2]).unwrap();
+    assert!(host.diagnostics.is_empty(), "{:?}", host.diagnostics);
+    assert_eq!(host.scene["objects"][1]["text"], "true,true,1");
+}
+
+#[test]
+fn model_events_fire() {
+    let mut events = 1_u32.to_le_bytes().to_vec();
+    events.extend(1_u32.to_le_bytes());
+    events.extend(br#"{"frame":1,"name":"step"}"#);
+    events.push(0);
+    let mesh =
+        rig_bytes(&Rig { clips: vec![Clip { events, ..Clip::default() }], ..Rig::default() });
+    let objects = r#"[{"id":1,"name":"rig","model":"models/mesh.mdl","animationlayers":[{"animation":1,"name":"Idle","rate":1,"visible":true}],
+        "origin":{"value":"0 0 0","script":"export function animationEvent(event) { shared.seen = event.name + event.frame; }"}},
+        {"id":2,"text":{"value":"","script":"export function update() { return String(shared.seen); }"}}]"#;
+    let mut model = skinned_model(&mesh, objects);
+    let host = model.scripts.as_mut().unwrap();
+    host.tick(0.0, 0.0, [0.5; 2]).unwrap();
+    host.tick(0.1, 0.1, [0.5; 2]).unwrap();
+    assert!(host.diagnostics.is_empty(), "{:?}", host.diagnostics);
+    assert_eq!(host.scene["objects"][1]["text"], "step1");
+}
+
+#[test]
+fn model_bone_api() {
+    let objects = r#"[{"id":1,"name":"rig","model":"models/mesh.mdl"},
+        {"id":2,"text":{"value":"","script":"export function update() { const rig = thisScene.getLayer('rig'); rig.setBoneTransform(0, rig.getBoneTransform(0).translation(new Vec3(5, 0, 0))); return [rig.getBoneCount(), rig.getBoneParentIndex(0)].join(); }"}}]"#;
+    let mut model = skinned_model(&skeletal(NO_CONSTRAINT), objects);
+    let host = model.scripts.as_mut().unwrap();
+    host.tick(0.1, 0.1, [0.5; 2]).unwrap();
+    assert!(host.diagnostics.is_empty(), "{:?}", host.diagnostics);
+    assert_eq!(host.scene["objects"][1]["text"], "1,-1");
+    assert_eq!(host.puppet_bone_world("1").unwrap().1[0][12], 5.0);
+}
+
+#[test]
+fn skinned_header_only() {
+    assert!(skinned(&skeletal(NO_CONSTRAINT)));
+    assert!(!skinned(&fixture(VERSION23, POSITION_NORMAL_TANGENT_UV, 0, 0.0)));
+    assert!(!skinned(b"MDLV"));
 }

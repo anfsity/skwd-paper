@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
+publish = false
 description = "Fill-mode and aspect-placement geometry for skwd-paper renderers"
 
 [dependencies]

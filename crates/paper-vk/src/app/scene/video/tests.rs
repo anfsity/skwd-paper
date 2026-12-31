@@ -101,7 +101,7 @@ fn playback_clock_controls() {
     assert_eq!(clock.ended, 2);
 }
 
-fn video_payload() -> Vec<u8> {
+fn video_payload(offset: f64) -> Vec<u8> {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("controls.mp4");
     let encoded = std::process::Command::new("ffmpeg")
@@ -124,7 +124,9 @@ fn video_payload() -> Vec<u8> {
             "2",
             "-pix_fmt",
             "yuv420p",
+            "-output_ts_offset",
         ])
+        .arg(offset.to_string())
         .arg(&path)
         .output()
         .unwrap();
@@ -140,7 +142,7 @@ fn video_controls_pixels() {
     let allocations = crate::vk::Renderer::scene_target_live_allocations();
     let frames = frame_allocations();
     let mut video =
-        super::VideoTexture::open(&shared, &Video::Bytes(video_payload().into()), true, false)
+        super::VideoTexture::open(&shared, &Video::Bytes(video_payload(0.0).into()), true, false)
             .unwrap();
     let pixel = |video: &mut super::VideoTexture| {
         let (_, _, pixels) =
@@ -193,8 +195,35 @@ fn video_controls_pixels() {
     assert_eq!(frame_allocations(), frames);
 }
 
+const CLIP_OFFSET: f64 = 10.0;
+
+#[test]
+#[ignore = "requires Vulkan and ffmpeg"]
+fn seek_after_origin() {
+    use paper_scene::script::VideoOp;
+    let shared = crate::shared::test_device();
+    let source = Video::Bytes(video_payload(CLIP_OFFSET).into());
+    let mut video = super::VideoTexture::open(&shared, &source, true, false).unwrap();
+    video.command(VideoOp::Pause).unwrap();
+    let pixel = |video: &mut super::VideoTexture| {
+        let (_, _, pixels) =
+            video.renderer.read_scene_target(video.target.as_ref().unwrap()).unwrap();
+        if video.target().format == ash::vk::Format::B8G8R8A8_UNORM {
+            [pixels[2], pixels[1], pixels[0]]
+        } else {
+            [pixels[0], pixels[1], pixels[2]]
+        }
+    };
+    video.command(VideoOp::Seek(1.5)).unwrap();
+    let blue = pixel(&mut video);
+    assert!(blue[2] > 200 && blue[0] < 20, "{blue:?}");
+    video.command(VideoOp::Seek(0.2)).unwrap();
+    let red = pixel(&mut video);
+    assert!(red[0] > 200 && red[2] < 20, "{red:?}");
+}
+
 fn video_model(objects: &serde_json::Value) -> paper_scene::model::SceneModel {
-    let payload = video_payload();
+    let payload = video_payload(0.0);
     let mut texture = b"TEXV0005\0TEXI0001\0".to_vec();
     for value in [0_u32, paper_scene::tex::FLAG_IS_VIDEO, 16, 16, 16, 16, 0] {
         texture.extend(value.to_le_bytes());
@@ -340,4 +369,11 @@ fn range_buffers_bytes() {
     assert_eq!(super::buffer(&range).unwrap(), b"payload");
     let oversized = VideoRange { length: paper_scene::tex::MAX_MIP_BYTES as u64 + 1, ..range };
     assert!(super::buffer(&oversized).is_err());
+}
+
+#[test]
+fn playback_loops_video() {
+    let directory = tempfile::tempdir().unwrap();
+    let decoder = crate::decode::tests::long_audio_decoder(directory.path());
+    assert!((super::playback(&decoder).duration - 6.0).abs() < 1e-6);
 }

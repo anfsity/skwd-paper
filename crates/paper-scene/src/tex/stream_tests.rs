@@ -1,5 +1,6 @@
 use super::{Cell, pack};
 use crate::tests::{push_i32, push_nul_str};
+use crate::tex::PixelFormat;
 
 const SHEET: [i32; 2] = [4, 2];
 
@@ -62,7 +63,7 @@ fn unpacked(cell: &Cell) -> Vec<u8> {
 #[test]
 fn cells_cut_per_frame() {
     for compress in [true, false] {
-        let sprite = pack(&sprite(&FRAMES, compress), 0).unwrap().unwrap();
+        let sprite = pack(&sprite(&FRAMES, compress), 0, None).unwrap().unwrap();
         assert_eq!(sprite.cells.len(), FRAMES.len());
         for (cell, [image, x, _, _]) in sprite.cells.iter().zip(FRAMES) {
             assert_eq!((cell.width, cell.height), (2, 2));
@@ -77,33 +78,105 @@ fn cells_cut_per_frame() {
 #[test]
 fn threshold_keeps_small() {
     let bytes = sprite(&FRAMES, true);
-    assert!(pack(&bytes, 2 * 4 * 2 * 4).unwrap().is_none());
-    assert!(pack(&bytes, 2 * 4 * 2 * 4 - 1).unwrap().is_some());
+    assert!(pack(&bytes, 2 * 4 * 2 * 4, None).unwrap().is_none());
+    assert!(pack(&bytes, 2 * 4 * 2 * 4 - 1, None).unwrap().is_some());
     let still = crate::tests::build_tex("TEXB0003", 0, 0, &[1; 64], true, None);
-    assert!(pack(&still, 0).unwrap().is_none());
+    assert!(pack(&still, 0, None).unwrap().is_none());
 }
 
 #[test]
 fn rotated_frames_skipped() {
     let rotated = sprite(&[[0.0, 0.0, 0.0, 2.0]], true);
-    assert!(pack(&rotated, 0).unwrap().is_none());
+    assert!(pack(&rotated, 0, None).unwrap().is_none());
 }
 
 #[test]
 fn frame_outside_sheet() {
-    assert!(pack(&sprite(&[[0.0, 3.0, 2.0, 2.0]], true), 0).is_err());
-    assert!(pack(&sprite(&[[2.0, 0.0, 2.0, 2.0]], true), 0).is_err());
+    assert!(pack(&sprite(&[[0.0, 3.0, 2.0, 2.0]], true), 0, None).is_err());
+    assert!(pack(&sprite(&[[2.0, 0.0, 2.0, 2.0]], true), 0, None).is_err());
 }
 
 #[test]
 fn irregular_frames_skipped() {
     for frames in [&[[0.0, 0.5, 2.0, 2.0]][..], &[[0.0, 0.0, 2.0, 2.0], [0.0, 2.0, 2.0, 1.0]]] {
-        assert!(pack(&sprite(frames, true), 0).unwrap().is_none(), "{frames:?}");
+        assert!(pack(&sprite(frames, true), 0, None).unwrap().is_none(), "{frames:?}");
     }
-    assert!(pack(&sprite_levels(&FRAMES, true, 2), 0).unwrap().is_none());
+    assert!(pack(&sprite_levels(&FRAMES, true, 2), 0, None).unwrap().is_none());
 }
 
 #[test]
 fn distant_frame_rejected() {
-    assert!(pack(&sprite(&[[0.0, 1e20, 2.0, 2.0]], true), 0).is_err());
+    assert!(pack(&sprite(&[[0.0, 1e20, 2.0, 2.0]], true), 0, None).is_err());
+}
+
+const BLOCK_SHEET: u32 = 8;
+
+pub(crate) fn block_sheets(compress: bool) -> Vec<u8> {
+    let edge = BLOCK_SHEET as i32;
+    let half = edge as f32 / 2.0;
+    let mut out = Vec::new();
+    push_nul_str(&mut out, "TEXV0005");
+    push_nul_str(&mut out, "TEXI0001");
+    push_i32(&mut out, crate::tex::FORMAT_DXT5);
+    push_i32(&mut out, super::FLAG_IS_GIF as i32);
+    for value in [edge; 4] {
+        push_i32(&mut out, value);
+    }
+    push_i32(&mut out, 0);
+    push_nul_str(&mut out, "TEXB0003");
+    push_i32(&mut out, 2);
+    push_i32(&mut out, -1);
+    for sheet in 0..2_u8 {
+        let blocks =
+            vec![sheet + 1; PixelFormat::Bc3.level_bytes(BLOCK_SHEET, BLOCK_SHEET).unwrap()];
+        let body = if compress { lz4_flex::block::compress(&blocks) } else { blocks.clone() };
+        push_i32(&mut out, 1);
+        for value in [edge, edge, i32::from(compress), blocks.len() as i32, body.len() as i32] {
+            push_i32(&mut out, value);
+        }
+        out.extend_from_slice(&body);
+    }
+    push_nul_str(&mut out, "TEXS0003");
+    push_i32(&mut out, 8);
+    push_i32(&mut out, edge / 2);
+    push_i32(&mut out, edge / 2);
+    for image in 0..2 {
+        for (x, y) in [(0.0, 0.0), (half, 0.0), (0.0, half), (half, half)] {
+            push_i32(&mut out, image);
+            for value in [0.04, x, y, half, 0.0, 0.0, half] {
+                out.extend_from_slice(&f32::to_le_bytes(value));
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn block_sheets_stream() {
+    for compress in [true, false] {
+        let sprite = pack(&block_sheets(compress), 0, None).unwrap().unwrap();
+        assert!(sprite.sheets);
+        assert_eq!(sprite.cells.len(), 2);
+        for (index, cell) in sprite.cells.iter().enumerate() {
+            assert_eq!(
+                (cell.width, cell.height, cell.format),
+                (BLOCK_SHEET, BLOCK_SHEET, PixelFormat::Bc3)
+            );
+            assert!(unpacked(cell).iter().all(|byte| usize::from(*byte) == index + 1));
+        }
+    }
+}
+
+#[test]
+fn sheets_read_file() {
+    let bytes = block_sheets(true);
+    let mut file = tempfile::tempfile().unwrap();
+    std::io::Write::write_all(&mut file, b"head").unwrap();
+    std::io::Write::write_all(&mut file, &bytes).unwrap();
+    let origin = (std::sync::Arc::new(file), 4);
+    let sprite = pack(&bytes, 0, Some(&origin)).unwrap().unwrap();
+    for (index, cell) in sprite.cells.iter().enumerate() {
+        assert_eq!(cell.packed_bytes(), 0);
+        assert!(unpacked(cell).iter().all(|byte| usize::from(*byte) == index + 1));
+    }
 }

@@ -59,7 +59,7 @@ impl Group {
         })
     }
 
-    fn enable_model_depth(&mut self) -> Result<()> {
+    pub(super) fn enable_model_depth(&mut self) -> Result<()> {
         self.target.enable_depth(&mut self.renderer, vk::DepthOrder::Greater)?;
         if let Some(target) = &mut self.scene_snapshot {
             self.renderer.enable_scene_depth(target, vk::DepthOrder::Greater)?;
@@ -69,7 +69,10 @@ impl Group {
     }
 
     pub(super) fn retire_model_depth(&mut self, scripts: &Scripts) -> Result<()> {
-        if self.mesh_settings.depth || scripts.models.values().any(|model| model.depth) {
+        if self.mesh_settings.depth
+            || scripts.models.values().any(|model| model.depth)
+            || scripts.rendered.values().any(|rendered| rendered.depth)
+        {
             return Ok(());
         }
         self.target.disable_depth(&mut self.renderer)?;
@@ -93,7 +96,7 @@ impl Group {
             return Ok(());
         };
         let objects = super::effect_objects(scene);
-        let attachments = super::puppet_attachments(&self.puppets);
+        let attachments = super::scene_attachments(&self.puppets, &self.meshes, self.composed_at)?;
         let mut lights =
             paper_scene::model::lighting::uniforms(scene, properties, &attachments, &self.sun_view);
         lights.extend(self.cookie_layout.uniforms(&self.lights));
@@ -121,6 +124,7 @@ impl Group {
                 actor.cast_shadow = paper_scene::model::lighting::casts_shadow(object, properties);
                 actor.perspective = paper_scene::model::mesh_perspective(object, properties);
                 actor.set_visible(visible, &mut self.quads);
+                actor.apply_object(object, properties);
             }
             if actor.visible {
                 actor.lighting(&lights);
@@ -255,7 +259,7 @@ impl Group {
             reused: 0,
             reused_bytes: 0,
         };
-        let mut textures = Vec::new();
+        let mut textures = super::super::SceneTextures::default();
         let mut quads = Vec::new();
         let mut order = Vec::new();
         let viewport = self.model_viewport()?;
@@ -297,9 +301,7 @@ impl Group {
                     self.textures[slot] = texture;
                     slot
                 } else {
-                    let slot = self.textures.len();
-                    self.textures.push(texture);
-                    slot
+                    self.textures.push(texture)
                 }
             })
             .collect::<Vec<_>>();

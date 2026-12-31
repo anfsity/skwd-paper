@@ -1,13 +1,129 @@
 use anyhow::{Context, Result, anyhow};
 use ffmpeg_the_third as ff;
+use paper_audio::Start;
+use std::time::{Duration, Instant};
 
+mod driver;
+pub(crate) mod picture;
 pub(crate) mod still;
 pub(crate) mod thumbnail;
 
 const INVALID_VIDEO_SEEK: &str = "invalid video seek";
+const VAAPI_DECODE: &str = "vaapi";
 const HW_THREAD_COUNT: i32 = 1;
 const CONSECUTIVE_PACKET_ERROR_LIMIT: usize = 16;
 const EMPTY_CONTAINER_WRAP_LIMIT: usize = 2;
+pub(crate) const PTS_TOLERANCE: f64 = 0.01;
+pub(crate) const LEAD_IN_LIMIT: Duration = Duration::from_millis(500);
+
+static STARTS: std::sync::Mutex<std::collections::BTreeMap<String, Start>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+pub(crate) fn start_at(
+    path: &str,
+    start: Duration,
+    anchor_ms: Option<u64>,
+    not_before_ms: Option<u64>,
+) {
+    let now = Instant::now();
+    let anchor = anchor_ms.and_then(|anchor| anchored(anchor, paper_control::monotonic_ms(), now));
+    let lead = paper_control::transitions::lead(not_before_ms).map(|lead| now + lead);
+    STARTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(path.to_owned(), deferred(Start { seconds: start.as_secs_f64(), anchor }, lead));
+}
+
+fn deferred(start: Start, until: Option<Instant>) -> Start {
+    match until {
+        Some(until) if start.anchor.is_some() => {
+            Start { seconds: start.at(until), anchor: Some(until) }
+        }
+        _ => start,
+    }
+}
+
+fn anchored(anchor_ms: u64, now_ms: u64, now: Instant) -> Option<Instant> {
+    now.checked_sub(Duration::from_millis(now_ms.checked_sub(anchor_ms)?))
+}
+
+pub(crate) fn planned(path: &str) -> Start {
+    STARTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(path)
+        .copied()
+        .unwrap_or_default()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Timeline {
+    pub(crate) start: Start,
+    pub(crate) origin: f64,
+    pub(crate) duration: f64,
+}
+
+impl Timeline {
+    pub(crate) fn behind(self, pts: f64, now: Instant) -> bool {
+        pts + PTS_TOLERANCE < self.origin + paper_audio::wrap(self.start.at(now), self.duration)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Lead {
+    target: Start,
+    chased: Option<Instant>,
+}
+
+impl Lead {
+    fn admit(&mut self, offset: f64, now: Instant) -> bool {
+        if offset + PTS_TOLERANCE >= self.target.at(now) {
+            return true;
+        }
+        let gave_up = chase_left(&mut self.chased, now).is_none();
+        self.target.anchor.is_some() && offset + PTS_TOLERANCE >= 0.0 && gave_up
+    }
+}
+
+pub(crate) fn chase_left(chased: &mut Option<Instant>, now: Instant) -> Option<Duration> {
+    let since = *chased.get_or_insert(now);
+    LEAD_IN_LIMIT.checked_sub(now.saturating_duration_since(since)).filter(|left| !left.is_zero())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Keyframe {
+    Before,
+    After,
+}
+
+fn seek_input(
+    input: &mut ff::format::context::Input,
+    seconds: f64,
+    keyframe: Keyframe,
+) -> Result<(), ff::Error> {
+    let origin = paper_audio::stream_origin(input);
+    let timestamp = ((seconds.max(0.0) + origin) * f64::from(ff::ffi::AV_TIME_BASE)) as i64;
+    match keyframe {
+        Keyframe::Before => input.seek(timestamp, ..=timestamp),
+        Keyframe::After => input.seek(timestamp, timestamp..),
+    }
+}
+
+fn start_lead_in(path: &str, start: f64, seek: impl FnOnce(f64) -> Result<(), ff::Error>) -> f64 {
+    if start <= 0.0 {
+        return 0.0;
+    }
+    match seek(start) {
+        Ok(()) => {
+            tracing::info!("video start for {path} at {start:.3}s");
+            start
+        }
+        Err(error) => {
+            tracing::warn!("video start seek failed for {path}: {error}");
+            0.0
+        }
+    }
+}
 
 fn packet_error_is_fatal(consecutive_errors: &mut usize) -> bool {
     *consecutive_errors += 1;
@@ -28,7 +144,7 @@ pub fn probe_dims(path: &str) -> Option<(u32, u32)> {
     ff::format::input(path).ok().and_then(|ictx| {
         let stream = ictx.streams().best(ff::media::Type::Video)?;
         let parameters = stream.parameters();
-        let dims = (parameters.width(), parameters.height());
+        let dims = picture::Track::of(&stream).turn.size((parameters.width(), parameters.height()));
         (dims.0 > 0 && dims.1 > 0).then_some(dims)
     })
 }
@@ -38,12 +154,30 @@ struct Container {
     stream_index: usize,
     time_base_secs: f64,
     still: bool,
+    lead: Option<Lead>,
+    anchored: Option<Start>,
+    origin: f64,
+    loop_length: f64,
+    track: picture::Track,
 }
 
 impl Container {
     fn open(path: &str) -> Result<Self> {
+        Self::open_from(path, planned(path), Instant::now())
+    }
+
+    fn open_from(path: &str, start: Start, now: Instant) -> Result<Self> {
         ff::init().context("ffmpeg init")?;
-        let ictx = ff::format::input(path).with_context(|| format!("open {path}"))?;
+        let mut ictx = ff::format::input(path).with_context(|| format!("open {path}"))?;
+        let origin = paper_audio::stream_origin(&ictx);
+        let loop_length = paper_audio::loop_length(path, &ictx);
+        let target = paper_audio::wrap(start.at(now), loop_length);
+        let seconds =
+            start_lead_in(path, target, |seconds| seek_input(&mut ictx, seconds, Keyframe::Before));
+        let anchor = start.anchor.filter(|_| seconds == target).map(|anchor| anchor.max(now));
+        let lead = (seconds > 0.0 || anchor.is_some())
+            .then_some(Lead { target: Start { seconds, anchor }, chased: None });
+        let anchored = anchor.map(|anchor| Start { seconds, anchor: Some(anchor) });
         let demuxer = ictx.format().name().to_string();
         let still = demuxer.contains("image2") || demuxer.ends_with("_pipe");
         let stream = ictx
@@ -51,9 +185,20 @@ impl Container {
             .best(ff::media::Type::Video)
             .ok_or_else(|| anyhow!("no video stream"))?;
         let stream_index = stream.index();
+        let track = picture::Track::of(&stream);
         let tb = stream.time_base();
         let time_base_secs = f64::from(tb.numerator()) / f64::from(tb.denominator()).max(1.0);
-        Ok(Self { ictx, stream_index, time_base_secs, still })
+        Ok(Self {
+            ictx,
+            stream_index,
+            time_base_secs,
+            still,
+            lead,
+            anchored,
+            origin,
+            loop_length,
+            track,
+        })
     }
 
     fn open_hardware(path: &str) -> Result<Self> {
@@ -64,6 +209,44 @@ impl Container {
         Ok(container)
     }
 
+    fn catch_up(&mut self, primed: &mut Option<(ff::frame::Video, f64)>) -> Option<f64> {
+        let now = Instant::now();
+        let opened = self.anchored.take()?;
+        let ahead = opened.at(now);
+        let seconds = paper_audio::wrap(ahead, self.loop_length);
+        let seek = seconds < ahead || ahead - opened.seconds > LEAD_IN_LIMIT.as_secs_f64();
+        let mut lead = Lead { target: Start { seconds, anchor: Some(now) }, chased: None };
+        if !seek && primed.as_ref().is_some_and(|(_, pts)| lead.admit(pts - self.origin, now)) {
+            return None;
+        }
+        *primed = None;
+        self.lead = Some(lead);
+        seek.then_some(seconds)
+    }
+
+    fn resume(
+        &mut self,
+        decoder: &mut ff::decoder::Video,
+        draining: &mut bool,
+        primed: &mut Option<(ff::frame::Video, f64)>,
+    ) {
+        let Some(seconds) = self.catch_up(primed) else {
+            return;
+        };
+        if let Err(error) = seek_input(&mut self.ictx, seconds, Keyframe::Before) {
+            tracing::warn!("video catch-up seek to {seconds:.3}s failed: {error}");
+            return;
+        }
+        decoder.flush();
+        *draining = false;
+    }
+
+    fn stream(&self) -> Result<driver::Stream> {
+        let stream =
+            self.ictx.stream(self.stream_index).ok_or_else(|| anyhow!("no video stream"))?;
+        Ok(driver::Stream::of(unsafe { &*stream.parameters().as_ptr() }))
+    }
+
     fn codec_context(&self) -> Result<ff::codec::context::Context> {
         let stream =
             self.ictx.stream(self.stream_index).ok_or_else(|| anyhow!("no video stream"))?;
@@ -72,12 +255,10 @@ impl Container {
 }
 
 pub struct VulkanDecoder {
-    ictx: ff::format::context::Input,
+    source: Container,
     abort: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     decoder: ff::decoder::Video,
     draining: bool,
-    stream_index: usize,
-    pub time_base_secs: f64,
     pub width: u32,
     pub height: u32,
     primed: Option<(ff::frame::Video, f64)>,
@@ -100,14 +281,10 @@ struct SharedVaapiDevice {
 }
 
 static VAAPI_DEVICE: std::sync::Mutex<Option<SharedVaapiDevice>> = std::sync::Mutex::new(None);
-// FFmpeg's hardware-device constructors may enter Vulkan loader/ICD discovery.  In particular,
-// the NVIDIA ICD can fault when two first-time discoveries race in one process.  Device creation
-// is a startup-only operation, so keep that native boundary process-serial while allowing the
-// resulting decoders to run concurrently.
-static HARDWARE_DEVICE_CREATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static VULKAN_LOADER: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-fn hardware_device_create_guard() -> std::sync::MutexGuard<'static, ()> {
-    HARDWARE_DEVICE_CREATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+pub(crate) fn loader_guard() -> std::sync::MutexGuard<'static, ()> {
+    VULKAN_LOADER.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 fn create_vaapi_device(render_node: Option<&std::path::Path>) -> Result<HwDevice> {
@@ -117,7 +294,7 @@ fn create_vaapi_device(render_node: Option<&std::path::Path>) -> Result<HwDevice
         .context("VAAPI render node contains NUL")?;
     let mut dev: *mut ff::ffi::AVBufferRef = std::ptr::null_mut();
     let rc = {
-        let _create_guard = hardware_device_create_guard();
+        let _loader = loader_guard();
         unsafe {
             ff::ffi::av_hwdevice_ctx_create(
                 &mut dev,
@@ -164,12 +341,13 @@ fn vaapi_device(render_node: Option<&std::path::Path>) -> Result<std::sync::Arc<
 }
 
 unsafe extern "C" fn pick_vulkan(
-    _ctx: *mut ff::ffi::AVCodecContext,
+    ctx: *mut ff::ffi::AVCodecContext,
     mut fmts: *const ff::ffi::AVPixelFormat,
 ) -> ff::ffi::AVPixelFormat {
     unsafe {
         while (*fmts).0 != -1 {
             if *fmts == ff::ffi::AVPixelFormat::VULKAN {
+                paper_ffvk::decode_frames(ctx);
                 return *fmts;
             }
             fmts = fmts.add(1);
@@ -194,9 +372,6 @@ unsafe extern "C" fn pick_vaapi(
 }
 
 fn open_hardware_video(ctx: ff::codec::context::Context) -> Result<ff::decoder::Video> {
-    // Cargo does not know when a system FFmpeg upgrade makes cached bindgen enum values stale.
-    // Ask the loaded libavcodec for the name instead of comparing its numeric ID to a generated
-    // constant, otherwise AV1 can silently miss the native hardware-capable decoder.
     if ctx.id().name() == "av1" {
         let decoder =
             ff::codec::decoder::find_by_name("av1").ok_or_else(|| anyhow!("no native av1"))?;
@@ -222,7 +397,7 @@ impl VulkanDecoder {
         let mut dev: *mut ff::ffi::AVBufferRef = std::ptr::null_mut();
         let mode = std::env::var("SKWD_VK_FRAMES").unwrap_or_else(|_| "multiplane_off".into());
         let rc = {
-            let _create_guard = hardware_device_create_guard();
+            let _loader = loader_guard();
             unsafe {
                 let mut opts: *mut ff::ffi::AVDictionary = std::ptr::null_mut();
                 match mode.as_str() {
@@ -267,6 +442,7 @@ impl VulkanDecoder {
         let container = Container::open_hardware(path)?;
         let mut ctx = container.codec_context()?;
         unsafe {
+            paper_ffvk::guard_nvidia_h264(hw.0);
             let raw = ctx.as_mut_ptr();
             (*raw).hw_device_ctx = ff::ffi::av_buffer_ref(hw.0);
             (*raw).get_format = Some(pick_vulkan);
@@ -275,14 +451,11 @@ impl VulkanDecoder {
         }
         let decoder = open_hardware_video(ctx)?;
         let (width, height) = (decoder.width(), decoder.height());
-        let Container { ictx, stream_index, time_base_secs, .. } = container;
         let mut decoder = Self {
-            ictx,
+            source: container,
             abort: None,
             decoder,
             draining: false,
-            stream_index,
-            time_base_secs,
             width,
             height,
             primed: None,
@@ -293,6 +466,10 @@ impl VulkanDecoder {
             return Err(anyhow!("Vulkan decoder returned {:?}", first.0.format()));
         }
         decoder.primed = Some(first);
+        tracing::info!(
+            "skwd-wall-vk: Vulkan hardware decode {width}x{height} ({})",
+            decoder.decoder.id().name()
+        );
         Ok(decoder)
     }
 
@@ -316,10 +493,12 @@ impl VulkanDecoder {
         if rc < 0 {
             return Err(anyhow!("hwframe transfer failed ({rc})"));
         }
+        picture::carry(&frame, out)?;
         Ok(pts)
     }
 
     pub fn next_hw_frame(&mut self) -> Result<(ff::frame::Video, f64)> {
+        self.source.resume(&mut self.decoder, &mut self.draining, &mut self.primed);
         if let Some(frame) = self.primed.take() {
             return Ok(frame);
         }
@@ -327,24 +506,15 @@ impl VulkanDecoder {
     }
 
     fn decode_hw_frame(&mut self) -> Result<(ff::frame::Video, f64)> {
-        pump_decode(
-            &mut self.ictx,
-            &mut self.decoder,
-            &mut self.draining,
-            self.stream_index,
-            self.time_base_secs,
-            self.abort.as_deref(),
-        )
+        pump_decode(&mut self.source, &mut self.decoder, &mut self.draining, self.abort.as_deref())
     }
 }
 
 pub struct VaapiDecoder {
-    ictx: ff::format::context::Input,
+    source: Container,
     abort: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     decoder: ff::decoder::Video,
     draining: bool,
-    stream_index: usize,
-    pub time_base_secs: f64,
     pub width: u32,
     pub height: u32,
     primed: Option<(ff::frame::Video, f64)>,
@@ -359,7 +529,10 @@ unsafe impl Send for VaapiDecoder {}
 
 impl VaapiDecoder {
     pub fn open(path: &str, render_node: Option<&std::path::Path>) -> Result<Self> {
-        let container = Container::open_hardware(path)?;
+        Self::from_container(Container::open_hardware(path)?, render_node)
+    }
+
+    fn from_container(container: Container, render_node: Option<&std::path::Path>) -> Result<Self> {
         let hw = vaapi_device(render_node)?;
         let mut ctx = match container.codec_context() {
             Ok(ctx) => ctx,
@@ -387,14 +560,11 @@ impl VaapiDecoder {
             forget_vaapi_device(&hw);
             return Err(anyhow!("VAAPI needs even dimensions, got {width}x{height}"));
         }
-        let Container { ictx, stream_index, time_base_secs, .. } = container;
         let mut decoder = Self {
-            ictx,
+            source: container,
             abort: None,
             decoder,
             draining: false,
-            stream_index,
-            time_base_secs,
             width,
             height,
             primed: None,
@@ -425,6 +595,7 @@ impl VaapiDecoder {
     }
 
     pub fn next_hw_frame(&mut self) -> Result<(ff::frame::Video, f64)> {
+        self.source.resume(&mut self.decoder, &mut self.draining, &mut self.primed);
         if let Some(frame) = self.primed.take() {
             return Ok(frame);
         }
@@ -451,11 +622,9 @@ impl VaapiDecoder {
 
     fn decode_hw_frame(&mut self) -> Result<(ff::frame::Video, f64)> {
         let (frame, pts) = pump_decode(
-            &mut self.ictx,
+            &mut self.source,
             &mut self.decoder,
             &mut self.draining,
-            self.stream_index,
-            self.time_base_secs,
             self.abort.as_deref(),
         )?;
         if frame.format() != ff::format::Pixel::VAAPI {
@@ -472,6 +641,7 @@ impl VaapiDecoder {
         if rc < 0 {
             return Err(anyhow!("VAAPI frame transfer failed ({rc})"));
         }
+        picture::carry(frame, &mut transferred)?;
         if transferred.format() == ff::format::Pixel::NV12 {
             return Ok(transferred);
         }
@@ -497,6 +667,7 @@ impl VaapiDecoder {
             *output = ff::frame::Video::empty();
         }
         scaler.run(&transferred, output).context("VAAPI NV12 convert")?;
+        picture::carry(&transferred, output)?;
         let cloned = unsafe { ff::ffi::av_frame_clone(output.as_ptr()) };
         if cloned.is_null() {
             return Err(anyhow!("av_frame_clone failed"));
@@ -506,11 +677,9 @@ impl VaapiDecoder {
 }
 
 fn pump_decode(
-    ictx: &mut ff::format::context::Input,
+    source: &mut Container,
     decoder: &mut ff::decoder::Video,
     draining: &mut bool,
-    stream_index: usize,
-    time_base_secs: f64,
     abort: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<(ff::frame::Video, f64)> {
     static PTS_LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -523,24 +692,38 @@ fn pump_decode(
         }
         let mut frame = ff::frame::Video::empty();
         if decoder.receive_frame(&mut frame).is_ok() {
-            let pts = frame.pts().unwrap_or(0) as f64 * time_base_secs;
+            let pts = frame.pts().unwrap_or(0) as f64 * source.time_base_secs;
             if pts_log {
                 tracing::info!("pts raw={:?} secs={:.4}", frame.pts(), pts);
             }
+            let offset = pts - source.origin;
+            if let Some(lead) = &mut source.lead {
+                let now = Instant::now();
+                if !lead.admit(offset, now) {
+                    continue;
+                }
+                let behind = (lead.target.at(now) - offset).max(0.0);
+                tracing::debug!("video first frame at {offset:.3}s, {behind:.3}s behind");
+                source.lead = None;
+            } else if offset + PTS_TOLERANCE < 0.0 {
+                continue;
+            }
+            source.track.stamp(&mut frame)?;
             return Ok((frame, pts));
         }
         if *draining {
             decoder.flush();
-            ictx.seek(0, ..).context("loop seek")?;
+            source.ictx.seek(0, ..).context("loop seek")?;
             *draining = false;
+            source.lead = None;
             if container_wrap_is_fatal(&mut container_wraps) {
                 return Err(anyhow!("no frame decoded across a full pass of the container"));
             }
             continue;
         }
         let mut packet = ff::codec::packet::Packet::empty();
-        if packet.read(ictx).is_ok() {
-            if packet.stream() == stream_index {
+        if packet.read(&mut source.ictx).is_ok() {
+            if packet.stream() == source.stream_index {
                 match decoder.send_packet(&packet) {
                     Ok(()) => {
                         consecutive_packet_errors = 0;
@@ -559,12 +742,10 @@ fn pump_decode(
 }
 
 pub struct SwDecoder {
-    ictx: ff::format::context::Input,
+    source: Container,
     abort: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     decoder: ff::decoder::Video,
     draining: bool,
-    stream_index: usize,
-    pub time_base_secs: f64,
     pub width: u32,
     pub height: u32,
     pub still: bool,
@@ -592,6 +773,10 @@ fn resolved_thread_count(requested: i32, width: u32, height: u32) -> i32 {
 unsafe impl Send for SwDecoder {}
 
 impl SwDecoder {
+    pub(crate) fn shown_dims(&self) -> (u32, u32) {
+        self.source.track.turn.size((self.width, self.height))
+    }
+
     pub fn open(path: &str) -> Result<Self> {
         Self::open_threads(path, 0)
     }
@@ -606,18 +791,16 @@ impl SwDecoder {
         }
         let decoder = ctx.decoder().video().context("open sw decoder")?;
         let (width, height) = (decoder.width(), decoder.height());
-        let Container { ictx, stream_index, time_base_secs, still } = container;
+        let still = container.still;
         tracing::info!(
             "skwd-wall-vk: software decode {width}x{height}{}",
             if still { " (still)" } else { "" }
         );
         Ok(Self {
-            ictx,
+            source: container,
             abort: None,
             decoder,
             draining: false,
-            stream_index,
-            time_base_secs,
             width,
             height,
             still,
@@ -632,12 +815,11 @@ impl SwDecoder {
         if self.still && self.served {
             return Err(anyhow!("still source exhausted"));
         }
+        self.source.resume(&mut self.decoder, &mut self.draining, &mut None);
         let (frame, pts) = pump_decode(
-            &mut self.ictx,
+            &mut self.source,
             &mut self.decoder,
             &mut self.draining,
-            self.stream_index,
-            self.time_base_secs,
             self.abort.as_deref(),
         )?;
         self.served = true;
@@ -645,18 +827,7 @@ impl SwDecoder {
     }
 
     pub fn next(&mut self) -> Result<(ff::frame::Video, f64)> {
-        if self.still && self.served {
-            return Err(anyhow!("still source exhausted"));
-        }
-        let (frame, pts) = pump_decode(
-            &mut self.ictx,
-            &mut self.decoder,
-            &mut self.draining,
-            self.stream_index,
-            self.time_base_secs,
-            self.abort.as_deref(),
-        )?;
-        self.served = true;
+        let (frame, pts) = self.next_raw()?;
         if frame.format() == ff::format::Pixel::NV12 {
             return Ok((frame, pts));
         }
@@ -683,6 +854,7 @@ impl SwDecoder {
             *entry = ff::frame::Video::empty();
         }
         scaler.run(&frame, entry).context("nv12 convert")?;
+        picture::carry(&frame, entry)?;
         let cloned = unsafe { ff::ffi::av_frame_clone(entry.as_ptr()) };
         if cloned.is_null() {
             return Err(anyhow!("av_frame_clone failed"));
@@ -708,6 +880,30 @@ pub struct RenderFrame {
     frame: ff::frame::Video,
     mapped: Option<std::sync::Arc<MappedFrame>>,
     still: Option<std::sync::Arc<still::StillPixels>>,
+}
+
+pub(crate) struct SendFrame(pub(crate) RenderFrame, pub(crate) f64);
+
+unsafe impl Send for SendFrame {}
+
+#[derive(Clone, Default)]
+pub(crate) struct SkipAhead(std::sync::Arc<std::sync::Mutex<Option<f64>>>);
+
+impl SkipAhead {
+    fn target(&self) -> std::sync::MutexGuard<'_, Option<f64>> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(crate) fn request(&self, position: f64) {
+        *self.target() = Some(position);
+    }
+
+    pub(crate) fn apply(&self, decoder: &mut AnyDecoder) -> Result<()> {
+        let Some(position) = self.target().take() else {
+            return Ok(());
+        };
+        decoder.skip_to(position)
+    }
 }
 
 impl RenderFrame {
@@ -743,35 +939,78 @@ impl std::ops::Deref for RenderFrame {
 impl AnyDecoder {
     pub fn duration(&self) -> f64 {
         let input = match self {
-            Self::Vk(decoder) => &decoder.ictx,
-            Self::Vaapi(decoder) => &decoder.ictx,
-            Self::Sw(decoder) => &decoder.ictx,
+            Self::Vk(decoder) => &decoder.source.ictx,
+            Self::Vaapi(decoder) => &decoder.source.ictx,
+            Self::Sw(decoder) => &decoder.source.ictx,
             Self::Still(_) => return 0.0,
         };
         (input.duration().max(0) as f64 / f64::from(ff::ffi::AV_TIME_BASE)).max(0.0)
     }
 
-    pub fn seek(&mut self, seconds: f64) -> Result<()> {
+    pub(crate) fn loop_length(&self) -> f64 {
+        let source = match self {
+            Self::Vk(decoder) => &decoder.source,
+            Self::Vaapi(decoder) => &decoder.source,
+            Self::Sw(decoder) => &decoder.source,
+            Self::Still(_) => return 0.0,
+        };
+        source.loop_length
+    }
+
+    pub(crate) fn origin(&self) -> f64 {
+        match self {
+            Self::Vk(decoder) => decoder.source.origin,
+            Self::Vaapi(decoder) => decoder.source.origin,
+            Self::Sw(decoder) => decoder.source.origin,
+            Self::Still(_) => 0.0,
+        }
+    }
+
+    pub(crate) fn timeline(&self) -> Option<Timeline> {
+        let source = match self {
+            Self::Vk(decoder) => &decoder.source,
+            Self::Vaapi(decoder) => &decoder.source,
+            Self::Sw(decoder) => &decoder.source,
+            Self::Still(_) => return None,
+        };
+        let duration = self.loop_length();
+        source.anchored.map(|start| Timeline { start, origin: source.origin, duration })
+    }
+
+    pub fn seek(&mut self, seconds: f64, keyframe: Keyframe) -> Result<()> {
         anyhow::ensure!(seconds.is_finite(), INVALID_VIDEO_SEEK);
         let (input, decoder, draining) = match self {
             Self::Vk(decoder) => {
                 decoder.primed = None;
-                (&mut decoder.ictx, &mut decoder.decoder, &mut decoder.draining)
+                (&mut decoder.source.ictx, &mut decoder.decoder, &mut decoder.draining)
             }
             Self::Vaapi(decoder) => {
                 decoder.primed = None;
-                (&mut decoder.ictx, &mut decoder.decoder, &mut decoder.draining)
+                (&mut decoder.source.ictx, &mut decoder.decoder, &mut decoder.draining)
             }
             Self::Sw(decoder) => {
                 decoder.served = false;
-                (&mut decoder.ictx, &mut decoder.decoder, &mut decoder.draining)
+                (&mut decoder.source.ictx, &mut decoder.decoder, &mut decoder.draining)
             }
             Self::Still(_) => return Ok(()),
         };
-        let timestamp = (seconds.max(0.0) * f64::from(ff::ffi::AV_TIME_BASE)) as i64;
-        input.seek(timestamp, ..=timestamp).context("seek video")?;
+        seek_input(input, seconds, keyframe).context("seek video")?;
         decoder.flush();
         *draining = false;
+        Ok(())
+    }
+
+    pub(crate) fn skip_to(&mut self, position: f64) -> Result<()> {
+        let position = paper_audio::wrap(position, self.loop_length());
+        self.seek(position, Keyframe::Before)?;
+        let source = match self {
+            Self::Vk(decoder) => &mut decoder.source,
+            Self::Vaapi(decoder) => &mut decoder.source,
+            Self::Sw(decoder) => &mut decoder.source,
+            Self::Still(_) => return Ok(()),
+        };
+        let target = Start { seconds: position, anchor: Some(Instant::now()) };
+        source.lead = Some(Lead { target, chased: None });
         Ok(())
     }
 
@@ -781,6 +1020,27 @@ impl AnyDecoder {
             AnyDecoder::Vaapi(dec) => (dec.width, dec.height),
             AnyDecoder::Sw(dec) => (dec.width, dec.height),
             AnyDecoder::Still(dec) => dec.source,
+        }
+    }
+
+    pub(crate) fn turn(&self) -> paper_geom::Turn {
+        match self {
+            AnyDecoder::Vk(dec) => dec.source.track.turn,
+            AnyDecoder::Vaapi(dec) => dec.source.track.turn,
+            AnyDecoder::Sw(dec) => dec.source.track.turn,
+            AnyDecoder::Still(_) => paper_geom::Turn::Upright,
+        }
+    }
+
+    pub(crate) fn shown_dims(&self) -> (u32, u32) {
+        self.turn().size(self.dims())
+    }
+
+    pub(crate) fn direct_presentable(&self) -> bool {
+        match self {
+            AnyDecoder::Vk(dec) => dec.source.track.direct_presentable(),
+            AnyDecoder::Vaapi(dec) => dec.source.track.direct_presentable(),
+            AnyDecoder::Sw(_) | AnyDecoder::Still(_) => false,
         }
     }
 
@@ -830,9 +1090,9 @@ impl AnyDecoder {
 
     pub fn install_abort(&mut self, flag: std::sync::Arc<std::sync::atomic::AtomicBool>) {
         let ictx = match self {
-            AnyDecoder::Vk(dec) => &mut dec.ictx,
-            AnyDecoder::Vaapi(dec) => &mut dec.ictx,
-            AnyDecoder::Sw(dec) => &mut dec.ictx,
+            AnyDecoder::Vk(dec) => &mut dec.source.ictx,
+            AnyDecoder::Vaapi(dec) => &mut dec.source.ictx,
+            AnyDecoder::Sw(dec) => &mut dec.source.ictx,
             AnyDecoder::Still(dec) => {
                 dec.abort = Some(flag);
                 return;
@@ -858,11 +1118,11 @@ fn source_requires_software(path: &str) -> bool {
 }
 
 pub fn sw_decode_forced() -> bool {
-    std::env::var("SKWD_VK_DECODE").as_deref() == Ok("sw")
+    std::env::var(paper_control::DECODE_ENV).as_deref() == Ok(paper_control::SOFTWARE_DECODE)
 }
 
 pub fn vaapi_decode_forced() -> bool {
-    std::env::var("SKWD_VK_DECODE").as_deref() == Ok("vaapi")
+    std::env::var(paper_control::DECODE_ENV).as_deref() == Ok(VAAPI_DECODE)
 }
 
 pub fn decoder_requires_software(path: &str, force_software: bool) -> bool {
@@ -954,11 +1214,19 @@ pub(crate) fn open_hardware(request: &HardwareDecode<'_>) -> Result<AnyDecoder> 
     } else if let Some(decoder) = open_vulkan_decoder(path, hwdev, vulkan_decode) {
         return Ok(AnyDecoder::Vk(decoder));
     }
-    match VaapiDecoder::open(path, render_node) {
-        Ok(decoder) => Ok(AnyDecoder::Vaapi(decoder)),
-        Err(error) => {
+    let container = Container::open(path)?;
+    if container.still {
+        return Ok(AnyDecoder::Sw(SwDecoder::open(path)?));
+    }
+    let stream = container.stream()?;
+    let probe = driver::probe(render_node);
+    let open = || VaapiDecoder::from_container(container, render_node);
+    match driver::route(&stream, &probe, open)? {
+        driver::Route::Hardware(decoder) => Ok(AnyDecoder::Vaapi(decoder)),
+        driver::Route::Software => {
             tracing::info!(
-                "skwd-wall-vk: VAAPI decode rejected {logical} ({error:#}), software fallback"
+                "skwd-wall-vk: no VAAPI path for {} in {logical}, software decode",
+                stream.label
             );
             Ok(AnyDecoder::Sw(SwDecoder::open(path)?))
         }
@@ -1108,6 +1376,7 @@ pub(crate) fn transfer_hardware_nv12(frame: &ff::frame::Video) -> Result<ff::fra
     if rc < 0 {
         return Err(anyhow!("hardware frame transfer failed ({rc})"));
     }
+    picture::carry(frame, &mut transferred)?;
     if transferred.format() == ff::format::Pixel::NV12 {
         return Ok(transferred);
     }
@@ -1123,6 +1392,7 @@ pub(crate) fn transfer_hardware_nv12(frame: &ff::frame::Video) -> Result<ff::fra
     )
     .context("hardware NV12 scaler")?;
     scaler.run(&transferred, &mut output).context("hardware NV12 convert")?;
+    picture::carry(&transferred, &mut output)?;
     Ok(output)
 }
 

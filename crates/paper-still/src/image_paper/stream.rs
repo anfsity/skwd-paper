@@ -1,9 +1,9 @@
 use super::decode::decode_image;
 use crate::fill_mode::{FillMode, apply_fill_mode};
 use anyhow::{Context, Result};
-use paper_control::{Depth, DrawingManifest, StillCommand, WidgetScene};
+use paper_control::{StillCommand, WidgetScene};
 use paper_runtime::minute::MinuteTimer;
-use paper_widgets::{Frame, Lettering, Moment, Outline, Place, Scene, Tones, ground, place};
+use paper_widgets::{Frame, Lettering, Moment, Outline, Place, Scene, Tones, place};
 use std::io::{Read, Write};
 use std::os::fd::{AsFd, AsRawFd};
 use std::path::Path;
@@ -21,6 +21,7 @@ pub struct StreamSpec {
     pub blur: f32,
     pub dim: u32,
     pub header: bool,
+    pub widgets: Option<WidgetScene>,
 }
 
 pub struct StreamOutput {
@@ -50,10 +51,6 @@ struct ActiveScene {
     timer: Option<MinuteTimer>,
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "Owns the still frame stream protocol and its event loop"
-)]
 pub fn stream(spec: StreamSpec) -> Result<()> {
     let (source_width, source_height, source) = decode_image(&spec.path, spec.blur, spec.dim)?;
     let mut outputs = Vec::with_capacity(spec.outputs.len());
@@ -73,17 +70,14 @@ pub fn stream(spec: StreamSpec) -> Result<()> {
         outputs.push(Output { spec: output, base, sink });
     }
     drop(source);
-    for output in &mut outputs {
-        write_frame(
-            &mut *output.sink,
-            output.spec.size[0],
-            output.spec.size[1],
-            &output.base,
-            spec.header,
-        )?;
-    }
-    paper_runtime::plasma::frame_ready()?;
-    let mut active: Option<ActiveScene> = None;
+    let mut active = spec.widgets.and_then(|scene| {
+        ActiveScene::new(scene, &outputs, &spec.path, [source_width, source_height], spec.fill)
+            .inspect_err(|error| tracing::warn!(%error, "widgets: scene rejected"))
+            .ok()
+            .flatten()
+    });
+    repaint(&mut outputs, active.as_ref(), false, spec.header)?;
+    paper_runtime::plasma::frame_ready(paper_runtime::plasma::LATE_ACKS)?;
     let mut pending = Vec::new();
     let mut stdin = std::fs::File::from(std::io::stdin().as_fd().try_clone_to_owned()?);
     loop {
@@ -136,7 +130,7 @@ pub fn stream(spec: StreamSpec) -> Result<()> {
                 ) {
                     Ok(next) => {
                         active = next;
-                        repaint(&mut outputs, active.as_ref(), false)?;
+                        repaint(&mut outputs, active.as_ref(), false, false)?;
                     }
                     Err(error) => tracing::warn!(%error, "widgets: scene rejected"),
                 }
@@ -152,7 +146,7 @@ pub fn stream(spec: StreamSpec) -> Result<()> {
             && timer.fire()?
         {
             paper_runtime::clock::reload_zone();
-            repaint(&mut outputs, active.as_ref(), true)?;
+            repaint(&mut outputs, active.as_ref(), true, false)?;
             scene.lettering.sweep();
         }
     }
@@ -176,11 +170,7 @@ impl ActiveScene {
             None => paper_widgets::FONT.to_vec(),
         };
         let lettering = Lettering::open(font).context("widget font is not usable")?;
-        let outline = scene
-            .outlines
-            .iter()
-            .find(|manifest| DrawingManifest::describes(manifest, Path::new(path)))
-            .and_then(|manifest| Outline::load(manifest, Path::new(path)).ok());
+        let outline = Outline::of(&scene, Path::new(path));
         let mut layers = Vec::with_capacity(outputs.len());
         for output in outputs {
             let mut visible = Vec::new();
@@ -197,27 +187,11 @@ impl ActiveScene {
                 ) else {
                     continue;
                 };
-                let area = [
-                    place.origin[0] as usize,
-                    place.origin[1] as usize,
-                    place.size[0],
-                    place.size[1],
-                ];
-                let tones = Tones::over(
-                    &scene.palette,
-                    ground(&output.base, output.spec.size[0] as usize, area),
-                );
-                let cut = if widget.depth == Depth::Behind && fill != FillMode::Span {
-                    outline.as_ref().and_then(|outline| {
-                        outline.crop(
-                            Frame { image: source, buffer: output.spec.size, mode: fill },
-                            place.origin,
-                            place.size,
-                        )
-                    })
-                } else {
-                    None
-                };
+                let frame = [0, 0, output.spec.size[0], output.spec.size[1]];
+                let tones = Tones::under(&scene.palette, &output.base, frame, &place);
+                let shown = Frame { image: source, buffer: output.spec.size, mode: fill };
+                let cut =
+                    outline.as_ref().and_then(|outline| outline.behind(widget, shown, &place));
                 visible.push(WidgetLayer { face: widget.face, place, tones, cut });
             }
             layers.push(visible);
@@ -228,7 +202,12 @@ impl ActiveScene {
     }
 }
 
-fn repaint(outputs: &mut [Output], active: Option<&ActiveScene>, clock_only: bool) -> Result<()> {
+fn repaint(
+    outputs: &mut [Output],
+    active: Option<&ActiveScene>,
+    clock_only: bool,
+    header: bool,
+) -> Result<()> {
     let moment = paper_runtime::clock::local_now()
         .map(|time| Moment::civil(time.hour, time.minute, time.weekday, time.day, time.month));
     for (index, output) in outputs.iter_mut().enumerate() {
@@ -248,7 +227,7 @@ fn repaint(outputs: &mut [Output], active: Option<&ActiveScene>, clock_only: boo
                 blend(&mut frame, output.spec.size[0] as usize, layer.place.origin, &canvas);
             }
         }
-        write_frame(&mut *output.sink, output.spec.size[0], output.spec.size[1], &frame, false)?;
+        write_frame(&mut *output.sink, output.spec.size[0], output.spec.size[1], &frame, header)?;
     }
     Ok(())
 }

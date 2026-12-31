@@ -25,7 +25,7 @@ fn native_rows(package: &[u8], tag: &str, field: &str) -> Value {
         }
         layer["alpha"]["script"] = script.into();
     }
-    let assets = crate::effects::Assets::discover(Some(""));
+    let assets = crate::effects::Assets::new(None);
     let images = crate::model::ImageResources::new(&package, &assets);
     let mut host = SceneScripts::load_with_storage(
         &mut scene,

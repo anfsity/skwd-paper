@@ -72,7 +72,7 @@ pub(super) fn validate_scope<'a>(
 impl Manager {
     pub(super) async fn restore_audio(&mut self, outputs: &[String]) {
         for worker in &mut self.workers {
-            if worker.dynamic() && worker.drawing_hold.is_none() && selected(outputs, worker) {
+            if worker.dynamic() && worker.take_hold.is_none() && selected(outputs, worker) {
                 let request = paper_control::AudioSetRequest {
                     mute: Some(worker.assignment.mute),
                     volume: Some(worker.assignment.volume),
@@ -105,9 +105,7 @@ impl Manager {
             .iter_mut()
             .chain(&mut self.overlays)
             .filter(|worker| {
-                worker.dynamic()
-                    && worker.drawing_hold.is_none()
-                    && selected(&request.outputs, worker)
+                worker.dynamic() && worker.take_hold.is_none() && selected(&request.outputs, worker)
             })
             .collect();
         for index in 0..workers.len() {

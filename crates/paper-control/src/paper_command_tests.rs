@@ -1,4 +1,5 @@
 use super::*;
+use crate::VideoStart;
 
 #[test]
 fn snapshot_legacy_freeze() {
@@ -12,11 +13,14 @@ fn snapshot_legacy_freeze() {
 }
 
 #[test]
-fn drawing_photo_shape() {
-    let command = PaperCommand::drawing_photo("/cache/styled.ppm");
-    assert_eq!(command.line(), "{\"drawing_photo\":\"/cache/styled.ppm\",\"to\":\"\"}\n");
+fn take_photo_shape() {
+    let command = PaperCommand::take_photo("/cache/styled.ppm");
+    assert_eq!(command.line(), "{\"take_photo\":\"/cache/styled.ppm\",\"to\":\"\"}\n");
     assert_eq!(round_trip(&command), command);
-    assert!(serde_json::from_str::<PaperCommand>("{}").unwrap().drawing_photo.is_none());
+    assert!(serde_json::from_str::<PaperCommand>("{}").unwrap().take_photo.is_none());
+    let legacy: PaperCommand =
+        serde_json::from_str(r#"{"drawing_photo":"/cache/styled.ppm"}"#).unwrap();
+    assert_eq!(legacy.take_photo, command.take_photo);
 }
 
 #[test]
@@ -62,6 +66,10 @@ fn command_variants_round_trip() {
     for command in [
         PaperCommand::swap_video("/v/a.mp4", false, 55),
         PaperCommand::swap_paper("/v/b.mp4", "fade", 600, true, 90),
+        PaperCommand::swap_video("/v/c.mp4", true, 80)
+            .with_start(VideoStart::new(Some(4250), None)),
+        PaperCommand::swap_video("/v/c.mp4", true, 80)
+            .with_start(VideoStart::new(Some(4250), Some(81_000))),
         PaperCommand::audio(Some(true), Some(30)),
         PaperCommand::audio(None, None),
         PaperCommand::pause(true),
@@ -103,6 +111,18 @@ fn wire_and_legacy_alias() {
     assert_eq!(
         PaperCommand::freeze("/cache/frame.ppm").line(),
         "{\"to\":\"\",\"freeze\":\"/cache/frame.ppm\"}\n"
+    );
+    assert_eq!(
+        PaperCommand::swap_video("/v/c.mp4", true, 80)
+            .with_start(VideoStart::new(Some(4250), None))
+            .line(),
+        "{\"to\":\"/v/c.mp4\",\"mute\":true,\"volume\":80,\"start_ms\":4250}\n"
+    );
+    assert_eq!(
+        PaperCommand::swap_video("/v/c.mp4", true, 80)
+            .with_start(VideoStart::new(Some(4250), Some(81_000)))
+            .line(),
+        "{\"to\":\"/v/c.mp4\",\"mute\":true,\"volume\":80,\"start_ms\":4250,\"anchor_ms\":81000}\n"
     );
     let legacy: PaperCommand = serde_json::from_str(r#"{"path":"/w/old.mp4"}"#).unwrap();
     assert_eq!(legacy.to, "/w/old.mp4");
@@ -160,18 +180,21 @@ fn pointer_commands_quantize_and_classify() {
 
 #[test]
 fn mirror_command_precedence() {
-    let command = PaperCommand::mirror("DP-2", "/run/user/1000/skwd-mini-lock/DP-2.sock");
+    let mut target = crate::MirrorTarget {
+        output: "DP-2".into(),
+        socket: "/run/user/1000/skwd-mini-lock/DP-2.sock".into(),
+        shm: false,
+    };
+    let command = PaperCommand::mirror(&target);
     assert_eq!(
         command.line(),
         "{\"to\":\"\",\"outputs\":[\"DP-2\"],\"mirror\":{\"output\":\"DP-2\",\"socket\":\"/run/user/1000/skwd-mini-lock/DP-2.sock\"}}\n"
     );
-    assert_eq!(
-        classify_command(round_trip(&command)),
-        CommandClass::Mirror(crate::MirrorTarget {
-            output: "DP-2".into(),
-            socket: "/run/user/1000/skwd-mini-lock/DP-2.sock".into()
-        })
-    );
+    assert_eq!(classify_command(round_trip(&command)), CommandClass::Mirror(target.clone()));
+    target.shm = true;
+    let shm = PaperCommand::mirror(&target);
+    assert!(shm.line().contains("\"shm\":true"));
+    assert_eq!(classify_command(round_trip(&shm)), CommandClass::Mirror(target));
     let stop: PaperCommand = serde_json::from_str(r#"{"mirror":{"output":"DP-2"}}"#).unwrap();
     assert!(
         matches!(classify_command(stop), CommandClass::Mirror(target) if target.socket.is_empty())
@@ -197,4 +220,62 @@ fn snapshot_wire_shape() {
         serde_json::json!({"to":"", "snapshot":{"path":"/cache/current.ppm", "output":"DP-1"}})
     );
     assert_eq!(serde_json::from_value::<PaperCommand>(value).unwrap(), command);
+}
+
+#[test]
+fn swap_colours_wire() {
+    let colours =
+        crate::transitions::TransitionColours([("fadecolor".to_string(), vec![[1, 2, 3]])].into());
+    let swap =
+        PaperCommand::swap_paper("/v/b.mp4", "fadecolor", 600, true, 90).with_colours(colours);
+    assert_eq!(round_trip(&swap), swap);
+    assert!(swap.line().contains(r#""colours":{"fadecolor":[[1,2,3]]}"#));
+    let reset = PaperCommand::swap_paper("/v/b.mp4", "fade", 600, true, 90)
+        .with_colours(crate::transitions::TransitionColours::default());
+    assert!(reset.line().contains(r#""colours":{}"#));
+    let old: PaperCommand = serde_json::from_str(r#"{"to":"/v/b.mp4","shader":"fade"}"#).unwrap();
+    assert_eq!(old.colours, None);
+}
+
+#[test]
+fn analysis_command_shape() {
+    let mut command = PaperCommand::swap_video("/wall/b.png", true, 80);
+    command.analysis = Some(Box::new(
+        crate::TransitionAnalysis {
+            from: Some("/a/analysis.json".into()),
+            to: "/b/analysis.json".into(),
+            from_source: None,
+            to_source: None,
+        }
+        .into(),
+    ));
+    assert!(
+        command
+            .line()
+            .contains(r#""analysis":{"from":"/a/analysis.json","to":"/b/analysis.json"}"#)
+    );
+    assert_eq!(round_trip(&command), command);
+    assert!(serde_json::from_str::<PaperCommand>("{}").unwrap().analysis.is_none());
+}
+
+#[test]
+fn retired_splat_ignored() {
+    let line = r#"{"to":"/b.png","shader":"papercut","splat_size_px":8}"#;
+    let command: PaperCommand = serde_json::from_str(line).unwrap();
+    assert_eq!(command.shader.as_deref(), Some("papercut"));
+    let policy: crate::TransitionPolicy =
+        serde_json::from_value(serde_json::json!({"effect":"papercut","splat_size_px":8})).unwrap();
+    assert_eq!(policy.effect.as_deref(), Some("papercut"));
+}
+
+#[test]
+fn swap_start_shape() {
+    let command =
+        PaperCommand::swap_paper("/wall/next.mp4", "fade", 600, true, 80).not_before(Some(812_460));
+    let wire: serde_json::Value = serde_json::from_str(&command.line()).unwrap();
+    assert_eq!(wire["not_before_ms"], 812_460);
+    assert!(wire.get("start_ms").is_none());
+    assert_eq!(round_trip(&command), command);
+    let ordinary = PaperCommand::swap_paper("/wall/next.mp4", "fade", 600, true, 80);
+    assert!(!ordinary.line().contains("not_before_ms"));
 }

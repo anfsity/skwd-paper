@@ -1,6 +1,6 @@
 use super::{
-    consume_output_releases, control_enabled_for_overlay, require_presentation_confirmation,
-    should_park_still, should_release_source_frame,
+    consume_output_releases, control_enabled_for_overlay, export_crop,
+    require_presentation_confirmation, should_park_still, should_release_source_frame,
 };
 
 #[test]
@@ -65,6 +65,12 @@ fn groups_distinct_origins() {
     }
 }
 
+#[test]
+fn export_crop_covers() {
+    assert_eq!(export_crop((1920, 1080), (1280, 720)), [0, 0, 1920, 1080]);
+    assert_eq!(export_crop((1920, 1080), (540, 1080)), [690, 0, 540, 1080]);
+}
+
 fn transition_video(directory: &std::path::Path) -> anyhow::Result<std::path::PathBuf> {
     let video = directory.join("changing.mp4");
     let encoded = std::process::Command::new("ffmpeg")
@@ -91,6 +97,25 @@ fn transition_video(directory: &std::path::Path) -> anyhow::Result<std::path::Pa
     Ok(video)
 }
 
+type Named = (&'static str, [u8; 3]);
+
+fn colour_image(directory: &std::path::Path, (name, colour): Named) -> std::path::PathBuf {
+    let path = directory.join(format!("{name}.png"));
+    image::RgbImage::from_pixel(32, 32, image::Rgb(colour)).save(&path).unwrap();
+    path
+}
+
+fn assert_channels(output: &mut super::SharedOutputState, channels: &[usize]) {
+    for (index, &channel) in channels.iter().enumerate() {
+        let export = &output.exports[index][0];
+        let pixels =
+            super::read_rgba_export(&mut output.renderers[index], export, (32, 32)).unwrap();
+        let pixel = pixels.get_pixel(16, 16);
+        assert!(pixel[channel] > 200, "{pixel:?}");
+        assert!(pixel[(channel + 1) % 3] < 30, "{pixel:?}");
+    }
+}
+
 #[test]
 #[ignore = "requires Vulkan and ffmpeg"]
 fn shared_video_origins() -> anyhow::Result<()> {
@@ -99,12 +124,8 @@ fn shared_video_origins() -> anyhow::Result<()> {
     let video = transition_video(directory.path())?;
     let shared = crate::shared::test_device();
     let dims = [(32, 32); 3];
-    let mut paths = Vec::new();
-    for (name, color) in [("red", [255, 0, 0]), ("green", [0, 255, 0]), ("blue", [0, 0, 255])] {
-        let path = directory.path().join(format!("{name}.png"));
-        image::RgbImage::from_pixel(32, 32, image::Rgb(color)).save(&path)?;
-        paths.push(Some(path.display().to_string()));
-    }
+    let paths = [("red", [255, 0, 0]), ("green", [0, 255, 0]), ("blue", [0, 0, 255])]
+        .map(|named| Some(colour_image(directory.path(), named).display().to_string()));
     let layout = shared_layout(&dims, &paths);
     let mut output = build_shared_outputs(&shared, layout, None, 1, true, &[], false)?;
     let mut origins =
@@ -114,10 +135,13 @@ fn shared_video_origins() -> anyhow::Result<()> {
         to: video.display().to_string(),
         duration_ms: 1000,
         shader: None,
+        colours: None,
         drawing: None,
+        analysis: None,
         properties: None,
+        not_before_ms: None,
     };
-    let mut fade = start_swap(&request, &shared, true, &output.distinct, &dims).unwrap();
+    let mut fade = start_swap(&request, &shared, true, &output.distinct, &dims, None).unwrap();
     assert!(!fade.still_b);
     let worker = fade.worker.as_ref().unwrap().thread().id();
     let old = decode::RenderFrame::plain(ffmpeg_the_third::frame::Video::empty());
@@ -139,16 +163,7 @@ fn shared_video_origins() -> anyhow::Result<()> {
         &RgbaOrigins { shared: None, outputs: &origins },
         None,
     )?;
-    for channel in 0..3 {
-        let pixels = read_rgba_export(
-            &mut output.renderers[channel],
-            &output.exports[channel][0],
-            (32, 32),
-        )?;
-        let pixel = pixels.get_pixel(16, 16);
-        assert!(pixel[channel] > 200, "{pixel:?}");
-        assert!(pixel[(channel + 1) % 3] < 30, "{pixel:?}");
-    }
+    assert_channels(&mut output, &[0, 1, 2]);
     let mut upload = None;
     let mut frames = Vec::new();
     for after in [0.0, 1.2] {
@@ -202,9 +217,8 @@ fn video_origin_fallback() -> anyhow::Result<()> {
     let dims = [(32, 32); 4];
     let shared = crate::shared::test_device();
     let mut paths = Vec::new();
-    for (name, color) in [("red", [255, 0, 0]), ("green", [0, 255, 0])] {
-        let image = directory.path().join(format!("{name}.png"));
-        image::RgbImage::from_pixel(32, 32, image::Rgb(color)).save(&image)?;
+    for named in [("red", [255, 0, 0]), ("green", [0, 255, 0])] {
+        let image = colour_image(directory.path(), named);
         let video = image.with_extension("mp4");
         let encoded = std::process::Command::new("ffmpeg")
             .args(["-v", "error", "-loop", "1", "-i"])
@@ -222,8 +236,7 @@ fn video_origin_fallback() -> anyhow::Result<()> {
     let mut origins =
         load_origins(&mut output.renderers[0], &paths, &output.ridx, &output.distinct);
     assert_eq!(origins.len(), 2);
-    let fallback = directory.path().join("fallback.png");
-    image::RgbImage::from_pixel(32, 32, image::Rgb([0, 0, 255])).save(&fallback)?;
+    let fallback = colour_image(directory.path(), ("fallback", [0, 0, 255]));
     let fallback =
         load_origin(&mut output.renderers[0], fallback.to_str().unwrap(), &output.distinct)?
             .unwrap();
@@ -245,13 +258,7 @@ fn video_origin_fallback() -> anyhow::Result<()> {
         &RgbaOrigins { shared: Some(&fallback), outputs: &origins },
         None,
     )?;
-    for (index, channel) in [0, 1, 2, 2].into_iter().enumerate() {
-        let pixels =
-            read_rgba_export(&mut output.renderers[index], &output.exports[index][0], (32, 32))?;
-        let pixel = pixels.get_pixel(16, 16);
-        assert!(pixel[channel] > 200, "{pixel:?}");
-        assert!(pixel[(channel + 1) % 3] < 30, "{pixel:?}");
-    }
+    assert_channels(&mut output, &[0, 1, 2, 2]);
     wait_render_all(&mut output.renderers, &None)?;
     clear_origins(&output.renderers[0], &mut origins);
     output.renderers[0].destroy_scene_texture(fallback.texture);

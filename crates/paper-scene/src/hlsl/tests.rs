@@ -1,4 +1,4 @@
-use super::{HlslPair, rewrite};
+use super::{HlslPair, bundled_dxc, rewrite};
 use crate::shader::{Stage, translate_with, unify_uniforms, varying_map};
 use std::collections::BTreeMap;
 
@@ -45,6 +45,18 @@ fn rewrite_follows_the_engine_structs_and_prefixes() {
     assert!(f.contains("texSample2D(g_Texture0, IN.v_TexCoord)"));
     assert!(f.contains("OUT.gl_FragColor = albedo * g_Strength + IN.v_Extra;"));
     assert!(!f.contains("uniform "));
+}
+
+#[test]
+fn finds_packaged_dxc() {
+    let root = tempfile::tempdir().unwrap();
+    let bin = root.path().join("usr/bin");
+    let private = root.path().join("usr/lib/skwd-paper");
+    std::fs::create_dir_all(&bin).unwrap();
+    assert_eq!(bundled_dxc(&bin), None);
+    std::fs::create_dir_all(&private).unwrap();
+    std::fs::write(private.join("libdxcompiler.so"), b"").unwrap();
+    assert_eq!(bundled_dxc(&bin), Some(bin.join("../lib/skwd-paper/libdxcompiler.so")));
 }
 
 #[test]
@@ -105,6 +117,10 @@ fn uniform_arrays_keep_a_single_dimension_in_the_cbuffer() {
 
 #[test]
 fn packed_audio_spectrum_indices_compile_with_scalar_uniform_layout() {
+    if !super::available() {
+        eprintln!("dxc unavailable, skipping");
+        return;
+    }
     let vert = "attribute vec3 a_Position;\nvoid main(){ gl_Position=vec4(a_Position,1.0); }\n";
     for count in [16, 32, 64] {
         for side in ["Left", "Right"] {

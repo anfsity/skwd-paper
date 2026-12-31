@@ -36,10 +36,10 @@ fn alpha_track_bounds() {
     bytes.extend(0_u32.to_le_bytes());
     bytes.extend(8_u32.to_le_bytes());
     bytes.extend([0.25_f32, 0.5].into_iter().flat_map(f32::to_le_bytes));
-    assert_eq!(clip(&bytes, &mut 0, 1, &[0]).unwrap().tracks, [Some(vec![0.25, 0.5])]);
-    assert_eq!(clip(&bytes, &mut 0, 1, &[1]).unwrap().tracks, [None]);
-    assert_eq!(clip(&bytes, &mut 0, 1, &[3]).unwrap().tracks, [Some(vec![0.25, 0.5])]);
-    assert!(clip(&bytes, &mut 0, 2, &[0]).is_err());
+    assert_eq!(clip(&bytes, &mut 0, 2, &[0]).unwrap().tracks, [Some(vec![0.25, 0.5])]);
+    assert_eq!(clip(&bytes, &mut 0, 2, &[1]).unwrap().tracks, [None]);
+    assert_eq!(clip(&bytes, &mut 0, 2, &[3]).unwrap().tracks, [Some(vec![0.25, 0.5])]);
+    assert!(clip(&bytes, &mut 0, 3, &[0]).is_err());
     assert!(clip(&bytes[..bytes.len() - 1], &mut 0, 1, &[0]).is_err());
     bytes[9..13].copy_from_slice(&f32::NAN.to_le_bytes());
     assert!(clip(&bytes, &mut 0, 1, &[0]).is_err());

@@ -1,10 +1,10 @@
 use std::io;
 use std::path::Path;
 
-use paper_control::DrawingManifest;
+use paper_control::{Depth, DrawingManifest, PreparedMaps, SourceCheck, Widget, WidgetScene};
 use paper_geom::{FillMode, fill_crop_rect, fit_scaled_size};
 
-const OUTLINE_CHANNEL: usize = 1;
+use crate::place::Place;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Frame {
@@ -29,12 +29,25 @@ impl Outline {
     }
 
     pub fn load(manifest: &Path, source: &Path) -> io::Result<Self> {
-        let (_, texture, _) = DrawingManifest::open(manifest, source)?;
-        let texture = image::open(&texture).map_err(io::Error::other)?.into_rgb8();
-        let (width, height) = texture.dimensions();
-        let mask = texture.pixels().map(|pixel| pixel[OUTLINE_CHANNEL]).collect();
-        Self::new(width as usize, height as usize, mask)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "empty outline texture"))
+        let (_, maps) = DrawingManifest::open(manifest, source, SourceCheck::Content)?;
+        let matte =
+            PreparedMaps::open(&maps).and_then(|maps| maps.matte()).map_err(io::Error::other)?;
+        let [width, height] = matte.size;
+        Self::new(width as usize, height as usize, matte.data)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "empty outline matte"))
+    }
+
+    pub fn of(scene: &WidgetScene, source: &Path) -> Option<Self> {
+        let manifest =
+            scene.outlines.iter().find(|manifest| DrawingManifest::describes(manifest, source))?;
+        Self::load(manifest, source).ok()
+    }
+
+    pub fn behind(&self, widget: &Widget, frame: Frame, place: &Place) -> Option<Vec<u8>> {
+        if widget.depth != Depth::Behind || frame.mode == FillMode::Span {
+            return None;
+        }
+        self.crop(frame, place.origin, place.size)
     }
 
     pub fn crop(&self, frame: Frame, origin: [u32; 2], size: [usize; 2]) -> Option<Vec<u8>> {

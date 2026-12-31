@@ -1,11 +1,10 @@
 use super::{
-    Assets, Face, HAlign, Package, Properties, Rendered, VAlign, Value, font_bytes, halign_of,
-    valign_of,
+    Assets, Face, HAlign, Package, Properties, Rendered, VAlign, Value, em_of, font_bytes,
+    halign_of, valign_of,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
 
-const POINT_SIZE_FIELD: &str = "pointsize";
 const H_ALIGN_FIELD: &str = "horizontalalign";
 const V_ALIGN_FIELD: &str = "verticalalign";
 const FONT_FIELD: &str = "font";
@@ -13,9 +12,8 @@ const BACKGROUND_COLOR_FIELD: &str = "backgroundcolor";
 const BACKGROUND_BRIGHTNESS_FIELD: &str = "backgroundbrightness";
 const OPAQUE_BACKGROUND_FIELD: &str = "opaquebackground";
 const PADDING_FIELD: &str = "padding";
+const MAX_PADDING: f32 = 512.0;
 const RGB_COMPONENTS: usize = 3;
-const DEFAULT_POINT_SIZE: f32 = 30.0;
-const MAX_POINT_SIZE: f32 = 1024.0;
 
 pub struct Backdrop {
     pub color: [f32; 3],
@@ -59,13 +57,9 @@ pub(super) fn padding_of(object: &Value) -> Option<[f32; 2]> {
             Value::Null => None,
         }
     }
-    object.get(PADDING_FIELD).map_or(Some([0.0; 2]), pair)
-}
-
-fn em_of(object: &Value, props: &Properties) -> f32 {
-    let pointsize = crate::model::number(object.get(POINT_SIZE_FIELD), props, DEFAULT_POINT_SIZE)
-        .clamp(1.0, MAX_POINT_SIZE);
-    super::em_from_points(pointsize)
+    object.get(PADDING_FIELD).map_or(Some([0.0; 2]), pair).map(|padding| {
+        padding.map(|edge| if edge.is_finite() { edge.min(MAX_PADDING) } else { edge })
+    })
 }
 
 enum PackageSource {
@@ -87,7 +81,8 @@ impl Source {
         Self { package, assets: assets.snapshot() }
     }
 
-    fn font(&self, name: &str) -> Option<Vec<u8>> {
+    fn font(&self, name: &str) -> Option<Arc<[u8]>> {
+        self.assets.fonts().release_unused();
         match &self.package {
             PackageSource::Path(path) => {
                 Package::open(path).ok().and_then(|pkg| font_bytes(&pkg, &self.assets, name))
@@ -137,7 +132,7 @@ impl ScriptText {
         let halign = halign_of(object.get(H_ALIGN_FIELD));
         let valign = valign_of(object.get(V_ALIGN_FIELD));
         let limits = super::TextLimits::of(object, props);
-        let raster = super::Raster::of(self.raster.mode, object);
+        let raster = super::Raster::of(self.raster.mode, object, props);
         if font_name == self.font_name
             && em == self.em
             && halign == self.halign
@@ -160,8 +155,8 @@ impl ScriptText {
         };
         if font_name != self.font_name {
             if let Some(font) = self.source.font(font_name) {
-                self.needs_render |= self.font.as_ref() != font;
-                self.font = font.into();
+                self.needs_render |= self.font != font;
+                self.font = font;
             }
             font_name.clone_into(&mut self.font_name);
         }
@@ -170,7 +165,7 @@ impl ScriptText {
             || self.valign != valign
             || self.limits != limits
             || self.raster != raster;
-        if self.em != em || !Arc::ptr_eq(&self.font, &previous.font) {
+        if self.em != em || self.font_name != previous.font_name {
             previous.face = self.face.get_mut().take();
         }
         self.em = em;
@@ -195,7 +190,7 @@ impl ScriptText {
     ) -> bool {
         self.rejected.as_ref().is_some_and(|(text, style, previous)| {
             previous.is_none_or(|previous| previous == revision)
-                && style.raster == super::Raster::of(self.raster.mode, object)
+                && style.raster == super::Raster::of(self.raster.mode, object, props)
                 && text.chars().eq(wanted.chars().take(super::MAX_TEXT_CHARS))
                 && style.font_name == object.get(FONT_FIELD).and_then(Value::as_str).unwrap_or("")
                 && style.em == em_of(object, props)
@@ -223,13 +218,17 @@ impl ScriptText {
         ));
     }
 
+    pub(crate) fn forget_face(&mut self) {
+        *self.face.get_mut() = None;
+    }
+
     pub fn accepted(&mut self, bounds: super::Bounds) {
         self.bounds = bounds;
         self.rejected = None;
     }
 
     pub fn restore(&mut self, style: Style) {
-        if self.em != style.em || !Arc::ptr_eq(&self.font, &style.font) {
+        if self.em != style.em || self.font_name != style.font_name {
             *self.face.get_mut() = style.face;
         }
         self.font = style.font;
@@ -251,35 +250,14 @@ impl ScriptText {
         let text = if text.trim().is_empty() { " " } else { &text };
         let mut cached = self.face.borrow_mut();
         if cached.as_ref().is_none_or(|(font, _)| !Arc::ptr_eq(font, &self.font)) {
-            *cached = Some((self.font.clone(), Face::parse(&self.font, self.em)?));
+            *cached = Some((self.font.clone(), Face::parse(self.font.clone(), self.em)?));
         }
         let (_, face) = cached.as_mut()?;
         face.load_fallbacks(&self.source.assets, text);
         let text = self.limits.apply(face, text)?;
-        if self.raster.mode == super::RasterMode::Direct {
-            let metrics = face.measure(&text)?;
-            let scale = super::direct_scale(&metrics);
-            if scale < 1.0 {
-                let mut fitted = Face::parse(&self.font, self.em * scale)?;
-                fitted.load_fallbacks(&self.source.assets, &text);
-                if !super::direct_fits(super::direct_extent(&fitted.measure(&text)?)) {
-                    return None;
-                }
-                let (_, texture) = fitted.rasterize_mode(&text, self.halign, self.raster)?;
-                return Some(Rendered {
-                    texture,
-                    offset: super::render_offset(&metrics, self.halign, self.valign, self.raster),
-                    bounds: face.bounds(&metrics, self.halign, self.valign),
-                    extent: Some(super::direct_extent(&metrics)),
-                    metrics,
-                    live: None,
-                });
-            }
-        }
-        let (metrics, texture) = face.rasterize_mode(&text, self.halign, self.raster)?;
-        let offset = super::render_offset(&metrics, self.halign, self.valign, self.raster);
-        let bounds = face.bounds(&metrics, self.halign, self.valign);
-        Some(Rendered { texture, metrics, offset, bounds, live: None, extent: None })
+        let placement =
+            super::Placement { halign: self.halign, valign: self.valign, raster: self.raster };
+        face.render_fitted(&self.font, &self.source.assets, &text, placement)
     }
 }
 
@@ -295,7 +273,7 @@ pub fn render(
     let font_name = object.get(FONT_FIELD).and_then(Value::as_str).unwrap_or("");
     let mut prepared = ScriptText {
         bounds: super::Bounds::default(),
-        font: font_bytes(pkg, assets, font_name)?.into(),
+        font: font_bytes(pkg, assets, font_name)?,
         face: std::cell::RefCell::new(None),
         font_name: font_name.to_owned(),
         source,
@@ -303,7 +281,7 @@ pub fn render(
         halign: halign_of(object.get(H_ALIGN_FIELD)),
         valign: valign_of(object.get(V_ALIGN_FIELD)),
         limits: super::TextLimits::of(object, props),
-        raster: super::Raster::of(mode, object),
+        raster: super::Raster::of(mode, object, props),
         shown: text.clone(),
         needs_render: false,
         rejected: None,
@@ -335,7 +313,7 @@ mod tests {
         ] {
             std::fs::write(directory.path().join(name), bytes).unwrap();
         }
-        let assets = Assets::discover(directory.path().to_str());
+        let assets = Assets::discover(directory.path().to_str(), None);
         (directory, assets)
     }
 
@@ -369,7 +347,11 @@ mod tests {
             halign: HAlign::Center,
             valign: VAlign::Center,
             limits: super::super::TextLimits { width: None, rows: None },
-            raster: super::super::Raster::of(super::super::RasterMode::Direct, &Value::Null),
+            raster: super::super::Raster::of(
+                super::super::RasterMode::Direct,
+                &Value::Null,
+                &Properties::new(),
+            ),
             shown: "Same text".into(),
             needs_render: false,
             rejected: None,
@@ -377,18 +359,57 @@ mod tests {
     }
 
     #[test]
+    fn outline_restyles() {
+        let (_directory, assets) = test_assets();
+        let mut text = script_text(&assets, 30.0);
+        let props = Properties::new();
+        text.update_style(&json!({}), &props);
+        text.needs_render = false;
+        let outlined = json!({"outline":true,"outlinethickness":3,"outlinecolor":"1 0 0"});
+        assert!(text.update_style(&outlined, &props).is_some());
+        assert!(text.needs_render);
+        assert!(text.update_style(&outlined, &props).is_none());
+        let recoloured = json!({"outline":true,"outlinethickness":3,"outlinecolor":"0 1 0"});
+        assert!(text.update_style(&recoloured, &props).is_some());
+    }
+
+    #[test]
     fn oversized_text_scales() {
         let (_directory, assets) = test_assets();
         let text = script_text(&assets, 1500.0);
-        let face = Face::parse(&text.font, text.em).unwrap();
+        let face = Face::parse(text.font.clone(), text.em).unwrap();
         let full = face.measure("Huge headline").unwrap();
         let rendered = text.render("Huge headline").unwrap();
         let texture = &rendered.texture;
         assert!(texture.pixels.bytes() <= super::super::MAX_RASTER_BYTES);
         assert!(texture.width.max(texture.height) <= super::super::MAX_TEXT_EDGE);
         assert!(texture.width as f32 * 2.0 < full.width);
-        assert_eq!(rendered.layout().0, super::super::direct_extent(&full));
+        assert_eq!(rendered.layout().0, super::super::direct_extent(&full, 1.0));
         assert_eq!(rendered.bounds, face.bounds(&full, HAlign::Center, VAlign::Center));
+    }
+
+    #[test]
+    fn effect_text_scales() {
+        let (_directory, assets) = test_assets();
+        for (points, padding, shown) in
+            [(240.0, 500.0, "12:34"), (199.53, 32.0, "1\n5\n\nN\nO\nV\n\n2\n0\n2\n3")]
+        {
+            let mut text = script_text(&assets, points);
+            text.raster = super::super::Raster::of(
+                super::super::RasterMode::Effect,
+                &json!({ "padding": padding }),
+                &Properties::new(),
+            );
+            let face = Face::parse(text.font.clone(), text.em).unwrap();
+            let full = face.measure(shown).unwrap();
+            let rendered = text.render(shown).unwrap();
+            let texture = &rendered.texture;
+            assert!(texture.pixels.bytes() <= super::super::MAX_RASTER_BYTES);
+            assert!(texture.width.max(texture.height) <= super::super::MAX_TEXT_EDGE);
+            assert!(texture.pixels.levels[0].data.chunks_exact(4).any(|pixel| pixel[3] > 0));
+            let lines = face.font.line_metrics().height * full.lines.max(1) as f32;
+            assert_eq!(rendered.layout().0, [full.width + padding * 2.0, lines + padding * 2.0]);
+        }
     }
 
     #[test]
@@ -418,6 +439,33 @@ mod tests {
     }
 
     #[test]
+    fn shares_font_bytes() {
+        let (_directory, assets) = test_assets();
+        let latin = include_bytes!("../fixtures/fonts/latin.ttf").as_slice();
+        let files = [("fonts/first.ttf", latin), ("fonts/copy.ttf", latin)];
+        let pkg = Package::parse(crate::tests::build_pkg(&files)).unwrap();
+        let source = Arc::new(Source::new(&pkg, &assets));
+        let fonts = ["fonts/first.ttf", "fonts/first.ttf", "fonts/copy.ttf", "", ""].map(|font| {
+            render(
+                &pkg,
+                &assets,
+                &json!({"text":"A","font":font}),
+                &Properties::new(),
+                source.clone(),
+                super::super::RasterMode::Direct,
+            )
+            .unwrap()
+            .1
+        });
+        let mut allocations = std::collections::HashSet::new();
+        for text in &fonts {
+            allocations.insert(text.font.as_ptr());
+            allocations.insert(text.face.borrow().as_ref().unwrap().1.font.face().data.as_ptr());
+        }
+        assert_eq!(allocations.len(), 1);
+    }
+
+    #[test]
     fn font_switch_rerenders() {
         let (_directory, assets) = test_assets();
         let noto = assets.read_bytes("fonts/NotoSans-Regular.ttf").unwrap();
@@ -437,7 +485,11 @@ mod tests {
             halign: HAlign::Center,
             valign: VAlign::Center,
             limits: super::super::TextLimits { width: None, rows: None },
-            raster: super::super::Raster::of(super::super::RasterMode::Direct, &Value::Null),
+            raster: super::super::Raster::of(
+                super::super::RasterMode::Direct,
+                &Value::Null,
+                &Properties::new(),
+            ),
             shown: "WWW iii 123".into(),
             needs_render: false,
             rejected: None,
@@ -451,6 +503,55 @@ mod tests {
         assert_eq!(text.font.as_ref(), mono);
         let after = text.render(&text.shown).unwrap();
         assert_ne!(before.metrics.width, after.metrics.width);
+    }
+
+    #[test]
+    fn switches_release_fonts() {
+        let (_directory, assets) = test_assets();
+        let mut text = script_text(&assets, 30.0);
+        let switch = |text: &mut ScriptText, name: &str| {
+            let style = json!({"font":format!("fonts/{name}.ttf")});
+            drop(text.update_style(&style, &Properties::new()));
+        };
+        switch(&mut text, "RobotoMono-Regular");
+        let mono = Arc::downgrade(&text.font);
+        switch(&mut text, "TwemojiMozilla");
+        switch(&mut text, "NotoSans-Regular");
+        assert!(mono.upgrade().is_none());
+    }
+
+    #[test]
+    fn switch_resets_face() {
+        let (_directory, assets) = test_assets();
+        let latin = include_bytes!("../fixtures/fonts/latin.ttf").as_slice();
+        let files = [("fonts/first.ttf", latin), ("fonts/copy.ttf", latin)];
+        let pkg = Package::parse(crate::tests::build_pkg(&files)).unwrap();
+        let source = Arc::new(Source::new(&pkg, &assets));
+        let object = json!({"text":"A","font":"fonts/first.ttf"});
+        let props = Properties::new();
+        let mode = super::super::RasterMode::Direct;
+        let (_, mut text) = render(&pkg, &assets, &object, &props, source, mode).unwrap();
+        let style = text.update_style(&json!({"font":"fonts/copy.ttf"}), &props).unwrap();
+        assert!(text.face.borrow().is_none());
+        assert!(!text.needs_render);
+        text.restore(style);
+        assert!(text.face.borrow().is_some());
+    }
+
+    #[test]
+    fn duplicate_fonts_render_fresh() {
+        let (_directory, assets) = test_assets();
+        let script = "export function update(value){return value;}";
+        let object = |id: u32| json!({"id":id,"text":{"value":"A","script":script}});
+        let scene = json!({"objects":[object(1), object(2)]}).to_string();
+        let files = [("scene.json", scene.as_bytes())];
+        let pkg = Package::parse(crate::tests::build_pkg(&files)).unwrap();
+        let model = crate::model::load_with(&pkg, &assets).unwrap();
+        let [first, second] = &model.layers[..] else { panic!("two layers") };
+        let cached = |layer: &crate::model::Layer| {
+            layer.script_text.as_ref().unwrap().face.borrow().is_some()
+        };
+        assert!(cached(first) && !cached(second));
     }
 
     #[test]
@@ -479,7 +580,7 @@ mod tests {
     fn restore_keeps_face() {
         let path = std::env::var_os("SKWD_DYNAMIC_TEXT_PACKAGE").expect("pinned text package");
         let package = Package::open(std::path::Path::new(&path)).unwrap();
-        let assets = Assets::discover(Some("/nonexistent"));
+        let assets = Assets::new(None);
         let source = Arc::new(Source::new(&package, &assets));
         let mut object = serde_json::json!({"text":"A","font":"fonts/Probe.ttf","pointsize":8});
         let (_, mut text) = super::render(
@@ -492,15 +593,16 @@ mod tests {
         )
         .unwrap();
         assert!(text.face.borrow().is_some());
-        object["pointsize"] = serde_json::json!(1024);
+        object["pointsize"] = serde_json::json!(256);
+        let wide = "\u{FDFD}";
         let prior = text.update_style(&object, &Properties::new()).unwrap();
         assert!(prior.face.is_some());
-        assert!(text.render(&"W".repeat(4096)).is_none());
-        text.reject(&"W".repeat(4096), None);
+        assert!(text.render(wide).is_none());
+        text.reject(wide, None);
         text.restore(prior);
         assert!(text.face.borrow().is_some());
-        assert!(text.rejected(&"W".repeat(4096), &object, &Properties::new(), 0));
-        assert!(text.rejected(&"W".repeat(4096), &object, &Properties::new(), 1));
+        assert!(text.rejected(wide, &object, &Properties::new(), 0));
+        assert!(text.rejected(wide, &object, &Properties::new(), 1));
         assert!(text.render("A").is_some());
     }
 }

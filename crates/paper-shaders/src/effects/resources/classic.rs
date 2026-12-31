@@ -41,7 +41,6 @@ uniform sampler2D u_tex_old;
 uniform sampler2D u_tex_new;
 uniform float u_progress;
 const float ratio = 1.7777;
-const vec4 bgcolor = vec4(0.0, 0.0, 0.0, 1.0);
 
 vec2 ratio2 = vec2(1.0, 1.0 / ratio);
 float s = pow(2.0 * abs(u_progress - 0.5), 3.0);
@@ -50,7 +49,7 @@ vec4 transition(vec2 p) {
   float dist = length((vec2(p) - 0.5) * ratio2);
   return mix(
     u_progress < 0.5 ? texture(u_tex_old, p) : texture(u_tex_new, p), // branching is ok here as we statically depend on u_progress uniform (branching won't change over pixels)
-    bgcolor,
+    vec4(SLOT_BACKDROP, 1.0),
     step(s, dist)
   );
 }
@@ -132,7 +131,7 @@ vec4 transition (vec2 uv) {
   vec4 col = mix(texture(u_tex_new, f), texture(u_tex_old, f), mixer);
   
   float border = step(0., f.x) * step(0., (1. - f.x)) * step(0., f.y) * step(0., 1. - f.y);
-  col *= border;
+  col = vec4(mix(SLOT_BACKDROP, col.rgb, border), mix(1.0, col.a, border));
   
   return col;
 }
@@ -274,10 +273,10 @@ vec4 transition(vec2 uv) {
     float currentProg = u_progress / pause;
     float a = 1.0;
     if (getDelta(uv) < dividerWidth) { a = 1.0 - currentProg; }
-    return mix(vec4(0.0, 0.0, 0.0, 1.0), texture(u_tex_old, uv), a);
+    return mix(vec4(SLOT_BACKDROP, 1.0), texture(u_tex_old, uv), a);
   } else if (u_progress < 1.0 - pause) {
     if (getDelta(uv) < dividerWidth) {
-      return vec4(0.0, 0.0, 0.0, 1.0);
+      return vec4(SLOT_BACKDROP, 1.0);
     }
     float currentProg = (u_progress - pause) / (1.0 - pause * 2.0);
     vec2 rectanglePos = floor(vec2(size) * uv);
@@ -291,12 +290,12 @@ vec4 transition(vec2 uv) {
     vec4 a = texture(u_tex_old, p);
     vec4 b = texture(u_tex_new, p);
     float s = step(abs(float(size.x) * (uv.x - delta) - 0.5), abs(cp - 0.5));
-    return vec4(mix(b, a, step(cp, 0.5)).rgb * s, 1.0);
+    return vec4(mix(SLOT_BACKDROP, mix(b, a, step(cp, 0.5)).rgb, s), 1.0);
   } else {
     float currentProg = (u_progress - 1.0 + pause) / pause;
     float a = 1.0;
     if (getDelta(uv) < dividerWidth) { a = currentProg; }
-    return mix(vec4(0.0, 0.0, 0.0, 1.0), texture(u_tex_new, uv), a);
+    return mix(vec4(SLOT_BACKDROP, 1.0), texture(u_tex_new, uv), a);
   }
 }
 void main() {
@@ -358,12 +357,11 @@ out vec4 frag;
 uniform sampler2D u_tex_old;
 uniform sampler2D u_tex_new;
 uniform float u_progress;
-const vec3 color = vec3(0.0);
 const float colorPhase = 0.4; // if 0.0, there is no black phase, if 0.9, the black phase is very important
 vec4 transition (vec2 uv) {
   return mix(
-    mix(vec4(color, 1.0), texture(u_tex_old, uv), smoothstep(1.0-colorPhase, 0.0, u_progress)),
-    mix(vec4(color, 1.0), texture(u_tex_new, uv), smoothstep(    colorPhase, 1.0, u_progress)),
+    mix(vec4(SLOT_COLOUR, 1.0), texture(u_tex_old, uv), smoothstep(1.0-colorPhase, 0.0, u_progress)),
+    mix(vec4(SLOT_COLOUR, 1.0), texture(u_tex_new, uv), smoothstep(    colorPhase, 1.0, u_progress)),
     u_progress);
 }
 void main() {

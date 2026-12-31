@@ -130,6 +130,7 @@ mod gpu {
                     values: BTreeMap::new(),
                     target: None,
                     binds: Vec::new(),
+                    writes_alpha: false,
                 };
                 let bone = pass
                     .vertex

@@ -68,7 +68,7 @@ fn loose_assets_track_content() -> Result<()> {
     std::fs::create_dir(&shaders)?;
     let path = shaders.join("probe.vert");
     std::fs::write(&path, b"first shader")?;
-    let assets = crate::effects::Assets::discover(directory.path().to_str());
+    let assets = crate::effects::Assets::discover(directory.path().to_str(), None);
     let capture = Capture::start()?;
     assert_eq!(assets.read("shaders/probe.vert").unwrap(), "first shader");
     let initial = capture.finish()?;

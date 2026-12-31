@@ -1,4 +1,14 @@
-use super::StartupReadiness;
+use super::{Signal, StartupReadiness};
+use paper_control::StillCommand;
+use std::collections::VecDeque;
+use std::sync::Mutex;
+
+fn mapped(readiness: &mut StartupReadiness) {
+    readiness.finish_enumeration([(3, false)].into_iter());
+    readiness.committed(3);
+    assert!(readiness.begin_sync().unwrap());
+    assert!(!readiness.complete_sync());
+}
 
 #[test]
 fn waits_for_every_initial_output_before_requesting_sync() {
@@ -136,4 +146,107 @@ fn post_ready_removal_and_hotplug_do_not_restart_readiness_or_fail() {
     readiness.removed(7);
     assert!(!readiness.begin_sync().unwrap());
     assert!(!readiness.complete_sync());
+}
+
+#[test]
+fn swap_signals_again() {
+    let mut readiness = StartupReadiness::default();
+    readiness.finish_enumeration([(3, true)].into_iter());
+    assert!(readiness.begin_sync().unwrap());
+    assert!(readiness.complete_sync());
+    readiness.arm([3, 7].into_iter());
+    readiness.committed(3);
+    assert!(!readiness.all_committed());
+    assert!(!readiness.begin_sync().unwrap());
+    readiness.committed(7);
+    assert!(readiness.all_committed());
+    assert!(readiness.begin_sync().unwrap());
+    assert!(readiness.complete_sync());
+}
+
+#[test]
+fn cancelled_swap_stays_quiet() {
+    let mut readiness = StartupReadiness::default();
+    readiness.arm([3].into_iter());
+    assert!(!readiness.begin_sync().unwrap());
+    readiness.cancel();
+    readiness.committed(3);
+    assert!(!readiness.all_committed());
+    assert!(!readiness.begin_sync().unwrap());
+    assert!(!readiness.complete_sync());
+}
+
+#[test]
+fn arm_drops_pending_sync() {
+    let mut readiness = StartupReadiness::default();
+    readiness.finish_enumeration([(3, true)].into_iter());
+    assert!(readiness.begin_sync().unwrap());
+    readiness.arm([3].into_iter());
+    assert!(!readiness.complete_sync());
+    assert!(!readiness.signaled);
+}
+
+#[test]
+fn deferred_maps_before_ready() {
+    let mut readiness = StartupReadiness::deferred();
+    let mut signals = Vec::new();
+    mapped(&mut readiness);
+    let decoded = readiness.finish_mapping(|signal| signals.push(signal), || Ok(7)).unwrap();
+    assert_eq!(decoded, Some(7));
+    assert_eq!(signals, [Signal::Mapped]);
+    let again = readiness.finish_mapping(|signal| signals.push(signal), || Ok(8)).unwrap();
+    assert_eq!(again, None);
+    assert_eq!(signals, [Signal::Mapped]);
+    readiness.arm([3].into_iter());
+    readiness.committed(3);
+    assert!(readiness.begin_sync().unwrap());
+    assert!(readiness.complete_sync());
+}
+
+#[test]
+fn mapping_waits_for_sync() {
+    let mut readiness = StartupReadiness::deferred();
+    readiness.finish_enumeration([(3, true)].into_iter());
+    let decoded = readiness
+        .finish_mapping(
+            |_| panic!("early signal"),
+            || -> anyhow::Result<()> { panic!("early decode") },
+        )
+        .unwrap();
+    assert_eq!(decoded, None);
+    assert!(readiness.begin_sync().unwrap());
+    assert!(!readiness.complete_sync());
+    assert!(!readiness.begin_sync().unwrap());
+}
+
+#[test]
+fn decode_failure_after_mapped() {
+    let mut readiness = StartupReadiness::deferred();
+    let mut signals = Vec::new();
+    mapped(&mut readiness);
+    let failed = readiness
+        .finish_mapping(
+            |signal| signals.push(signal),
+            || -> anyhow::Result<()> { anyhow::bail!("bad png") },
+        )
+        .unwrap_err();
+    assert_eq!(failed.to_string(), "bad png");
+    assert_eq!(signals, [Signal::Mapped, Signal::Failed("bad png".into())]);
+    assert_eq!(readiness.finish_mapping(|signal| signals.push(signal), || Ok(())).unwrap(), None);
+    assert_eq!(signals.len(), 2);
+    assert!(readiness.is_deferred());
+}
+
+#[test]
+fn commands_wait_for_decode() {
+    let mut readiness = StartupReadiness::deferred();
+    let pending =
+        Mutex::new(VecDeque::from([StillCommand::reveal(), StillCommand::new("/w/b.png")]));
+    assert!(readiness.take_commands(&pending).is_empty());
+    mapped(&mut readiness);
+    assert!(readiness.take_commands(&pending).is_empty());
+    readiness.finish_mapping(|_| {}, || Ok(())).unwrap();
+    let commands = readiness.take_commands(&pending);
+    assert_eq!(commands, [StillCommand::reveal(), StillCommand::new("/w/b.png")]);
+    assert!(pending.lock().unwrap().is_empty());
 }

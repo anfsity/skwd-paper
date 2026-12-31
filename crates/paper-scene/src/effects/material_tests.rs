@@ -1,4 +1,5 @@
 use super::*;
+use crate::model::Properties;
 use crate::tests::{build_pkg, build_tex};
 use serde_json::json;
 
@@ -21,9 +22,8 @@ fn package(passes: &Value) -> Package {
 
 #[test]
 fn history_base_input() {
-    let package =
-        package(&json!([{"shader":"custom","textures":["_rt_MipMappedFrameBuffer","b"]}]));
-    let model = crate::model::load_with(&package, &Assets::discover(Some("/nonexistent"))).unwrap();
+    let package = package(&json!([{"shader":"mix","textures":["_rt_MipMappedFrameBuffer","b"]}]));
+    let model = crate::model::load_with(&package, &Assets::new(None)).unwrap();
     assert!(model.skipped.is_empty(), "{:?}", model.skipped);
     let layer = &model.layers[0];
     assert_eq!(layer.size, (32.0, 32.0));
@@ -39,7 +39,7 @@ fn first_base_pass_only() {
         {"shader":"custom","textures":["a","b"],"constantshadervalues":{"Tint":"0.25 0.5 0.75"}},
         {"shader":"mix","textures":["a","a"],"blending":"additive"}
     ]));
-    let assets = Assets::discover(Some("/nonexistent"));
+    let assets = Assets::new(None);
     let model = crate::model::load_with(&package, &assets).unwrap();
     assert!(model.skipped.is_empty(), "{:?}", model.skipped);
     let material = model.layers[0].material.as_ref().unwrap();
@@ -58,7 +58,7 @@ fn first_base_pass_only() {
 #[test]
 fn two_sampler_base() {
     let package = package(&json!([{"shader":"mix","textures":["a","b"]}]));
-    let model = crate::model::load_with(&package, &Assets::discover(Some("/nonexistent"))).unwrap();
+    let model = crate::model::load_with(&package, &Assets::new(None)).unwrap();
     assert!(model.skipped.is_empty(), "{:?}", model.skipped);
     let layer = &model.layers[0];
     let pass = &layer.material.as_ref().unwrap().pass;
@@ -75,7 +75,7 @@ fn ignores_missing_second_pass() {
         {"shader":"custom","textures":["a","b"]},
         {"shader":"missing","textures":["a","b"]}
     ]));
-    let model = crate::model::load_with(&package, &Assets::discover(Some("/nonexistent"))).unwrap();
+    let model = crate::model::load_with(&package, &Assets::new(None)).unwrap();
     assert!(model.skipped.is_empty(), "{:?}", model.skipped);
     assert_eq!(model.layers[0].material.as_ref().unwrap().pass.name, "custom");
 }
@@ -86,7 +86,7 @@ fn ignores_second_source() {
         {"shader":"custom","textures":["a","b"]},
         {"shader":"mix","textures":["b","a"]}
     ]));
-    let model = crate::model::load_with(&package, &Assets::discover(Some("/nonexistent"))).unwrap();
+    let model = crate::model::load_with(&package, &Assets::new(None)).unwrap();
     assert!(model.skipped.is_empty(), "{:?}", model.skipped);
     assert_eq!(model.layers[0].texture_name.as_deref(), Some("a"));
 }
@@ -99,7 +99,7 @@ fn ignores_extra_passes() {
         null,
         "malformed"
     ]));
-    let model = crate::model::load_with(&package, &Assets::discover(Some("/nonexistent"))).unwrap();
+    let model = crate::model::load_with(&package, &Assets::new(None)).unwrap();
     assert!(model.skipped.is_empty(), "{:?}", model.skipped);
     assert_eq!(model.layers[0].material.as_ref().unwrap().pass.name, "custom");
 }
@@ -107,7 +107,7 @@ fn ignores_extra_passes() {
 #[test]
 fn mesh_material_textures() {
     let package = package(&json!([{"shader":"custom","textures":["a","b"]}]));
-    let assets = Assets::discover(Some("/nonexistent"));
+    let assets = Assets::new(None);
     let material = load_mesh(&package, &assets, "materials/image.json", None).unwrap();
     assert!(material.pass.textures[0].is_some());
     assert!(material.pass.textures[1].is_some());
@@ -116,7 +116,7 @@ fn mesh_material_textures() {
 
 #[test]
 fn inactive_scene_bind() {
-    let assets = Assets::discover(Some("/nonexistent"));
+    let assets = Assets::new(None);
     for binding in ["_rt_Reflection", "_rt_MipMappedFrameBuffer"] {
         let inactive = package(&json!([{
             "shader":"custom",
@@ -140,7 +140,7 @@ fn inactive_scene_bind() {
     let pass = &model.layers[0].material.as_ref().unwrap().pass;
     assert!(pass.binds.is_empty());
     let fallback = pass.textures[1].as_ref().unwrap();
-    assert_eq!(fallback.pixels, crate::model::error_texture().pixels);
+    assert_eq!(fallback.pixels, crate::model::fallback_texture().pixels);
 }
 
 #[test]
@@ -151,7 +151,7 @@ fn ordinary_base_fastpath() {
         json!({"shader":"genericimage2","textures":["a"],"combos":{"VERSION":2},"blending":"translucent"}),
     ] {
         let package = package(&json!([pass]));
-        let assets = Assets::discover(Some("/nonexistent"));
+        let assets = Assets::new(None);
         let model = crate::model::load_with(&package, &assets).unwrap();
         assert!(model.skipped.is_empty(), "{:?}", model.skipped);
         assert!(model.layers[0].material.is_none());
@@ -161,7 +161,7 @@ fn ordinary_base_fastpath() {
 #[test]
 #[ignore = "requires Wallpaper Engine assets"]
 fn image_shaders_authored() {
-    let assets = Assets::discover(Some("/nonexistent"));
+    let assets = Assets::new(None);
     for pass in [
         json!({"shader":"genericimage3","textures":["a"],"combos":{"VERSION":2}}),
         json!({"shader":"genericimage4","textures":["a"],"combos":{"LIGHTING":0,"REFLECTION":0}}),
@@ -175,7 +175,7 @@ fn image_shaders_authored() {
 
 #[test]
 fn image_depth_state() {
-    let assets = Assets::discover(Some("/nonexistent"));
+    let assets = Assets::new(None);
     for (test, write, cull) in [(true, true, true), (true, false, true), (false, true, false)] {
         let pass = json!({
             "shader":"custom",
@@ -206,7 +206,7 @@ fn image_state_fastpath() {
     std::fs::create_dir(&shaders).unwrap();
     std::fs::write(shaders.join("genericimage2.vert"), b"uniform mat4 g_ModelViewProjectionMatrix;\nattribute vec3 a_Position;\nvoid main() { gl_Position = mul(vec4(a_Position,1.0),g_ModelViewProjectionMatrix); }\n").unwrap();
     std::fs::write(shaders.join("genericimage2.frag"), b"uniform sampler2D g_Texture0;\nvoid main() { gl_FragColor=texture2D(g_Texture0,vec2(0.5)); }\n").unwrap();
-    let assets = Assets::discover(directory.path().to_str());
+    let assets = Assets::discover(directory.path().to_str(), None);
     let canonical = std::fs::canonicalize(directory.path()).unwrap();
     assert_eq!(assets.root.as_deref(), Some(canonical.as_path()));
     for (test, write, cull) in [
@@ -237,14 +237,14 @@ fn ignores_second_state() {
         {"shader":"custom","textures":["a","b"],"depthtest":"enabled"},
         {"shader":"mix","textures":["a","b"],"depthtest":"disabled"}
     ]));
-    let model = crate::model::load_with(&package, &Assets::discover(Some("/nonexistent"))).unwrap();
+    let model = crate::model::load_with(&package, &Assets::new(None)).unwrap();
     assert!(model.skipped.is_empty(), "{:?}", model.skipped);
     assert!(model.layers[0].material.as_ref().unwrap().state.test == DepthMode::Enabled);
 }
 
 #[test]
 fn unknown_image_state() {
-    let assets = Assets::discover(Some("/nonexistent"));
+    let assets = Assets::new(None);
     for (field, value) in [
         (DEPTH_STATES[0], json!("reversed")),
         (DEPTH_STATES[1], json!(true)),
@@ -266,7 +266,7 @@ fn implicit_shader_limits() {
         json!({"textures":["a"],"usershadervalues":{"g_Tint":{"user":"color"}}}),
     ] {
         let package = package(&json!([pass]));
-        let assets = Assets::discover(Some("/nonexistent"));
+        let assets = Assets::new(None);
         let model = crate::model::load_with(&package, &assets).unwrap();
         assert!(model.layers.is_empty());
         assert!(model.skipped[0].contains("shader unavailable"));
@@ -277,7 +277,7 @@ fn implicit_shader_limits() {
 fn base_shader_failure() {
     for shader in [json!("missing"), json!({"user":"undeclared"}), json!(false), Value::Null] {
         let package = package(&json!([{"shader":shader,"textures":["a"]}]));
-        let assets = Assets::discover(Some("/nonexistent"));
+        let assets = Assets::new(None);
         let model = crate::model::load_with(&package, &assets).unwrap();
         assert!(model.layers.is_empty());
         assert!(model.skipped[0].contains("shader unavailable"));
@@ -287,11 +287,11 @@ fn base_shader_failure() {
 #[test]
 fn sampler_zero_only() {
     let package = package(&json!([{"shader":"custom","textures":[null,"a"]},{"textures":["a"]}]));
-    let assets = Assets::discover(Some("/nonexistent"));
+    let assets = Assets::new(None);
     let model = crate::model::load_with(&package, &assets).unwrap();
     assert!(model.skipped.is_empty(), "{:?}", model.skipped);
     let layer = &model.layers[0];
-    assert_eq!((layer.texture_name.as_deref(), layer.texture.width), (None, 40));
+    assert_eq!((layer.texture_name.as_deref(), layer.texture.width), (None, 6));
 }
 
 #[test]
@@ -304,8 +304,7 @@ fn authored_blending() {
         ("screen", PassBlend::Screen),
     ] {
         let package = package(&json!([{"shader":"custom","textures":["a","b"],"blending":name}]));
-        let model =
-            crate::model::load_with(&package, &Assets::discover(Some("/nonexistent"))).unwrap();
+        let model = crate::model::load_with(&package, &Assets::new(None)).unwrap();
         let material = model.layers[0].material.as_ref().unwrap();
         assert_eq!(material.blend, expected);
         assert_eq!(material.pass.blend, expected);
@@ -326,7 +325,7 @@ fn base_keeps_padding() {
         ("shaders/custom.vert", b"attribute vec3 a_Position;\nuniform mat4 g_ModelViewProjectionMatrix;\nvoid main(){\ngl_Position=mul(vec4(a_Position,1.0),g_ModelViewProjectionMatrix);\n}\n"),
         ("shaders/custom.frag", b"uniform sampler2D g_Texture0;\nvoid main(){\ngl_FragColor=texSample2D(g_Texture0,vec2(0.5,0.5));\n}\n"),
     ])).unwrap();
-    let model = crate::model::load_with(&package, &Assets::discover(Some("/nonexistent"))).unwrap();
+    let model = crate::model::load_with(&package, &Assets::new(None)).unwrap();
     assert!(model.skipped.is_empty(), "{:?}", model.skipped);
     assert!(model.layers[0].material.is_some());
     assert!(!model.layers[0].effects.is_empty());
@@ -362,7 +361,7 @@ uniform sampler2D g_Texture3; // {"default":"b"}
 void main() { gl_FragColor=texSample2D(g_Texture0,vec2(0.5)); }
 "#;
     let package = optional_package(fragment, &json!({"shader":"custom","textures":["a"]}));
-    let assets = Assets::discover(Some("/nonexistent"));
+    let assets = Assets::new(None);
     let material = load_mesh(&package, &assets, "materials/image.json", None).unwrap();
     let samplers: Vec<_> =
         material.pass.fragment.samplers.iter().map(|sampler| sampler.index).collect();
@@ -385,7 +384,7 @@ void main() { gl_FragColor=texSample2D(g_Texture0,vec2(0.5));
 #endif
 }
 "#;
-    let assets = Assets::discover(Some("/nonexistent"));
+    let assets = Assets::new(None);
     let missing = optional_package(
         fragment,
         &json!({"shader":"custom","combos":{"NORMALMAP":1},"textures":["a"]}),
@@ -404,7 +403,7 @@ fn unset_albedo_defaults() {
     let fragment = br#"uniform sampler2D g_Texture0; // {"default":"blank"}
 void main() { gl_FragColor=texSample2D(g_Texture0,vec2(0.5)); }
 "#;
-    let assets = Assets::discover(Some("/nonexistent"));
+    let assets = Assets::new(None);
     for textures in [json!([null]), json!([]), json!([""]), json!(["models/absent"])] {
         let package =
             optional_package(fragment, &json!({"shader":"custom","textures":textures.clone()}));
@@ -423,7 +422,7 @@ void main() { gl_FragColor=texSample2D(g_Texture0,vec2(0.5))*texSample2D(g_Textu
 "#;
     let package =
         optional_package(fragment, &json!({"shader":"custom","textures":["a","models/absent"]}));
-    let assets = Assets::discover(Some("/nonexistent"));
+    let assets = Assets::new(None);
     let material = load_mesh(&package, &assets, "materials/image.json", None).unwrap();
     let slot = material.pass.textures[1].as_ref().unwrap();
     assert!(slot.pixels.levels[0].data.iter().all(|&byte| byte == 0));
@@ -441,7 +440,7 @@ void main() { gl_FragColor=texSample2D(g_Texture0,vec2(0.5));
 "#;
     let package =
         optional_package(fragment, &json!({"shader":"custom","textures":["a","models/absent"]}));
-    let assets = Assets::discover(Some("/nonexistent"));
+    let assets = Assets::new(None);
     let material = load_mesh(&package, &assets, "materials/image.json", None).unwrap();
     assert!(material.pass.fragment.samplers.iter().all(|sampler| sampler.index != 1));
 }
@@ -453,7 +452,7 @@ uniform sampler2D g_Texture1; // {"combo":"NORMALMAP"}
 void main() { gl_FragColor=texSample2D(g_Texture1,vec2(0.5)); }
 "#;
     let package = optional_package(fragment, &json!({"shader":"custom","textures":["a"]}));
-    let assets = Assets::discover(Some("/nonexistent"));
+    let assets = Assets::new(None);
     assert_eq!(
         load_mesh(&package, &assets, "materials/image.json", None).err().as_deref(),
         Some("mesh material materials/image.json sampler texture missing")
@@ -471,7 +470,7 @@ void main() { gl_FragColor=texSample2D(g_Texture0,vec2(0.5)); }
 #endif
 "#;
     let package = optional_package(fragment, &json!({"shader":"custom","textures":["a"]}));
-    let assets = Assets::discover(Some("/nonexistent"));
+    let assets = Assets::new(None);
     assert_eq!(
         load_mesh(&package, &assets, "materials/image.json", None).err().as_deref(),
         Some("mesh material materials/image.json sampler texture missing")
@@ -493,7 +492,7 @@ fn framebuffer_base_routes_first() {
         ("shaders/sample.vert", b"uniform mat4 g_ModelViewProjectionMatrix;\nattribute vec3 a_Position;\nvoid main(){gl_Position=mul(vec4(a_Position,1.0),g_ModelViewProjectionMatrix);}"),
         ("shaders/sample.frag", b"uniform sampler2D g_Texture0;\nuniform vec4 g_Color4;\nvoid main(){gl_FragColor=texSample2D(g_Texture0,vec2(0.5,0.5))*g_Color4;}"),
     ])).unwrap();
-    let model = crate::model::load_with(&package, &Assets::discover(Some("/nonexistent"))).unwrap();
+    let model = crate::model::load_with(&package, &Assets::new(None)).unwrap();
     assert!(model.skipped.is_empty(), "{:?}", model.skipped);
     let layer = &model.layers[0];
     assert!(layer.material.is_none());
@@ -523,7 +522,7 @@ fn missing_sampler_is_strict() {
         ("shaders/sample.vert", b"uniform mat4 g_ModelViewProjectionMatrix;\nattribute vec3 a_Position;\nvoid main(){gl_Position=mul(vec4(a_Position,1.0),g_ModelViewProjectionMatrix);}"),
         ("shaders/sample.frag", b"uniform sampler2D g_Texture0;\nuniform sampler2D g_Texture1;\nvoid main(){gl_FragColor=texSample2D(g_Texture1,vec2(0.5,0.5));}"),
     ])).unwrap();
-    let model = crate::model::load_with(&package, &Assets::discover(Some("/nonexistent"))).unwrap();
+    let model = crate::model::load_with(&package, &Assets::new(None)).unwrap();
     assert!(model.layers.is_empty());
     assert!(model.skipped[0].contains("sampler texture missing"));
 }
@@ -535,7 +534,7 @@ fn missing_shader_is_strict() {
         ("models/overlay.json", br#"{"material":"materials/overlay.json"}"#),
         ("materials/overlay.json", br#"{"passes":[{"shader":"genericimage","textures":["_rt_FullFrameBuffer"],"blending":"normal"}]}"#),
     ])).unwrap();
-    let mut assets = Assets::discover(Some("/nonexistent"));
+    let mut assets = Assets::new(None);
     assets.root = None;
     let model = crate::model::load_with(&package, &assets).unwrap();
     assert!(model.layers.is_empty());
@@ -547,9 +546,29 @@ fn missing_shader_is_strict() {
 }
 
 #[test]
+fn engine_shader_needs_assets() {
+    let package = Package::parse(build_pkg(&[
+        ("scene.json", br#"{"objects":[{"id":1,"name":"bg","image":"models/bg.json","size":"8 8"}]}"#),
+        ("models/bg.json", br#"{"material":"materials/bg.json"}"#),
+        ("materials/bg.json", br#"{"passes":[{"shader":"genericimage4","textures":["_rt_FullFrameBuffer"],"blending":"normal"}]}"#),
+    ])).unwrap();
+    let model = crate::model::load_with(&package, &Assets::new(None)).unwrap();
+    assert!(model.layers.is_empty());
+    assert_eq!(
+        model.skipped[0],
+        format!(
+            "bg: base material materials/bg.json shader unavailable ({})",
+            crate::effects::ASSETS_MISSING
+        ),
+        "{:?}",
+        model.skipped
+    );
+}
+
+#[test]
 fn textured_binding_is_strict() {
     let package = package(&json!([{"shader":"custom","textures":["a","_rt_FullFrameBuffer"]}]));
-    let model = crate::model::load_with(&package, &Assets::discover(Some("/nonexistent"))).unwrap();
+    let model = crate::model::load_with(&package, &Assets::new(None)).unwrap();
     assert!(model.layers.is_empty());
     assert!(model.skipped[0].contains("render target inputs unsupported"));
 }
@@ -587,7 +606,7 @@ fn scene_blend_admission() {
             ("shaders/sample.vert", b"uniform mat4 g_ModelViewProjectionMatrix;\nattribute vec3 a_Position;\nvoid main(){gl_Position=mul(vec4(a_Position,1.0),g_ModelViewProjectionMatrix);}"),
             ("shaders/sample.frag", b"uniform sampler2D g_Texture0;\nvoid main(){gl_FragColor=texSample2D(g_Texture0,vec2(0.5,0.5));}"),
         ])).unwrap();
-        let mut assets = Assets::discover(Some("/nonexistent"));
+        let mut assets = Assets::new(None);
         assets.root = None;
         let model = crate::model::load_with(&package, &assets).unwrap();
         assert_eq!(!model.layers.is_empty(), admitted, "{blend} {post} {color_blend}");
@@ -609,15 +628,16 @@ fn scene_blend_admission() {
 }
 
 #[test]
-fn dynamic_material_rejected() {
+fn dynamic_material_kept() {
     let package = package(&json!([{"shader":"custom","textures":["a","b"]}]));
-    let assets = Assets::discover(Some("/nonexistent"));
+    let assets = Assets::new(None);
     let model = crate::model::load_with(&package, &assets).unwrap();
     assert!(model.layers[0].material.is_some());
     let resources = crate::model::ImageResources::new(&package, &assets);
-    let before = (resources.payload_bytes(), resources.revision());
-    assert!(resources.load(&package.scene_json().unwrap(), 0).is_err());
-    assert_eq!((resources.payload_bytes(), resources.revision()), before);
+    let before = resources.revision();
+    let image = resources.load(&package.scene_json().unwrap(), 0).unwrap().unwrap();
+    assert!(image.layer.material.is_some());
+    assert_ne!(resources.revision(), before);
 }
 
 #[test]
@@ -638,8 +658,8 @@ fn primary_file_components() {
     for (path, expected) in [("", true), ("custom.png", false)] {
         let document =
             json!({"general":{"properties":{"photo":{"type":"scenetexture","value":path}}}});
-        let assets = Assets::discover(Some(""))
-            .with_scene_textures(&document, directory.path(), &[])
+        let assets = Assets::new(None)
+            .with_scene_textures(&document, directory.path(), &[], &Properties::new())
             .unwrap();
         let model = crate::model::load_with(&package, &assets).unwrap();
         assert!(model.skipped.is_empty(), "{:?}", model.skipped);
@@ -686,13 +706,17 @@ fn cpu_skinned_morphs() {
 #[test]
 #[ignore = "requires Wallpaper Engine assets"]
 fn texture_copy_flag() {
-    let assets = Assets::discover(Some("/nonexistent"));
+    let assets = Assets::discover(Some("/nonexistent"), None);
     for (pass, plain) in [
         (
             json!({"shader":"genericimage3","combos":{"VERSION":2,"LIGHTING":0},"textures":["a"]}),
             true,
         ),
         (json!({"shader":"genericimage4","depthtest":"enabled","textures":["a"]}), true),
+        (
+            json!({"shader":"genericimage4","blending":"normal","depthtest":"enabled","depthwrite":"enabled","textures":["a"]}),
+            true,
+        ),
         (json!({"shader":"custom","textures":["a","b"]}), false),
         (json!({"shader":"genericimage3","combos":{"LIGHTING":1},"textures":["a"]}), false),
         (json!({"shader":"flat","depthtest":"enabled"}), false),
@@ -738,4 +762,77 @@ fn prelit_projection_rejects() {
     assert!(puppet::prelit_projection(&rearranged).is_err());
     let flat = [rest_vertex([3.0, 0.0], [0.0, 1.0]), rest_vertex([3.0, 10.0], [1.0, 0.0])];
     assert!(puppet::prelit_projection(&flat).is_err());
+}
+
+#[test]
+fn only_opaque_writes() {
+    let state = ImageState { write: DepthMode::Enabled, ..ImageState::default() };
+    for (name, writes) in [
+        ("normal", true),
+        ("alphatocoverage", true),
+        ("translucent", false),
+        ("additive", false),
+        ("screen", false),
+        ("multiply", false),
+    ] {
+        let blend = PassBlend::parse(Some(name)).expect(name);
+        assert_eq!(state.writes(blend), writes, "{name}");
+    }
+    assert!(!ImageState::default().writes(PassBlend::Copy));
+}
+
+#[test]
+fn unresolved_inputs_checker() {
+    let assets = Assets::new(None);
+    for name in ["missing", "_rt_imageLayerComposite_999_a", "_rt_undeclared"] {
+        let package = package(&json!([{"shader":"custom","textures":["a",name]}]));
+        let model = crate::model::load_with(&package, &assets).unwrap();
+        assert!(model.skipped.is_empty(), "{name}: {:?}", model.skipped);
+        let pass = &model.layers[0].material.as_ref().unwrap().pass;
+        assert!(pass.binds.is_empty(), "{name}");
+        let texture = pass.textures[1].as_ref().unwrap();
+        assert_eq!(texture.pixels, crate::model::fallback_texture().pixels, "{name}");
+    }
+}
+
+#[test]
+fn history_needs_slot0() {
+    let assets = Assets::new(None);
+    for (slot0, kept) in [(Value::Null, false), (json!("a"), true)] {
+        let package =
+            package(&json!([{"shader":"custom","textures":[slot0,"_rt_MipMappedFrameBuffer"]}]));
+        let model = crate::model::load_with(&package, &assets).unwrap();
+        assert!(model.skipped.is_empty(), "{:?}", model.skipped);
+        let pass = &model.layers[0].material.as_ref().unwrap().pass;
+        let bound = pass.binds.contains(&(1, super::super::EffectBind::SceneHistory));
+        let checker = pass.textures[1]
+            .as_ref()
+            .is_some_and(|texture| texture.pixels == crate::model::fallback_texture().pixels);
+        assert_eq!((bound, checker), (kept, !kept), "{slot0}");
+    }
+}
+
+#[test]
+fn picked_scene_texture() {
+    let project = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    std::fs::write(project.path().join("authored.png"), b"authored").unwrap();
+    let picked = elsewhere.path().join("picked.png");
+    std::fs::write(&picked, b"picked").unwrap();
+    let document =
+        json!({"general":{"properties":{"Photo":{"type":"scenetexture","value":"authored.png"}}}});
+    let bytes = |chosen: Option<&str>| {
+        let overrides: Properties = chosen
+            .map(|path| ("photo".to_owned(), crate::model::Property::Text(path.to_owned())))
+            .into_iter()
+            .collect();
+        Assets::new(None)
+            .with_scene_textures(&document, project.path(), &[], &overrides)
+            .unwrap()
+            .scene_texture_bytes("photo", 64)
+    };
+    assert_eq!(bytes(None).as_deref(), Some(&b"authored"[..]));
+    assert_eq!(bytes(Some(&picked.display().to_string())).as_deref(), Some(&b"picked"[..]));
+    assert_eq!(bytes(Some("")), None);
+    assert_eq!(bytes(Some("../outside.png")), None);
 }

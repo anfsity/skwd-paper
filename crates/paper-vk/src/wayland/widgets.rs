@@ -1,4 +1,5 @@
 use super::model::{App, Target};
+use crate::dmabuf::BYTES_PER_PIXEL;
 use anyhow::{Context, Result};
 use paper_control::WidgetScene;
 use paper_runtime::minute::MinuteTimer;
@@ -18,7 +19,6 @@ use wayland_client::protocol::{
 use wayland_client::{Connection, Dispatch, QueueHandle};
 use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
 
-const BYTES_PER_PIXEL: u32 = 4;
 const ALPHA_CHANNEL: usize = 3;
 
 pub(super) struct Widgets {

@@ -10,6 +10,7 @@ impl Renderer {
         frame: &ffmpeg_the_third::frame::Video,
         uv: [f32; 4],
     ) -> Result<()> {
+        let source = super::super::model::Src::Avvk(frame);
         unsafe {
             self.wait_render()?;
             let (idx, _) = match self.swapchain_fns.acquire_next_image(
@@ -30,7 +31,7 @@ impl Renderer {
             let count = vkf.frame.image_count().max(1);
             let image = vkf.image;
             let old_layout = vkf.layout;
-            let (lv, cv) = self.plane_views_for(image)?;
+            let (lv, cv) = self.plane_views_for(image, vkf.frame.format(0))?;
 
             let infos_l = [vk::DescriptorImageInfo::default()
                 .sampler(self.sampler)
@@ -109,7 +110,7 @@ impl Renderer {
                 &[self.desc_set],
                 &[],
             );
-            self.push_blit(uv);
+            self.push_blit(uv, source.picture_flags(), source.texel().uv, source.grade());
             self.device.cmd_draw(self.cmd, 3, 1, 0, 0);
             self.device.cmd_end_render_pass(self.cmd);
             self.device.end_command_buffer(self.cmd)?;

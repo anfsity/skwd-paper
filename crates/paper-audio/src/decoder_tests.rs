@@ -1,12 +1,14 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
+use std::path::{Path, PathBuf};
+
 use ffmpeg_the_third as ff;
 use ringbuf::HeapRb;
 use ringbuf::traits::{Consumer, Split};
 
 use super::*;
-use crate::test_pcm::pcm_wav;
+use crate::test_pcm::{ffmpeg_decode, pcm_wav, reference};
 
 fn ring(capacity: usize) -> (RingProducer, ringbuf::HeapCons<f32>) {
     HeapRb::<f32>::new(capacity).split()
@@ -61,7 +63,8 @@ fn decode_wav(channels: u16, channel_mask: Option<u32>) -> Vec<f32> {
     samples
 }
 
-fn decode_fixture(bytes: &[u8], extension: &str, repeat: Repeat) -> Vec<f32> {
+fn decode_fixture(bytes: &[u8], extension: &str, cue: impl Into<Cue>) -> Vec<f32> {
+    let cue = cue.into();
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join(format!("tail.{extension}"));
     std::fs::write(&path, bytes).unwrap();
@@ -76,15 +79,11 @@ fn decode_fixture(bytes: &[u8], extension: &str, repeat: Repeat) -> Vec<f32> {
         &HOLD,
         &RESTART,
         &FLOW.wake,
-        repeat,
+        cue,
     )
     .unwrap();
     assert!(!restart);
     drain(&mut consumer)
-}
-
-fn reference(bytes: &[u8]) -> Vec<f32> {
-    bytes.chunks_exact(4).map(|chunk| f32::from_le_bytes(chunk.try_into().unwrap())).collect()
 }
 
 fn max_error(actual: &[f32], expected: &[f32]) -> f32 {
@@ -100,16 +99,7 @@ fn ffmpeg_pcm(media: &[u8], extension: &str) -> Vec<f32> {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join(format!("tail.{extension}"));
     std::fs::write(&path, media).unwrap();
-    let output = std::process::Command::new("ffmpeg")
-        .args(["-nostdin", "-v", "error", "-i"])
-        .arg(path)
-        .args(["-map", "0:a:0", "-ac", "2", "-ar", "48000", "-f", "f32le", "pipe:1"])
-        .output()
-        .expect("run ffmpeg reference");
-    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-    assert!(!output.stdout.is_empty());
-    assert_eq!(output.stdout.len() % std::mem::size_of::<f32>(), 0);
-    reference(&output.stdout)
+    ffmpeg_decode(&path)
 }
 
 const TAIL_FIXTURES: [(&str, &[u8]); 4] = [
@@ -136,6 +126,140 @@ fn compressed_tail_matches_ffmpeg() {
         let error = max_error(&actual, &expected);
         assert!(error <= 0.00001, "{extension} max error: {error}");
     }
+}
+
+const HALF_CLIP: f64 = 0.05;
+
+#[test]
+fn start_skips_head() {
+    let media = include_bytes!("fixtures/tail-44100.wav");
+    let full = decode_fixture(media, "wav", Repeat::Once);
+    let tail = decode_fixture(media, "wav", Cue { repeat: Repeat::Once, start: HALF_CLIP });
+    assert!(tail.len() < full.len() * 3 / 4, "{} of {}", tail.len(), full.len());
+    let offset = full.len() - tail.len();
+    assert!(max_error(&tail, &full[offset..]) <= 0.00001);
+}
+
+const RAMP_SECONDS: f64 = 6.0;
+const RAMP_START: f64 = 4.5;
+const AAC_FRAME_SECONDS: f64 = 1024.0 / 48_000.0;
+
+fn sparse_clip(directory: &Path, offset: f64) -> PathBuf {
+    let path = directory.join("sparse.mov");
+    let ramp = format!("aevalsrc=t/{RAMP_SECONDS}|t/{RAMP_SECONDS}:s=48000:d={RAMP_SECONDS}");
+    let status = std::process::Command::new("ffmpeg")
+        .args(["-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i"])
+        .arg(format!("color=c=gray:s=64x64:r=10:d={RAMP_SECONDS}"))
+        .args(["-f", "lavfi", "-i"])
+        .arg(ramp)
+        .args(["-c:v", "libx264", "-x264-params", "keyint=999:scenecut=0", "-c:a", "pcm_s16le"])
+        .args(["-output_ts_offset", &offset.to_string()])
+        .arg(&path)
+        .status()
+        .expect("run ffmpeg");
+    assert!(status.success());
+    path
+}
+
+fn decode_path(path: &Path, cue: Cue) -> Vec<f32> {
+    let (mut producer, mut consumer) = ring(1 << 20);
+    let stopped = AtomicBool::new(false);
+    decode_loop(
+        path.to_str().unwrap(),
+        &mut producer,
+        &stopped,
+        &FLOW.mute,
+        &FLOW.paused,
+        &HOLD,
+        &RESTART,
+        &FLOW.wake,
+        cue,
+    )
+    .unwrap();
+    drain(&mut consumer)
+}
+
+#[test]
+fn head_waits_for_pts() {
+    let mut head = Head { target: Some(1.0), time_base: 1.0, skip: 0 };
+    head.arm(None);
+    assert_eq!(head.target, Some(1.0));
+    head.arm(Some(0));
+    assert_eq!((head.target, head.skip), (None, 96_000));
+}
+
+#[test]
+fn start_is_frame_accurate() {
+    let directory = tempfile::tempdir().unwrap();
+    for offset in [0.0, 10.0] {
+        let path = sparse_clip(directory.path(), offset);
+        let cue = Cue { repeat: Repeat::Once, start: RAMP_START };
+        let tail = decode_path(&path, cue);
+        let first = f64::from(tail[0]) * RAMP_SECONDS;
+        assert!((first - RAMP_START).abs() <= AAC_FRAME_SECONDS, "offset {offset} at {first}");
+    }
+}
+
+#[test]
+fn start_wraps_duration() {
+    assert_eq!(super::wrap(185.0, 180.0), 5.0);
+    assert_eq!(super::wrap(5.0, 180.0), 5.0);
+    assert_eq!(super::wrap(5.0, 0.0), 5.0);
+}
+
+#[test]
+fn start_wraps_end() {
+    let directory = tempfile::tempdir().unwrap();
+    for offset in [0.0, 10.0] {
+        let path = sparse_clip(directory.path(), offset);
+        let cue = Cue { repeat: Repeat::Once, start: RAMP_SECONDS + RAMP_START };
+        let tail = decode_path(&path, cue);
+        let first = tail.first().map(|sample| f64::from(*sample) * RAMP_SECONDS);
+        assert!(
+            first.is_some_and(|first| (first - RAMP_START).abs() <= AAC_FRAME_SECONDS),
+            "offset {offset} at {first:?}"
+        );
+    }
+}
+
+#[test]
+fn start_wraps_to_zero() {
+    let media = include_bytes!("fixtures/tail-44100.wav");
+    let full = decode_fixture(media, "wav", Repeat::Once);
+    let tail = decode_fixture(media, "wav", Cue { repeat: Repeat::Once, start: HALF_CLIP });
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("tail.wav");
+    std::fs::write(&path, media).unwrap();
+    let (mut producer, mut consumer) = ring(48_000);
+    let stopped = Arc::new(AtomicBool::new(false));
+    let thread_stop = Arc::clone(&stopped);
+    let worker = std::thread::spawn(move || {
+        decode_loop(
+            path.to_str().unwrap(),
+            &mut producer,
+            &thread_stop,
+            &FLOW.mute,
+            &FLOW.paused,
+            &HOLD,
+            &RESTART,
+            &FLOW.wake,
+            Cue { repeat: Repeat::Forever, start: HALF_CLIP },
+        )
+    });
+    let needed = tail.len() + full.len();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut actual = Vec::with_capacity(needed);
+    while actual.len() < needed && std::time::Instant::now() < deadline {
+        match consumer.try_pop() {
+            Some(sample) => actual.push(sample),
+            None => std::thread::sleep(std::time::Duration::from_millis(1)),
+        }
+    }
+    signal_stop(&stopped, &FLOW.wake);
+    assert!(!worker.join().unwrap().unwrap());
+    assert_eq!(actual.len(), needed);
+    assert!(max_error(&actual[..tail.len()], &tail) <= 0.00001);
+    assert!(max_error(&actual[tail.len()..], &full) <= 0.00001);
 }
 
 #[test]
@@ -166,7 +290,7 @@ fn check_loop(extension: &str, media: &[u8]) {
             &HOLD,
             &RESTART,
             &FLOW.wake,
-            Repeat::Forever,
+            Repeat::Forever.into(),
         );
         done_tx.send(result).unwrap();
     });
@@ -229,7 +353,7 @@ fn paused_decode_stops() {
             &HOLD,
             &RESTART,
             &thread_flow.wake,
-            Repeat::Forever,
+            Repeat::Forever.into(),
         );
         done_tx.send(result).unwrap();
     });
@@ -370,8 +494,265 @@ fn paused_full_ring_parks() {
     assert!(done_rx.recv_timeout(std::time::Duration::from_millis(200)).is_err());
     flow.paused.store(false, Ordering::Relaxed);
     wake_parked(&flow.wake);
-    assert_eq!(drain(&mut consumer).len(), 4);
-    done_rx.recv_timeout(std::time::Duration::from_secs(5)).expect("unpaused producer finishes");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut played = drain(&mut consumer);
+    while done_rx.try_recv().is_err() {
+        assert!(std::time::Instant::now() < deadline, "unpaused producer finishes");
+        std::thread::yield_now();
+        played.extend(drain(&mut consumer));
+    }
     writer.join().unwrap();
+    played.extend(drain(&mut consumer));
+    assert_eq!(played, [9.0, 9.0, 9.0, 9.0, 1.0, 3.0, 2.0, 4.0]);
     drop(flow);
+}
+
+const VIDEO_SECONDS: f64 = 6.0;
+const AUDIO_SECONDS: f64 = 6.5;
+const LONG_GOP_SECONDS: f64 = 12.0;
+
+const LONG_AUDIO_CLIPS: [(&str, &str, &str); 4] = [
+    ("long-audio.mov", "libx264", "pcm_s16le"),
+    ("intra-audio.mov", "mjpeg", "pcm_s16le"),
+    ("long-audio.webm", "libvpx-vp9", "libopus"),
+    ("long-audio.mkv", "libx264", "aac"),
+];
+
+const LONG_TAIL_CLIP: (&str, &str, &str) = ("long-tail.mov", "libx264", "pcm_s16le");
+const LONG_TAIL_ARGS: [&str; 4] =
+    ["-bf", "0", "-bsf:v", r"setts=duration='if(eq(N\,59)\,2*DURATION\,DURATION)'"];
+const KEYFRAME_TAIL_ARGS: [&str; 8] = [
+    "-bf",
+    "0",
+    "-g",
+    "59",
+    "-sc_threshold",
+    "0",
+    "-bsf:v",
+    r"setts=duration='if(eq(N\,59)\,2*DURATION\,DURATION)'",
+];
+
+fn long_audio_clip(
+    directory: &Path,
+    (name, video, audio): (&str, &str, &str),
+    extra: &[&str],
+) -> PathBuf {
+    let path = directory.join(name);
+    let status = std::process::Command::new("ffmpeg")
+        .args(["-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i"])
+        .arg(format!("color=c=gray:s=64x64:r=10:d={VIDEO_SECONDS}"))
+        .args(["-f", "lavfi", "-i"])
+        .arg(format!("aevalsrc=t|t:s=48000:d={AUDIO_SECONDS}"))
+        .args(["-c:v", video, "-c:a", audio])
+        .args(extra)
+        .arg(&path)
+        .status()
+        .expect("run ffmpeg");
+    assert!(status.success());
+    path
+}
+
+#[test]
+fn wraps_at_video_loop() {
+    let directory = tempfile::tempdir().unwrap();
+    for clip in LONG_AUDIO_CLIPS {
+        let path = long_audio_clip(directory.path(), clip, &[]);
+        let path = path.to_str().unwrap();
+        let input = ff::format::input(path).unwrap();
+        let length = super::loop_length(path, &input);
+        assert!((length - VIDEO_SECONDS).abs() < 1e-6, "{} loops at {length}", clip.0);
+        assert!((super::wrap(VIDEO_SECONDS + 0.2, length) - 0.2).abs() < 1e-6);
+    }
+}
+
+#[test]
+fn audio_ends_with_video() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = long_audio_clip(directory.path(), LONG_AUDIO_CLIPS[0], &[]);
+    let pass = decode_path(&path, Cue { repeat: Repeat::Once, start: 0.0 });
+    assert_eq!(pass.len(), 576_000);
+    let resumed = decode_path(&path, Cue { repeat: Repeat::Once, start: 2.0 });
+    assert_eq!(resumed.len(), 384_000);
+}
+
+#[test]
+fn tail_sample_ignored() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = long_audio_clip(directory.path(), LONG_TAIL_CLIP, &LONG_TAIL_ARGS);
+    let input = ff::format::input(&path).unwrap();
+    let length = super::loop_length(path.to_str().unwrap(), &input);
+    assert!((length - VIDEO_SECONDS).abs() < 1e-6, "loops at {length}");
+}
+
+#[test]
+fn keyframe_tail_on_grid() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = long_audio_clip(directory.path(), LONG_TAIL_CLIP, &KEYFRAME_TAIL_ARGS);
+    let input = ff::format::input(&path).unwrap();
+    let length = super::loop_length(path.to_str().unwrap(), &input);
+    assert!((length - VIDEO_SECONDS).abs() < 1e-6, "loops at {length}");
+}
+
+#[test]
+fn long_gop_falls_back() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("long-gop.mov");
+    let status = std::process::Command::new("ffmpeg")
+        .args(["-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i"])
+        .arg(format!("testsrc=s=64x64:r=10:d={LONG_GOP_SECONDS}"))
+        .args(["-c:v", "libx264", "-bf", "0", "-g", "999"])
+        .arg(&path)
+        .status()
+        .expect("run ffmpeg");
+    assert!(status.success());
+    let input = ff::format::input(&path).unwrap();
+    let length = super::loop_length(path.to_str().unwrap(), &input);
+    assert!((length - LONG_GOP_SECONDS).abs() < 1e-6, "loops at {length}");
+}
+
+#[test]
+fn audio_ends_on_grid() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = long_audio_clip(directory.path(), LONG_TAIL_CLIP, &LONG_TAIL_ARGS);
+    let pass = decode_path(&path, Cue { repeat: Repeat::Once, start: 0.0 });
+    assert_eq!(pass.len(), 576_000);
+}
+
+#[test]
+fn tail_budget() {
+    let mut tail = Tail::until(Some(1.0), 0.0, 0.25);
+    tail.arm(Some(1), 0.5);
+    assert_eq!((tail.pad, tail.left), (24_000, Some(48_000)));
+    let mut open = Tail::until(None, 0.0, 0.0);
+    open.arm(Some(0), 1.0);
+    assert_eq!(open.take(7), 7);
+    assert!(!open.spent());
+}
+
+const AUDIO_DELAY: f64 = 0.5;
+
+fn late_audio_clip(directory: &Path) -> PathBuf {
+    let path = directory.join("late-audio.mov");
+    let status = std::process::Command::new("ffmpeg")
+        .args(["-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i"])
+        .arg(format!("color=c=gray:s=64x64:r=10:d={VIDEO_SECONDS}"))
+        .args(["-itsoffset", &AUDIO_DELAY.to_string(), "-f", "lavfi", "-i"])
+        .arg(format!("aevalsrc=0.5|0.5:s=48000:d={}", VIDEO_SECONDS - AUDIO_DELAY))
+        .args(["-c:v", "libx264", "-c:a", "pcm_s16le"])
+        .arg(&path)
+        .status()
+        .expect("run ffmpeg");
+    assert!(status.success());
+    path
+}
+
+#[test]
+fn late_audio_keeps_seam() {
+    let directory = tempfile::tempdir().unwrap();
+    let pass = decode_path(&late_audio_clip(directory.path()), Repeat::Once.into());
+    assert_eq!(pass.len(), 576_000);
+    assert!(pass[..48_000].iter().all(|sample| *sample == 0.0));
+    assert!(pass[48_000..].iter().all(|sample| *sample > 0.4));
+}
+
+const NTSC_RATE: &str = "30000/1001";
+const NTSC_FRAMES: &str = "181";
+const LOOPS: usize = 10;
+const RAMP_BASE: f32 = 0.5;
+const RAMP_EDGE: f32 = 1e-3;
+const LONGER_AUDIO: f64 = 7.0;
+const SHORTER_AUDIO: f64 = 5.0;
+
+fn ntsc_clip(directory: &Path, audio_seconds: f64) -> PathBuf {
+    let path = directory.join(format!("ntsc-{audio_seconds}.mov"));
+    let ramp = format!("aevalsrc=0.5+t/20|0.5+t/20:s=48000:d={audio_seconds}");
+    let status = std::process::Command::new("ffmpeg")
+        .args(["-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i"])
+        .arg(format!("color=c=gray:s=64x64:r={NTSC_RATE}"))
+        .args(["-f", "lavfi", "-i", &ramp, "-frames:v", NTSC_FRAMES])
+        .args(["-c:v", "libx264", "-c:a", "pcm_s16le"])
+        .arg(&path)
+        .status()
+        .expect("run ffmpeg");
+    assert!(status.success());
+    path
+}
+
+fn looped(path: &Path, samples: usize) -> Vec<f32> {
+    let (mut producer, mut consumer) = ring(1 << 20);
+    let stopped = Arc::new(AtomicBool::new(false));
+    let thread_stop = Arc::clone(&stopped);
+    let path = path.to_str().unwrap().to_owned();
+    let worker = std::thread::spawn(move || {
+        decode_loop(
+            &path,
+            &mut producer,
+            &thread_stop,
+            &FLOW.mute,
+            &FLOW.paused,
+            &HOLD,
+            &RESTART,
+            &FLOW.wake,
+            Repeat::Forever.into(),
+        )
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let mut actual = Vec::with_capacity(samples);
+    while actual.len() < samples && std::time::Instant::now() < deadline {
+        let before = actual.len();
+        actual.extend(consumer.pop_iter().take(samples - before));
+        if actual.len() == before {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+    signal_stop(&stopped, &FLOW.wake);
+    worker.join().unwrap().unwrap();
+    actual
+}
+
+fn loop_starts(left: &[f32]) -> Vec<usize> {
+    let at_base = |sample: f32| (sample - RAMP_BASE).abs() < RAMP_EDGE;
+    (0..left.len())
+        .filter(|&index| at_base(left[index]) && (index == 0 || !at_base(left[index - 1])))
+        .collect()
+}
+
+#[test]
+fn audio_wraps_with_video() {
+    let directory = tempfile::tempdir().unwrap();
+    for audio in [LONGER_AUDIO, SHORTER_AUDIO] {
+        let path = ntsc_clip(directory.path(), audio);
+        let input = ff::format::input(&path).unwrap();
+        let length = super::loop_length(path.to_str().unwrap(), &input);
+        let frames = length * f64::from(TARGET_SAMPLE_RATE);
+        let samples = ((LOOPS as f64 + 0.5) * frames) as usize * OUTPUT_CHANNELS;
+        let left: Vec<f32> = looped(&path, samples).into_iter().step_by(OUTPUT_CHANNELS).collect();
+        let starts = loop_starts(&left);
+        assert!(starts.len() > LOOPS, "{audio}s audio: {} loops", starts.len());
+        for (loops, start) in starts.into_iter().enumerate() {
+            let expected = (loops as f64 * frames).floor();
+            assert!((start as f64 - expected).abs() <= 1.0, "{audio}s loop {loops} at {start}");
+        }
+    }
+}
+
+#[test]
+fn short_audio_padded() {
+    let directory = tempfile::tempdir().unwrap();
+    let short = directory.path().join("short-audio.mov");
+    let status = std::process::Command::new("ffmpeg")
+        .args(["-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i"])
+        .arg(format!("color=c=gray:s=64x64:r=10:d={VIDEO_SECONDS}"))
+        .args(["-f", "lavfi", "-i"])
+        .arg(format!("aevalsrc=0.5|0.5:s=48000:d={SHORTER_AUDIO}"))
+        .args(["-c:v", "libx264", "-c:a", "pcm_s16le"])
+        .arg(&short)
+        .status()
+        .expect("run ffmpeg");
+    assert!(status.success());
+    let pass = decode_path(&short, Repeat::Once.into());
+    assert_eq!(pass.len(), 576_000);
+    let heard = (SHORTER_AUDIO * f64::from(TARGET_SAMPLE_RATE)) as usize * OUTPUT_CHANNELS;
+    assert!(pass[..heard].iter().all(|sample| *sample > 0.4));
+    assert!(pass[heard..].iter().all(|sample| *sample == 0.0));
 }

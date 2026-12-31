@@ -76,6 +76,16 @@ pub struct State {
     pub sample: Sample,
 }
 
+impl State {
+    #[must_use]
+    pub fn frame(self) -> Option<(crate::puppet::AnimationLayer, f32)> {
+        match self.sample {
+            Sample::Frame(seconds) => Some((self.layer, seconds)),
+            Sample::Rest | Sample::Retired => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Phase {
     Playing,
@@ -475,7 +485,7 @@ impl Playback {
             mesh.bones.iter().map(|bone| (bone.name.clone(), bone.parent)).collect(),
         );
         crate::puppet::strip_geometry(&mut mesh);
-        let spring = super::spring::Simulation::of(&mesh);
+        let spring = if mesh.spatial { None } else { super::spring::Simulation::of(&mesh) };
         self.rigs.insert(
             slot,
             Rig {
@@ -564,17 +574,33 @@ impl Playback {
             return false;
         }
         let Some(spring) = &mut rig.spring else { return false };
-        if !spring.step(
-            &rig.mesh.springs,
-            &rig.mesh.bones,
-            &mut rig.world,
-            &super::spring::Frame { dt, owner: &owner, scale: super::spring::owner_scale(&owner) },
-        ) {
+        let frame = super::spring::Frame {
+            dt,
+            owner: &owner,
+            scale: super::spring::owner_scale(&owner),
+            samples: &rig.samples,
+        };
+        if !spring.step(&rig.mesh, &mut rig.world, &frame) {
             rig.reset_bones();
             return false;
         }
         rig.edited = true;
         rig.revision = rig.revision.wrapping_add(1);
+        true
+    }
+
+    pub(crate) fn bone_physics(
+        &mut self,
+        slot: usize,
+        bone: Option<u16>,
+        impulse: Option<super::spring::Impulse>,
+    ) -> bool {
+        let Some(rig) = self.rigs.get_mut(&slot) else { return false };
+        let Some(spring) = &mut rig.spring else { return false };
+        match impulse {
+            Some(impulse) => spring.impulse(&rig.mesh.springs, bone, impulse),
+            None => spring.reset(&rig.mesh.springs, bone),
+        }
         true
     }
 
@@ -792,7 +818,7 @@ impl Playback {
 
     pub(crate) fn configure(&mut self, index: usize, blend: f32, additive: bool, visible: bool) {
         if let Some(layer) = self.layers.get_mut(index) {
-            layer.blend = blend.clamp(0.0, 1.0);
+            layer.blend = blend.max(0.0);
             layer.additive = additive;
             layer.visible = visible;
         }
@@ -805,7 +831,7 @@ impl Playback {
             return None;
         }
         let invalidated = if let Some(value) = value.filter(|value| value.is_finite()) {
-            let value = value.clamp(0.0, 1.0);
+            let value = value.max(0.0);
             let changed = layer.blend != value;
             self.dirty |= changed;
             layer.blend = value;

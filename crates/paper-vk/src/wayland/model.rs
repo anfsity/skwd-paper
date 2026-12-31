@@ -1,9 +1,14 @@
 use std::collections::HashMap;
 use wayland_client::protocol::{
-    wl_compositor, wl_output, wl_pointer, wl_region, wl_seat, wl_shm, wl_subcompositor, wl_surface,
+    wl_buffer, wl_compositor, wl_output, wl_pointer, wl_region, wl_seat, wl_shm, wl_subcompositor,
+    wl_surface,
 };
 use wayland_client::{Connection, EventQueue, Proxy};
 use wayland_protocols::ext::idle_notify::v1::client::ext_idle_notifier_v1::ExtIdleNotifierV1;
+use wayland_protocols::wp::color_representation::v1::client::{
+    wp_color_representation_manager_v1::WpColorRepresentationManagerV1,
+    wp_color_representation_surface_v1::WpColorRepresentationSurfaceV1,
+};
 use wayland_protocols::wp::content_type::v1::client::{
     wp_content_type_manager_v1::WpContentTypeManagerV1, wp_content_type_v1::WpContentTypeV1,
 };
@@ -59,8 +64,10 @@ pub struct SurfaceUi {
     pub viewport: Option<WpViewport>,
     pub(super) _content_type: Option<WpContentTypeV1>,
     pub(crate) source: Option<[u32; 4]>,
-    pub(super) attached: Option<wayland_client::protocol::wl_buffer::WlBuffer>,
+    pub(super) attached: Option<(wl_buffer::WlBuffer, crate::dmabuf::Colours)>,
     pub(super) mirror: Option<super::mirror::SurfaceMirror>,
+    pub(super) declared: Option<super::colours::Representation>,
+    pub(super) representation: Option<WpColorRepresentationSurfaceV1>,
 }
 
 #[derive(Clone)]
@@ -69,6 +76,7 @@ pub(super) struct OutputInfo {
     pub name: String,
     pub scale: i32,
     pub mode: (u32, u32),
+    pub refresh_mhz: i32,
     pub geometry_position: Option<(i32, i32)>,
     pub logical_position: Option<(i32, i32)>,
     pub xdg_output: Option<ZxdgOutputV1>,
@@ -93,8 +101,11 @@ pub struct App {
     pub(super) dmabuf_feedback_all: Vec<(u32, u64)>,
     pub(super) dmabuf_feedback_score: u8,
     pub(super) viewporter: Option<WpViewporter>,
+    pub(super) covers: Vec<wl_buffer::WlBuffer>,
     pub(super) xdg_output_manager: Option<ZxdgOutputManagerV1>,
     pub(super) content_type_manager: Option<WpContentTypeManagerV1>,
+    pub(super) colour_manager: Option<WpColorRepresentationManagerV1>,
+    pub(super) supported: Vec<super::colours::Representation>,
     pub(super) shm: Option<wl_shm::WlShm>,
     pub(super) subcompositor: Option<wl_subcompositor::WlSubcompositor>,
     pub(super) widgets: Option<super::widgets::Widgets>,
@@ -118,13 +129,17 @@ pub struct App {
     pub(super) mirror_buffers: super::mirror::Buffers,
     pub(super) buffer_generations: BufferGenerations,
     pub(super) pointer_surfaces: Vec<super::pointer::PointerSurface>,
+    pub(super) kwin: bool,
 }
+
+pub(super) type BufferSlot = (usize, usize, u64);
 
 #[derive(Default)]
 pub(super) struct BufferGenerations {
     current: u64,
     staging: bool,
     pending: HashMap<u64, usize>,
+    unshown: HashMap<usize, BufferSlot>,
 }
 
 impl BufferGenerations {
@@ -165,6 +180,19 @@ impl BufferGenerations {
     pub(super) fn retired(&self, generation: u64) -> bool {
         !self.pending.contains_key(&generation)
     }
+
+    pub(super) fn reclaim(&mut self, (si, bi, generation): BufferSlot) -> Option<(usize, usize)> {
+        self.release(generation).then_some((si, bi))
+    }
+
+    pub(super) fn hide(&mut self, next: BufferSlot) -> Option<(usize, usize)> {
+        let previous = self.unshown.insert(next.0, next).filter(|&slot| slot != next)?;
+        self.reclaim(previous)
+    }
+
+    pub(super) fn show(&mut self, si: usize) {
+        self.unshown.remove(&si);
+    }
 }
 
 impl App {
@@ -184,14 +212,34 @@ impl App {
             info.geometry_position = Some(position);
         }
         let position = info.position();
+        let spanning =
+            self.surfaces.len() > 1 && crate::fill::fill_mode() == paper_geom::FillMode::Span;
         for surface in self.surfaces.iter_mut().filter(|surface| surface.output.id() == output.id())
         {
             if surface.position != position {
                 surface.position = position;
-                if surface.configured && !surface.closed {
+                if spanning && surface.configured && !surface.closed {
                     self.resized = true;
                 }
             }
+        }
+    }
+
+    pub(super) fn release_buffer(&mut self, slot: BufferSlot) {
+        let freed = self.buffer_generations.reclaim(slot);
+        self.give_back(freed);
+    }
+
+    pub(super) fn hide_buffer(&mut self, slot: BufferSlot) {
+        let freed = self.buffer_generations.hide(slot);
+        self.give_back(freed);
+    }
+
+    fn give_back(&mut self, freed: Option<(usize, usize)>) {
+        if let Some((si, bi)) = freed
+            && let Some(surf) = self.surfaces.get_mut(si)
+        {
+            surf.give_back(bi);
         }
     }
 }

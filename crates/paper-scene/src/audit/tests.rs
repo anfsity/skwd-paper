@@ -10,7 +10,7 @@ fn operator_reduction_reported() {
     let report = evaluate_scene(&fixture("unsupported-operator")).unwrap();
     assert_eq!(
         report["loader_reductions"][0],
-        "Sparks: particle particles/root.json: operator 1 (unknownmotion) unsupported"
+        "Sparks: particle particles/root.json: operator 1 (movementpath) unsupported"
     );
     assert_eq!(report["strict_loader_rejects"], true);
 }

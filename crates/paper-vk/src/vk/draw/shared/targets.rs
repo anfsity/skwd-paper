@@ -1,12 +1,12 @@
-use super::super::model::{EFFECT_PUSH_BYTES, EffectPush, Src};
+use super::super::model::{EFFECT_PUSH_BYTES, EffectPush, PLAIN_INK, Src, unorm_pair};
 use super::model::{AvvkFrame, WaitSems, avvk_frame};
 use crate::vk::{ExportImage, FrameImages, ReadbackBuf, RenderTarget, Renderer};
 use anyhow::{Context, Result, anyhow};
 use ash::vk;
 use ash::vk::Handle;
 use paper_control::DrawingInk;
+use paper_control::transitions::MAX_COLOUR_SLOTS;
 
-const PLAIN_INK: i32 = 0;
 const RAINBOW_INK: i32 = 1;
 
 impl Renderer {
@@ -48,7 +48,7 @@ impl Renderer {
                 vk::SubpassContents::INLINE,
             );
         }
-        self.draw_fullscreen(pipeline, self.desc_set, &src.texture_uv([1.0, 1.0, 0.0, 0.0]));
+        self.draw_fullscreen(pipeline, self.desc_set, src, &paper_geom::View::default().uv);
         unsafe { self.device.cmd_end_render_pass(self.cmd) };
         self.release_imports(&[src]);
         self.end_and_submit(&waits)?;
@@ -120,7 +120,11 @@ impl Renderer {
     fn resolve_src<'a>(src: &Src<'a>) -> Result<Option<AvvkFrame<'a>>> {
         match src {
             Src::Avvk(frame) => Ok(Some(avvk_frame(frame)?)),
-            Src::Imported(_) | Src::Views(_, _) | Src::Rgba(_) | Src::Drawing { .. } => Ok(None),
+            Src::Imported(..)
+            | Src::Views(..)
+            | Src::Rgba(_)
+            | Src::Scene(..)
+            | Src::Drawing { .. } => Ok(None),
         }
     }
 
@@ -128,7 +132,7 @@ impl Renderer {
     fn imported_frames<'a>(srcs: &[&'a Src<'a>]) -> Vec<&'a FrameImages> {
         let mut frames: Vec<&FrameImages> = Vec::new();
         for src in srcs {
-            let Src::Imported(frame) = src else {
+            let Src::Imported(frame, _) = src else {
                 continue;
             };
             if !frames.iter().any(|known| known.luma_img == frame.luma_img) {
@@ -177,7 +181,7 @@ impl Renderer {
     }
 
     #[cfg(feature = "shared-device")]
-    fn release_imports(&self, srcs: &[&Src]) {
+    pub(super) fn release_imports(&self, srcs: &[&Src]) {
         let frames = Self::imported_frames(srcs);
         if frames.is_empty() {
             return;
@@ -218,7 +222,7 @@ impl Renderer {
     }
 
     #[cfg(feature = "shared-device")]
-    fn note_imports(srcs: &[&Src]) {
+    pub(super) fn note_imports(srcs: &[&Src]) {
         for frame in Self::imported_frames(srcs) {
             frame.ready.set(true);
         }
@@ -227,7 +231,7 @@ impl Renderer {
     #[cfg(feature = "shared-device")]
     fn present_pipeline(&self, src: &Src) -> vk::Pipeline {
         match src {
-            Src::Rgba(_) | Src::Drawing { .. } => self.pipeline_rgba,
+            Src::Rgba(_) | Src::Scene(..) | Src::Drawing { .. } => self.pipeline_rgba,
             _ => self.pipeline,
         }
     }
@@ -235,7 +239,7 @@ impl Renderer {
     #[cfg(feature = "shared-device")]
     fn fade_pipeline(&self, src: &Src) -> vk::Pipeline {
         match src {
-            Src::Rgba(_) | Src::Drawing { .. } => self.pipeline_rgba_fade,
+            Src::Rgba(_) | Src::Scene(..) | Src::Drawing { .. } => self.pipeline_rgba_fade,
             _ => self.pipeline_fade,
         }
     }
@@ -256,11 +260,11 @@ impl Renderer {
         avf: &Option<AvvkFrame<'_>>,
     ) -> Result<()> {
         match (src, avf) {
-            (Src::Imported(frame), _) => {
+            (Src::Imported(frame, _), _) => {
                 self.write_view_set(set, frame.luma_view, frame.chroma_view);
                 Ok(())
             }
-            (Src::Views(lv, cv), _) => {
+            (Src::Views(lv, cv, _), _) => {
                 self.write_view_set(set, *lv, *cv);
                 Ok(())
             }
@@ -272,13 +276,17 @@ impl Renderer {
                 self.write_view_set(set, *view, *view);
                 Ok(())
             }
-            (Src::Avvk(_), Some(avf)) => self.write_plane_set(set, avf.image),
+            (Src::Scene(view, grade), _) => {
+                self.write_view_set(set, *view, grade.lut.map_or(*view, |(lut, _)| lut));
+                Ok(())
+            }
+            (Src::Avvk(_), Some(avf)) => self.write_plane_set(set, avf.image, avf.frame.format(0)),
             (Src::Avvk(_), None) => Err(anyhow!("unresolved avvk src")),
         }
     }
 
     #[cfg(feature = "shared-device")]
-    fn finish_target(&mut self, target: &RenderTarget, export: &mut ExportImage) {
+    pub(super) fn finish_target(&mut self, target: &RenderTarget, export: &mut ExportImage) {
         self.record_overlay(target);
         if export.direct_render {
             self.release_direct_export(export);
@@ -295,7 +303,6 @@ impl Renderer {
         src: &Src,
         uv: [f32; 4],
     ) -> Result<()> {
-        let uv = src.texture_uv(uv);
         self.ensure_src_pipelines(&[src])?;
         self.wait_render()?;
         let avf = Self::resolve_src(src)?;
@@ -313,7 +320,7 @@ impl Renderer {
             self.sample_barrier(&[avf.read_barrier()], vk::PipelineStageFlags::FRAGMENT_SHADER);
         }
         self.begin_clear_pass(rt.framebuffer);
-        self.draw_fullscreen(self.present_pipeline(src), self.desc_set, &uv);
+        self.draw_fullscreen(self.present_pipeline(src), self.desc_set, src, &uv);
         unsafe { self.device.cmd_end_render_pass(self.cmd) };
         self.release_imports(&[src]);
         self.finish_target(rt, export);
@@ -327,7 +334,28 @@ impl Renderer {
     }
 
     #[cfg(feature = "shared-device")]
-    fn begin_pair<'a>(
+    pub(super) fn submit_pair(
+        &mut self,
+        rt: &RenderTarget,
+        export: &mut ExportImage,
+        sources: [&Src; 2],
+        waits: &WaitSems,
+        frames: [Option<AvvkFrame>; 2],
+    ) -> Result<()> {
+        self.release_imports(&sources);
+        self.finish_target(rt, export);
+        self.stamp_end();
+        self.end_and_submit(waits)?;
+        Self::note_imports(&sources);
+        export.ready = true;
+        for avf in frames.into_iter().flatten() {
+            avf.commit_sampled();
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "shared-device")]
+    pub(super) fn begin_pair<'a>(
         &mut self,
         export: &ExportImage,
         src_a: &Src<'a>,
@@ -340,6 +368,7 @@ impl Renderer {
             avf.push_wait_sems(&mut waits);
         }
         self.begin_frame_cmd()?;
+        self.stamp_start();
         if export.direct_render {
             self.acquire_direct_export(export);
         }
@@ -360,8 +389,6 @@ impl Renderer {
         uv_b: [f32; 4],
         mix: f32,
     ) -> Result<()> {
-        let uv_a = src_a.texture_uv(uv_a);
-        let uv_b = src_b.texture_uv(uv_b);
         self.ensure_transition_pipelines()?;
         self.ensure_src_pipelines(&[src_a, src_b])?;
         let (avf_a, avf_b, waits) = self.begin_pair(export, src_a, src_b)?;
@@ -370,20 +397,12 @@ impl Renderer {
             self.sample_barrier(&barriers, vk::PipelineStageFlags::FRAGMENT_SHADER);
         }
         self.begin_clear_pass(rt.framebuffer);
-        self.draw_fullscreen(self.present_pipeline(src_a), self.desc_set, &uv_a);
+        self.draw_fullscreen(self.present_pipeline(src_a), self.desc_set, src_a, &uv_a);
         let mix = mix.clamp(0.0, 1.0);
         unsafe { self.device.cmd_set_blend_constants(self.cmd, &[mix, mix, mix, mix]) };
-        self.draw_fullscreen(self.fade_pipeline(src_b), self.desc_set_b, &uv_b);
+        self.draw_fullscreen(self.fade_pipeline(src_b), self.desc_set_b, src_b, &uv_b);
         unsafe { self.device.cmd_end_render_pass(self.cmd) };
-        self.release_imports(&[src_a, src_b]);
-        self.finish_target(rt, export);
-        self.end_and_submit(&waits)?;
-        Self::note_imports(&[src_a, src_b]);
-        export.ready = true;
-        for avf in avf_a.into_iter().chain(avf_b) {
-            avf.commit_sampled();
-        }
-        Ok(())
+        self.submit_pair(rt, export, [src_a, src_b], &waits, [avf_a, avf_b])
     }
 
     #[cfg(feature = "shared-device")]
@@ -398,10 +417,16 @@ impl Renderer {
         progress: f32,
         fx: usize,
     ) -> Result<()> {
-        let uv_a = src_a.texture_uv(uv_a);
-        let uv_b = src_b.texture_uv(uv_b);
+        if let Some(take) = crate::vk::takes::take(fx) {
+            let frame =
+                super::take::TakeFrame { sources: [src_a, src_b], uvs: [uv_a, uv_b], progress, fx };
+            return self.render_take_to(rt, export, &frame, &take);
+        }
         let pipe = self.effect_pipeline(fx)?;
-        self.prepare_transition(fx)?;
+        if !self.transition_prepared(fx) {
+            self.prepare_transition(fx, None)?;
+        }
+        self.refresh_rain_table(fx)?;
         let (layout, environment) = self.transition_bindings(fx)?;
         let (avf_a, avf_b, waits) = self.begin_pair(export, src_a, src_b)?;
         let mut drawn = None;
@@ -416,36 +441,35 @@ impl Renderer {
         if !barriers.is_empty() {
             self.sample_barrier(&barriers, vk::PipelineStageFlags::FRAGMENT_SHADER);
         }
-        self.begin_clear_pass(rt.framebuffer);
+        crate::transition_colours::refresh(
+            &mut self.transition_colours,
+            &mut self.colours_revision,
+        );
         let push = EffectPush {
-            res: [self.extent.width as f32, self.extent.height as f32],
-            progress: progress.clamp(0.0, 1.0),
             style: fx as i32,
             pid_base: match src_b {
-                Src::Drawing { focus, .. } => {
-                    let [x, y] = focus.map(|value| (value * f32::from(u16::MAX)).round() as u16);
-                    i32::from_ne_bytes((u32::from(x) | (u32::from(y) << u16::BITS)).to_ne_bytes())
-                }
+                Src::Drawing { focus, .. } => i32::from_ne_bytes(unorm_pair(*focus).to_ne_bytes()),
                 _ => 0,
             },
-            fill: crate::fill_flag(),
-            rgba_a: i32::from(src_a.is_rgba()),
-            rgba_b: i32::from(src_b.is_rgba()),
-            uv_a,
-            uv_b,
             colours: match src_b {
-                Src::Drawing { colours, .. } => [packed(colours.paper), packed(colours.ink)],
-                _ => [0; 2],
+                Src::Drawing { colours, .. } => [packed(colours.paper), packed(colours.ink), 0],
+                _ => paper_shaders::effect_name(fx)
+                    .and_then(|name| self.transition_colours.slots(name))
+                    .map_or([0; MAX_COLOUR_SLOTS], |slots| slots.map(packed)),
             },
             clock: match src_b {
                 Src::Drawing { strokes, .. } => progress.clamp(0.0, 1.0) * strokes.seconds,
                 _ => 0.0,
             },
+            ink_uv: src_b.ink_uv(uv_b),
             ink_style: match src_b {
                 Src::Drawing { strokes, .. } if strokes.ink == DrawingInk::Rainbow => RAINBOW_INK,
                 _ => PLAIN_INK,
             },
+            ..EffectPush::pair(self.extent, progress.clamp(0.0, 1.0), [src_a, src_b], [uv_a, uv_b])
         };
+        self.record_prepasses(layout, &push)?;
+        self.begin_clear_pass(rt.framebuffer);
         unsafe {
             self.device.cmd_bind_descriptor_sets(
                 self.cmd,
@@ -476,16 +500,9 @@ impl Renderer {
             self.device.cmd_draw(self.cmd, 3, 1, 0, 0);
             self.device.cmd_end_render_pass(self.cmd);
         }
-        self.release_imports(&[src_a, src_b]);
-        self.finish_target(rt, export);
-        self.end_and_submit(&waits)?;
+        self.submit_pair(rt, export, [src_a, src_b], &waits, [avf_a, avf_b])?;
         if let (Some(t), Src::Drawing { strokes, .. }) = (drawn, src_b) {
             strokes.drawn.set(Some(t));
-        }
-        Self::note_imports(&[src_a, src_b]);
-        export.ready = true;
-        for avf in avf_a.into_iter().chain(avf_b) {
-            avf.commit_sampled();
         }
         Ok(())
     }
@@ -502,8 +519,6 @@ impl Renderer {
         progress: f32,
         style: i32,
     ) -> Result<()> {
-        let uv_a = src_a.texture_uv(uv_a);
-        let uv_b = src_b.texture_uv(uv_b);
         self.ensure_transition_pipelines()?;
         let (avf_a, avf_b, waits) = self.begin_pair(export, src_a, src_b)?;
         let barriers: Vec<_> = avf_a.iter().chain(&avf_b).map(AvvkFrame::read_barrier).collect();
@@ -516,18 +531,9 @@ impl Renderer {
         self.begin_clear_pass(rt.framebuffer);
         let (base, count) = paper_shaders::sand_window(style, progress);
         let push = EffectPush {
-            res: [self.extent.width as f32, self.extent.height as f32],
-            progress,
             style,
             pid_base: base,
-            fill: crate::fill_flag(),
-            rgba_a: i32::from(src_a.is_rgba()),
-            rgba_b: i32::from(src_b.is_rgba()),
-            uv_a,
-            uv_b,
-            colours: [0; 2],
-            clock: 0.0,
-            ink_style: PLAIN_INK,
+            ..EffectPush::pair(self.extent, progress, [src_a, src_b], [uv_a, uv_b])
         };
         unsafe {
             self.device.cmd_bind_descriptor_sets(
@@ -563,15 +569,7 @@ impl Renderer {
             self.device.cmd_draw(self.cmd, count as u32, 1, 0, 0);
             self.device.cmd_end_render_pass(self.cmd);
         }
-        self.release_imports(&[src_a, src_b]);
-        self.finish_target(rt, export);
-        self.end_and_submit(&waits)?;
-        Self::note_imports(&[src_a, src_b]);
-        export.ready = true;
-        for avf in avf_a.into_iter().chain(avf_b) {
-            avf.commit_sampled();
-        }
-        Ok(())
+        self.submit_pair(rt, export, [src_a, src_b], &waits, [avf_a, avf_b])
     }
 
     #[cfg(feature = "shared-device")]
@@ -668,6 +666,9 @@ impl Renderer {
                 self.device.destroy_image_view(cv, None);
             }
         }
+        if let Some(recode) = &mut self.recode {
+            recode.retire();
+        }
         Ok(())
     }
 
@@ -675,34 +676,64 @@ impl Renderer {
     pub(in crate::vk::draw) fn plane_views_for(
         &mut self,
         image: vk::Image,
+        format: vk::Format,
     ) -> Result<(vk::ImageView, vk::ImageView)> {
         if let Some(views) = self.plane_views.get(&image.as_raw()) {
             return Ok(*views);
         }
-        let make = |format: vk::Format, aspect: vk::ImageAspectFlags| -> Result<vk::ImageView> {
-            unsafe {
-                self.device
-                    .create_image_view(
-                        &vk::ImageViewCreateInfo::default()
-                            .image(image)
-                            .view_type(vk::ImageViewType::TYPE_2D)
-                            .format(format)
-                            .subresource_range(vk::ImageSubresourceRange {
-                                aspect_mask: aspect,
-                                base_mip_level: 0,
-                                level_count: 1,
-                                base_array_layer: 0,
-                                layer_count: 1,
-                            }),
-                        None,
-                    )
-                    .context("plane view")
-            }
-        };
-        let lv = make(vk::Format::R8_UNORM, vk::ImageAspectFlags::PLANE_0)?;
-        let cv = make(vk::Format::R8G8_UNORM, vk::ImageAspectFlags::PLANE_1)?;
-        self.plane_views.insert(image.as_raw(), (lv, cv));
-        Ok((lv, cv))
+        let views = plane_views(&self.device, image, format, vk::ImageUsageFlags::SAMPLED)?;
+        self.plane_views.insert(image.as_raw(), views);
+        Ok(views)
+    }
+}
+
+pub(in crate::vk) fn plane_views(
+    device: &ash::Device,
+    image: vk::Image,
+    format: vk::Format,
+    usage: vk::ImageUsageFlags,
+) -> Result<(vk::ImageView, vk::ImageView)> {
+    let make = |format: vk::Format, aspect: vk::ImageAspectFlags| -> Result<vk::ImageView> {
+        let mut usage = vk::ImageViewUsageCreateInfo::default().usage(usage);
+        unsafe {
+            device
+                .create_image_view(
+                    &vk::ImageViewCreateInfo::default()
+                        .push_next(&mut usage)
+                        .image(image)
+                        .view_type(vk::ImageViewType::TYPE_2D)
+                        .format(format)
+                        .subresource_range(vk::ImageSubresourceRange {
+                            aspect_mask: aspect,
+                            base_mip_level: 0,
+                            level_count: 1,
+                            base_array_layer: 0,
+                            layer_count: 1,
+                        }),
+                    None,
+                )
+                .context("plane view")
+        }
+    };
+    let (luma, chroma) = plane_formats(format);
+    let lv = make(luma, vk::ImageAspectFlags::PLANE_0)?;
+    match make(chroma, vk::ImageAspectFlags::PLANE_1) {
+        Ok(cv) => Ok((lv, cv)),
+        Err(err) => {
+            unsafe { device.destroy_image_view(lv, None) };
+            Err(err)
+        }
+    }
+}
+
+fn plane_formats(format: vk::Format) -> (vk::Format, vk::Format) {
+    match format {
+        vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16
+        | vk::Format::G12X4_B12X4R12X4_2PLANE_420_UNORM_3PACK16
+        | vk::Format::G16_B16R16_2PLANE_420_UNORM => {
+            (vk::Format::R16_UNORM, vk::Format::R16G16_UNORM)
+        }
+        _ => (vk::Format::R8_UNORM, vk::Format::R8G8_UNORM),
     }
 }
 
@@ -710,3 +741,7 @@ fn packed(rgb: [u8; 3]) -> u32 {
     let [r, g, b] = rgb;
     u32::from_le_bytes([r, g, b, u8::MAX])
 }
+
+#[cfg(test)]
+#[path = "targets_tests.rs"]
+mod tests;

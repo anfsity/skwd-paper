@@ -5,10 +5,14 @@ mod cookie;
 mod fx_builder;
 mod fx_chain;
 mod fx_pool;
+mod lead;
+mod look;
+pub(crate) use look::StillLook;
 mod material;
 mod media;
 mod mesh;
 mod mouse;
+pub(super) mod preview_clip;
 mod properties;
 mod reflection;
 mod resize;
@@ -19,6 +23,8 @@ mod sprite_stream;
 mod stream_frame;
 use stream_frame::{FrameStatus, StreamFrame};
 mod text;
+mod textures;
+use textures::SceneTextures;
 mod video;
 mod volume;
 
@@ -27,11 +33,11 @@ use self::fx_pool::{FxPool, Lease, Starvation};
 use super::dmabuf_helpers::{create_buffers, init_free_buffers, monotonic_ns};
 use super::model::StartFade;
 use super::readiness::{signal_ready, signal_swap_failure};
-use crate::dmabuf::{DRM_MOD_INVALID, DRM_MOD_LINEAR, xr24_export_modifiers};
+use crate::dmabuf::{Colours, DRM_MOD_INVALID, DRM_MOD_LINEAR, xr24_export_modifiers};
 use crate::fill::{fill_mode, mode_uv};
 use crate::{ctl, decode, shared, vk, wayland};
 use anyhow::{Context, Result, anyhow};
-use paper_geom::FillMode;
+use paper_geom::{FillMode, View};
 use paper_scene::effect_lifetime::{self as lifetime, Target as FxTargetId, TargetPlan};
 use paper_scene::effects::{CompositeBuffer, EffectBind, FBO_MAX_EXTENT};
 use paper_scene::matrix::{Mat4, mat4_mul};
@@ -47,11 +53,58 @@ use std::time::{Duration, Instant};
 const SCENE_LIMIT_ENV: &str = "SKWD_VK_SCENE_MAX";
 const SCENE_DEFAULT_LIMIT: u32 = 4096;
 const SCENE_MIN_LIMIT: u32 = 256;
-const SCENE_FRAME_DT_MIN: f32 = 1.0 / 240.0;
-const SCENE_FRAME_DT_MAX: f32 = paper_scene::puppet::spring::MAX_STEP_SECONDS;
+use paper_scene::script::{SCENE_FRAME_DT_MAX, SCENE_FRAME_DT_MIN};
+
+const SCENE_CLOCK_WRAP: f64 = 432_000.0;
+
+const SCENE_FPS_ENV: &str = "SKWD_PAPER_WE_FPS";
+const DEFAULT_SCENE_FPS: u32 = 30;
+const MAX_SCENE_FPS: u32 = 240;
+
+fn scene_fps() -> u32 {
+    std::env::var(SCENE_FPS_ENV)
+        .ok()
+        .and_then(|text| text.parse::<u32>().ok())
+        .unwrap_or(DEFAULT_SCENE_FPS)
+        .clamp(1, MAX_SCENE_FPS)
+}
+
+fn frame_dt(elapsed: Duration) -> f32 {
+    scene_dt(elapsed.as_secs_f32())
+}
+
+fn rate_dt(elapsed: Duration, rate: f32) -> f32 {
+    scene_dt(frame_dt(elapsed) * rate)
+}
+
+fn scene_dt(seconds: f32) -> f32 {
+    seconds.clamp(SCENE_FRAME_DT_MIN, SCENE_FRAME_DT_MAX)
+}
+
+#[derive(Default)]
+struct SceneClock {
+    seconds: f64,
+}
+
+impl SceneClock {
+    fn starting(lead: Option<Duration>) -> Self {
+        Self { seconds: lead.map_or(0.0, |lead| lead.as_secs_f64()) % SCENE_CLOCK_WRAP }
+    }
+
+    fn now(&self) -> f32 {
+        self.seconds as f32
+    }
+
+    fn advance(&mut self, dt: f32) -> f32 {
+        self.seconds += f64::from(dt);
+        if self.seconds > SCENE_CLOCK_WRAP {
+            self.seconds = 0.0;
+        }
+        self.now()
+    }
+}
 const PARTICLE_PIPELINES_KEY: &str = "particle_shader_pipelines";
 const ORTHOGRAPHIC_EYE_Z: f32 = 2000.0;
-const EFFECT_MIN_EXTENT: u32 = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct SceneFadeStep {
@@ -83,6 +136,8 @@ const FX_MODEL_PROJECTION: &str = paper_scene::effects::material::PUPPET_MATRICE
 const FX_VIEW_PROJECTION: &str = paper_scene::effects::material::PUPPET_MATRICES[2];
 const FX_VIEW_UP: &str = "g_ViewUp";
 const FX_VIEW_RIGHT: &str = "g_ViewRight";
+const FX_VIEW_FORWARD: &str = "g_ViewForward";
+const SCENE_VIEW_FORWARD: [f32; 3] = [0.0, 0.0, -1.0];
 const FX_NORMAL_MATRIX: &str = paper_scene::effects::material::PUPPET_NORMAL_MATRICES[0];
 const FX_LAYER_MODEL: &str = "g_LayerModelMatrix";
 const FX_MODEL_INVERSE: &str = "g_ModelMatrixInverse";
@@ -95,6 +150,12 @@ const FX_TEXTURE_PROJECTION: &str = "g_EffectTextureProjectionMatrix";
 const FX_TEXTURE_INVERSE: &str = "g_EffectTextureProjectionMatrixInverse";
 const MATRIX_COLUMN_COMPONENTS: usize = 4;
 const PARTICLE_SEED: u32 = 0x9E37_79B9;
+const PARTICLE_NEAR_FADE: &str = "g_ParticleNearFadePlane";
+const NEAR_FADE_DEPTH: f32 = 0.05;
+const PERSPECTIVE_PARTICLE_NEAR: f32 = 5.0;
+const ORTHO_NEAR_FADE: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
+const PERSPECTIVE_OBJECT_FAR: f32 = 15_000.0;
+const PERSPECTIVE_OBJECT_FAR_MARGIN: f32 = 1000.0;
 const DYNAMIC_CAMERA_ENGINE_UNAVAILABLE: &str =
     "dynamic particle engine unavailable for authored camera";
 
@@ -126,8 +187,9 @@ struct LayerFx {
     base_quad: vk::SceneQuad,
     text_backdrop: Option<vk::SceneQuad>,
     verts: Option<vk::QuadBuffer>,
-    presentation: Option<usize>,
+    presentation: Option<Presentation>,
     presentation_inputs: Vec<FxTargetId>,
+    composite: Option<(vk::EffectPipeline, paper_scene::effects::PassMeta)>,
     inputs: Vec<Vec<usize>>,
     fbos: Vec<(String, FxTargetStorage)>,
     fbo_clears: Vec<Option<[f32; 4]>>,
@@ -158,6 +220,7 @@ struct LayerFx {
     parked: Option<[f32; 4]>,
     snapshot: bool,
     passthrough: bool,
+    gate: Vec<usize>,
     copy_background: bool,
     base_scene_input: bool,
     base_blend: Option<vk::SceneBlend>,
@@ -172,9 +235,26 @@ struct LayerFx {
 }
 
 #[derive(Clone, Copy)]
+struct FxSettings {
+    dimensions: SceneDimensions,
+    scene_lights: ([f32; 3], [f32; 3]),
+    pointer_scene: bool,
+    pass_cap: usize,
+    fx_limit: usize,
+    dynamic_chains: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Presentation {
+    Pass(usize),
+    Composite,
+}
+
+#[derive(Clone, Copy)]
 struct MeshBlend {
     pass: usize,
     image: [f32; 2],
+    quad: bool,
 }
 
 struct LiveText {
@@ -400,13 +480,13 @@ impl PuppetGroup {
         )?;
         anyhow::ensure!(
             spring.step(
-                &self.puppet.mesh.springs,
-                &self.puppet.mesh.bones,
+                &self.puppet.mesh,
                 &mut self.spring_world,
                 &paper_scene::puppet::spring::Frame {
                     dt,
                     owner,
                     scale: paper_scene::puppet::spring::owner_scale(owner),
+                    samples: &self.samples,
                 },
             ),
             paper_scene::puppet::spring::POSE_INVALID
@@ -456,6 +536,20 @@ impl FxTargetStorage {
         match self {
             Self::Owned(target) => Some(target),
             Self::Pooled(pooled) => pool.target(pooled.lease?),
+            Self::Released => None,
+        }
+    }
+
+    fn shape(&self) -> Option<((u32, u32), bool, ash::vk::Format)> {
+        match self {
+            Self::Owned(target) => {
+                Some(((target.extent.width, target.extent.height), target.repeat, target.format))
+            }
+            Self::Pooled(PooledTarget { class, .. }) => Some((
+                (class.width, class.height),
+                class.repeat,
+                ash::vk::Format::from_raw(class.format),
+            )),
             Self::Released => None,
         }
     }
@@ -557,6 +651,13 @@ fn merge_pending_clears(
 }
 
 impl LayerFx {
+    fn writes_alpha(&self) -> bool {
+        self.passes
+            .iter()
+            .zip(&self.owner)
+            .any(|(pass, owner)| pass.writes_alpha() && self.effects[*owner].visible)
+    }
+
     fn allocation_bytes(&self) -> u64 {
         self.target_ids()
             .filter_map(|target| self.target_storage(target).owned())
@@ -697,6 +798,13 @@ impl LayerFx {
         }
     }
 
+    fn chain_extent(&self, id: Option<FxTargetId>, size: (u32, u32)) -> (u32, u32) {
+        match id {
+            Some(FxTargetId::Fbo(slot)) => self.fbo_specs[slot].extent(size),
+            _ => size,
+        }
+    }
+
     fn target_ids(&self) -> impl Iterator<Item = FxTargetId> + '_ {
         [FxTargetId::Ping, FxTargetId::Pong]
             .into_iter()
@@ -834,9 +942,21 @@ fn layer_sampling(is_text: bool) -> vk::MipSampling {
     if is_text { vk::MipSampling::Disabled } else { vk::MipSampling::Anisotropic }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct MediaKey {
+    kind: paper_scene::model::MediaTexture,
+    placeholder: std::sync::Arc<paper_scene::tex::Pixels>,
+}
+
+impl MediaKey {
+    fn of(texture: &paper_scene::model::Texture) -> Option<Self> {
+        Some(Self { kind: texture.system_texture?, placeholder: texture.pixels.clone() })
+    }
+}
+
 struct TextureInterner<'a> {
     device: Option<&'a shared::SharedDevice>,
-    media_slots: HashMap<paper_scene::model::MediaTexture, usize>,
+    media_slots: HashMap<MediaKey, usize>,
     videos: Vec<video::VideoTexture>,
     video_slots: HashMap<(video::VideoKey, bool, bool), usize>,
     slots: HashMap<TextureKey, usize>,
@@ -860,7 +980,7 @@ impl<'a> TextureInterner<'a> {
     fn intern_key(
         &mut self,
         renderer: &mut vk::Renderer,
-        textures: &mut Vec<vk::SceneTexture>,
+        textures: &mut SceneTextures,
         key: TextureKey,
     ) -> std::result::Result<usize, (anyhow::Error, TextureKey)> {
         if let Some((stored, &slot)) = self.slots.get_key_value(&key) {
@@ -879,8 +999,7 @@ impl<'a> TextureInterner<'a> {
             Ok(uploaded) => uploaded,
             Err(err) => return Err((err, key)),
         };
-        let slot = textures.len();
-        textures.push(uploaded);
+        let slot = textures.push(uploaded);
         self.slots.insert(key, slot);
         Ok(slot)
     }
@@ -888,22 +1007,21 @@ impl<'a> TextureInterner<'a> {
     fn intern_texture(
         &mut self,
         renderer: &mut vk::Renderer,
-        textures: &mut Vec<vk::SceneTexture>,
+        textures: &mut SceneTextures,
         texture: &mut paper_scene::model::Texture,
         sampling: vk::MipSampling,
     ) -> Result<usize> {
-        if let Some(kind) = texture.system_texture {
-            if let Some(slot) = self.media_slots.get(&kind) {
+        if let Some(key) = MediaKey::of(texture) {
+            if let Some(slot) = self.media_slots.get(&key) {
                 return Ok(*slot);
             }
-            let slot = textures.len();
-            textures.push(renderer.create_scene_texture_pixels(
+            let slot = textures.push(renderer.create_scene_texture_pixels(
                 &texture.pixels,
                 true,
                 false,
                 vk::MipSampling::Disabled,
             )?);
-            self.media_slots.insert(kind, slot);
+            self.media_slots.insert(key, slot);
             return Ok(slot);
         }
         if let Some(payload) = &texture.video {
@@ -918,8 +1036,7 @@ impl<'a> TextureInterner<'a> {
                 texture.nearest,
             )?;
             let texture_slot = video.view_slot(renderer)?;
-            let slot = textures.len();
-            textures.push(texture_slot);
+            let slot = textures.push(texture_slot);
             self.videos.push(video);
             self.video_slots.insert(key, slot);
             return Ok(slot);
@@ -938,7 +1055,7 @@ impl<'a> TextureInterner<'a> {
     fn intern_rgba(
         &mut self,
         renderer: &mut vk::Renderer,
-        textures: &mut Vec<vk::SceneTexture>,
+        textures: &mut SceneTextures,
         key: TextureKey,
     ) -> Result<usize> {
         self.intern_key(renderer, textures, key).map_err(|(err, _)| err)
@@ -1043,7 +1160,7 @@ fn particle_engines(
     system: &mut paper_scene::particles::ParticleSystem,
     texture: &paper_scene::model::Texture,
     renderer: &mut vk::Renderer,
-    textures: &mut Vec<vk::SceneTexture>,
+    textures: &mut SceneTextures,
     texture_interner: &mut TextureInterner<'_>,
     mirrored: bool,
 ) -> Vec<ParticleEngine> {
@@ -1110,7 +1227,7 @@ fn particle_engine(
     pass: &mut paper_scene::effects::EffectPass,
     texture: &paper_scene::model::Texture,
     renderer: &mut vk::Renderer,
-    textures: &mut Vec<vk::SceneTexture>,
+    textures: &mut SceneTextures,
     texture_interner: &mut TextureInterner<'_>,
 ) -> Option<ParticleEngine> {
     let render_var1 = sprite_grid(texture);
@@ -1206,7 +1323,7 @@ struct ParticleGroup {
     prewarm_steps: usize,
     prewarm_dt: f32,
     dynamic_slots: Option<Vec<usize>>,
-    media_kinds: Vec<paper_scene::model::MediaTexture>,
+    media_kinds: Vec<MediaKey>,
     dynamic_videos: Vec<video::VideoTexture>,
 }
 
@@ -1268,6 +1385,7 @@ struct ParticleParent {
 
 struct ParticleStep<'a> {
     dt: f32,
+    fps: u32,
     frame: u32,
     clock: paper_scene::effects::FrameClock,
     mouse: Option<&'a mouse::SceneMouse>,
@@ -1315,7 +1433,7 @@ fn advance_particles(
     step: &ParticleStep<'_>,
     query: &mut dyn FnMut(&paper_scene::particles::image::ImageSource),
 ) {
-    let &ParticleStep { dt, frame, clock, mouse, audio, prewarm_step } = step;
+    let &ParticleStep { dt, fps, frame, clock, mouse, audio, prewarm_step } = step;
     for index in 0..groups.len() {
         let (before, after) = groups.split_at_mut(index);
         let group = &mut after[0];
@@ -1346,6 +1464,7 @@ fn advance_particles(
         }
         let dt = if prewarm_step.is_some() { group.prewarm_dt } else { dt };
         group.sim.set_scene_frame(frame);
+        group.sim.set_fps_cap(fps);
         group.sim.set_scene_clock(clock);
         group.camera_offset = if let Some(binding) = &group.parent {
             before[binding.index].camera_offset
@@ -1376,6 +1495,7 @@ fn advance_particles(
 fn prewarm_particles(
     groups: &mut [ParticleGroup],
     frame: u32,
+    fps: u32,
     clock: paper_scene::effects::FrameClock,
 ) {
     for group in groups.iter_mut().filter(|group| group.prewarm_steps > 0) {
@@ -1386,6 +1506,7 @@ fn prewarm_particles(
             groups,
             &ParticleStep {
                 dt: 0.0,
+                fps,
                 frame,
                 clock,
                 mouse: None,
@@ -1450,11 +1571,41 @@ fn particle_eye(
     }
 }
 
+#[derive(Clone, Copy)]
+struct ClipDepth {
+    scale: f32,
+    offset: f32,
+}
+
+impl ClipDepth {
+    fn reversed(near: f32, far: f32) -> Self {
+        let scale = near / (far - near);
+        Self { scale, offset: far * scale }
+    }
+
+    fn near_fade(self, near: f32) -> [f32; 4] {
+        let z = -near / (NEAR_FADE_DEPTH * self.offset);
+        [0.0, 0.0, z, z * self.scale + NEAR_FADE_DEPTH.recip()]
+    }
+}
+
+fn object_depth(eye_distance: f32) -> ClipDepth {
+    let far = PERSPECTIVE_OBJECT_FAR.max(eye_distance + PERSPECTIVE_OBJECT_FAR_MARGIN);
+    ClipDepth::reversed(PERSPECTIVE_PARTICLE_NEAR, far)
+}
+
+fn particle_near_fade(camera: Option<Camera>, object: Option<ClipDepth>) -> [f32; 4] {
+    match (camera, object) {
+        (Some(camera), _) => ClipDepth::reversed(camera.near, camera.far).near_fade(camera.near),
+        (None, Some(depth)) => depth.near_fade(PERSPECTIVE_PARTICLE_NEAR),
+        (None, None) => ORTHO_NEAR_FADE,
+    }
+}
+
 struct PerspectiveSpec {
     vertical_scale: f32,
     aspect: f32,
-    depth: f32,
-    depth_offset: f32,
+    depth: ClipDepth,
     d3d_clip: bool,
 }
 
@@ -1471,11 +1622,11 @@ fn perspective_matrix(spec: &PerspectiveSpec) -> Mat4 {
         0.0,
         0.0,
         0.0,
-        spec.depth,
+        spec.depth.scale,
         -1.0,
         0.0,
         0.0,
-        spec.depth_offset,
+        spec.depth.offset,
         0.0,
     ]
 }
@@ -1483,16 +1634,11 @@ fn perspective_matrix(spec: &PerspectiveSpec) -> Mat4 {
 fn scene_perspective(source: [f32; 4], fov: f32, d3d_clip: bool) -> Mat4 {
     let [x, y, w, h] = source;
     let (w, h) = (w.max(1.0), h.max(1.0));
-    let (near, far) = (1.0f32, 100_000.0f32);
     let [eye_x, eye_y, eye_distance] = perspective_eye([x, y, w, h], fov);
-    let f = eye_distance / (h * 0.5);
-    let a = far / (near - far);
-    let b = near * far / (near - far);
     let projection = perspective_matrix(&PerspectiveSpec {
-        vertical_scale: f,
+        vertical_scale: camera_scale(fov),
         aspect: w / h,
-        depth: a,
-        depth_offset: b,
+        depth: object_depth(eye_distance),
         d3d_clip,
     });
     let view: Mat4 = [
@@ -1564,15 +1710,24 @@ fn authored_perspective(
         camera.basis().expect("validated camera");
     let view = camera_view(camera.eye, paper_scene::model::CameraBasis { right, up, forward });
     let field = camera_scale(camera.fov);
-    let depth = camera.near / (camera.far - camera.near);
     let projection = perspective_matrix(&PerspectiveSpec {
         vertical_scale: field,
         aspect: canvas.0 / canvas.1,
-        depth,
-        depth_offset: camera.far * depth,
+        depth: ClipDepth::reversed(camera.near, camera.far),
         d3d_clip,
     });
     (mat4_mul(&projection, &view), right, up)
+}
+
+fn far_point(camera: Camera, canvas: (f32, f32), screen: [f32; 2]) -> Option<[f32; 3]> {
+    let inverse = paper_scene::matrix::mat4_inverse(&authored_perspective(camera, canvas, true).0)?;
+    let ndc = [screen[0] * 2.0 - 1.0, 1.0 - screen[1] * 2.0, 0.0, 1.0];
+    let [x, y, z, w]: [f32; MATRIX_COLUMN_COMPONENTS] = std::array::from_fn(|row| {
+        (0..MATRIX_COLUMN_COMPONENTS)
+            .map(|column| inverse[column * MATRIX_COLUMN_COMPONENTS + row] * ndc[column])
+            .sum()
+    });
+    Some([x / w, y / w, z / w])
 }
 
 fn present_uniforms(
@@ -1592,10 +1747,14 @@ struct PresentView {
     camera: Option<Camera>,
     view: vk::ClipView,
     d3d_clip: bool,
+    mirror: Option<[f32; 2]>,
 }
 
 impl PresentView {
     fn projection(&self, model: &Mat4) -> Mat4 {
+        if let Some(position) = self.mirror {
+            return self.mirrored(*model, position);
+        }
         self.camera.map_or_else(
             || {
                 let mut projection = mat4_mul(&scene_view_projection(self.canvas), model);
@@ -1608,8 +1767,26 @@ impl PresentView {
         )
     }
 
+    fn mirrored(&self, mut model: Mat4, position: [f32; 2]) -> Mat4 {
+        if let Some(camera) = self.camera {
+            flip_clip_y(&mut model);
+            let mut projection =
+                camera_projection(camera, self.canvas, &model, self.d3d_clip, self.view);
+            flip_clip_y(&mut projection);
+            return projection;
+        }
+        model[mesh::MATRIX_TRANSLATION_X] = position[0];
+        model[mesh::MATRIX_TRANSLATION_Y] = self.canvas.1 - position[1];
+        flip_clip_y(&mut model);
+        let mut projection = mat4_mul(&scene_view_projection(self.canvas), &model);
+        if self.d3d_clip {
+            flip_clip_y(&mut projection);
+        }
+        projection
+    }
+
     fn binding(&self, projection: Mat4, model: Mat4, offset: usize) -> vk::EffectProjection {
-        if self.camera.is_some() {
+        if self.camera.is_some() || self.mirror.is_some() {
             return vk::EffectProjection::fixed(projection, offset);
         }
         vk::EffectProjection::for_layer(projection, model, self.canvas, offset).viewed(self.view)
@@ -2077,7 +2254,7 @@ fn particle_frame(
 }
 
 enum FadeFrom {
-    Nv12(vk::UploadPath),
+    Nv12(vk::UploadPath, decode::picture::Picture),
     Scene(vk::PresentedTarget),
 }
 
@@ -2085,6 +2262,9 @@ struct FadeSource {
     source: FadeFrom,
     width: u32,
     height: u32,
+    seed: f32,
+    look: look::Look,
+    lut: Option<vk::SceneTexture>,
 }
 
 #[derive(Default)]
@@ -2103,6 +2283,9 @@ enum TransitionStyle {
 }
 
 struct Group {
+    shortcuts: Option<paper_scene::model::Shortcuts>,
+    settings: paper_scene::settings::Settings,
+    lut: Option<(String, vk::SceneTexture)>,
     bloom: BloomRuntime,
     volumes: Option<volume::Volumes>,
     lights: Vec<paper_scene::model::lighting::Light>,
@@ -2114,8 +2297,8 @@ struct Group {
     cookie_current: Option<(String, String)>,
     scripts: Option<script::Scripts>,
     media: Option<media::Media>,
-    media_slots: HashMap<paper_scene::model::MediaTexture, usize>,
-    static_media: HashSet<paper_scene::model::MediaTexture>,
+    media_slots: HashMap<MediaKey, usize>,
+    static_media: HashSet<MediaKey>,
     media_art: Option<paper_scene::tex::Pixels>,
     target: vk::PresentedTarget,
     scene_snapshot: Option<vk::SceneTarget>,
@@ -2123,7 +2306,7 @@ struct Group {
     scene_history: Option<vk::SceneHistory>,
     reflection: Option<mesh::Reflection>,
     mirror_fx: Vec<LayerFx>,
-    layer_poses: HashMap<usize, LayerPose>,
+    layer_poses: HashMap<usize, (LayerPose, (f32, f32))>,
     reflection_excluded: BTreeSet<usize>,
     unreflected: BTreeSet<String>,
     #[cfg(test)]
@@ -2131,22 +2314,24 @@ struct Group {
     #[cfg(test)]
     snapshot_draws: Vec<(usize, usize)>,
     frozen: bool,
+    framing: View,
     resize_inputs_static: bool,
     composed_at: f32,
     from: Option<FadeSource>,
     output_from: BTreeMap<String, FadeSource>,
     quads: Vec<vk::SceneQuad>,
     quad_scene_order: Vec<usize>,
-    textures: Vec<vk::SceneTexture>,
+    textures: SceneTextures,
     videos: Vec<video::VideoTexture>,
     video_device: video::VideoDevice,
     video_objects: HashMap<usize, usize>,
     image_videos: HashMap<usize, video::VideoTexture>,
-    passive_video_targets: Vec<(usize, vk::SceneQuad)>,
+    passive_live_targets: Vec<(usize, vk::SceneQuad)>,
     base_scene_targets: Vec<BaseLayerTarget>,
     mesh_composites: BTreeSet<(String, CompositeBuffer)>,
     passive_scene_targets: Vec<vk::SceneTarget>,
     fx: Vec<LayerFx>,
+    fx_settings: FxSettings,
     materials: Vec<material::Material>,
     meshes: Vec<mesh::MeshActor>,
     mesh_settings: mesh::Settings,
@@ -2166,9 +2351,10 @@ struct Group {
     particles: Vec<ParticleGroup>,
     spare_particle_slots: Vec<usize>,
     particle_frame: u32,
+    fps_cap: u32,
     image_samples: Vec<sampling::ImageSample>,
     animations: Vec<LayerAnimation>,
-    script_sounds: Vec<(String, paper_audio::VoiceOp)>,
+    script_sounds: Vec<script::ScriptSound>,
     audio: Option<paper_audio::Analyser>,
     system_audio: Option<bool>,
     bands: paper_audio::Bands,
@@ -2211,6 +2397,25 @@ struct ScenePresentationBuffers {
     rbs: Vec<vk::ReadbackBuf>,
     buffers: Vec<Vec<wayland_client::protocol::wl_buffer::WlBuffer>>,
     rings: Vec<SceneRing>,
+}
+
+struct ScenePresentation {
+    presenters: Vec<Presenter>,
+    memory: ScenePresentationBuffers,
+    presenter_dims: Vec<(u32, u32)>,
+    ridx: Vec<usize>,
+    dmabuf_present: bool,
+    shared_pool: bool,
+}
+
+impl ScenePresentation {
+    fn export_bytes(&self) -> u64 {
+        self.presenters
+            .iter()
+            .flat_map(|presenter| &presenter.exports)
+            .map(|export| export.allocation_size)
+            .sum()
+    }
 }
 
 struct RetiredScenePresentation {
@@ -2301,9 +2506,20 @@ impl Presenter {
         Ok(())
     }
 
-    fn present(&mut self, target: &vk::SceneTarget, buffer_index: usize) -> Result<()> {
-        let uv = mode_uv(target.extent.width, target.extent.height, self.width, self.height);
+    fn present(
+        &mut self,
+        target: &vk::SceneTarget,
+        look: &look::Look,
+        buffer_index: usize,
+    ) -> Result<()> {
+        let source = (target.extent.width, target.extent.height);
+        let uv = look.uv(
+            source,
+            (self.width, self.height),
+            mode_uv(source.0, source.1, self.width, self.height),
+        );
         if self.direct_scene_copy
+            && look.plain()
             && !self.renderer.has_overlay()
             && target.extent.width == self.width
             && target.extent.height == self.height
@@ -2319,7 +2535,8 @@ impl Presenter {
         self.ensure_render_targets()?;
         let rt_index = if self.exports[buffer_index].direct_render { buffer_index } else { 0 };
         let export = &mut self.exports[buffer_index];
-        self.renderer.render_to(&self.rts[rt_index], export, &vk::Src::Rgba(target.view), uv)
+        let src = vk::Src::Scene(target.view, look.graded(uv));
+        self.renderer.render_to(&self.rts[rt_index], export, &src, uv)
     }
 
     fn fade(
@@ -2332,26 +2549,60 @@ impl Presenter {
     ) -> Result<()> {
         let source = group.fade_source(output);
         let Some(source) = source else {
-            return self.present(&group.target, buffer_index);
+            return self.present(&group.target, &group.look(), buffer_index);
         };
+        self.renderer.seed_transition(source.seed);
         if progress >= 1.0 {
             self.renderer.clear_transition()?;
-            return self.present(&group.target, buffer_index);
+            return self.present(&group.target, &group.look(), buffer_index);
         }
         if progress <= 0.0
             && let FadeFrom::Scene(target) = &source.source
         {
             if let TransitionStyle::Effect(effect) = style {
-                self.renderer.prepare_transition(effect)?;
+                self.renderer.prepare_transition(effect, None)?;
             } else {
                 self.renderer.clear_transition()?;
             }
-            return self.present(target, buffer_index);
+            return self.present(target, &source.look, buffer_index);
         }
+        let staged = self.stage(group, Some(source))?;
         self.ensure_render_targets()?;
         let rt_index = if self.exports[buffer_index].direct_render { buffer_index } else { 0 };
-        SceneFade { group, source: Some(source), progress, style, size: [self.width, self.height] }
-            .render(&mut self.renderer, &self.rts[rt_index], &mut self.exports[buffer_index])
+        let rendered = SceneFade {
+            group,
+            source: Some(source),
+            progress,
+            style,
+            size: [self.width, self.height],
+            staged: staged.views(),
+        }
+        .render(&mut self.renderer, &self.rts[rt_index], &mut self.exports[buffer_index]);
+        staged.release(&self.renderer);
+        rendered
+    }
+
+    fn stage(&mut self, group: &Group, source: Option<&FadeSource>) -> Result<Staged> {
+        let to = self.looked(&group.target, &group.look())?;
+        let from = match source.map(|source| (&source.source, &source.look)) {
+            Some((FadeFrom::Scene(target), look)) => self.looked(target, look)?,
+            _ => None,
+        };
+        Ok(Staged { to, from })
+    }
+
+    fn looked(
+        &mut self,
+        target: &vk::SceneTarget,
+        look: &look::Look,
+    ) -> Result<Option<vk::SceneTarget>> {
+        if look.plain() {
+            return Ok(None);
+        }
+        let extent = (target.extent.width, target.extent.height);
+        let fallback = mode_uv(extent.0, extent.1, self.width, self.height);
+        let uv = look.uv(extent, (self.width, self.height), fallback);
+        look::stage(&mut self.renderer, &vk::Src::Scene(target.view, look.graded(uv)), uv).map(Some)
     }
 
     fn freeze(
@@ -2360,6 +2611,7 @@ impl Presenter {
         progress: f32,
         style: TransitionStyle,
     ) -> Result<vk::SceneTarget> {
+        let staged = self.stage(group, group.from.as_ref())?;
         let frozen = self.renderer.output_target()?;
         let (target, mut export) = self.renderer.scene_output(&frozen);
         let overlay = self.renderer.take_overlay();
@@ -2369,9 +2621,11 @@ impl Presenter {
             progress,
             style,
             size: [self.width, self.height],
+            staged: staged.views(),
         }
         .render(&mut self.renderer, &target, &mut export);
         self.renderer.restore_overlay(overlay);
+        staged.release(&self.renderer);
         rendered?;
         self.renderer.sample_output(&frozen)?;
         Ok(frozen)
@@ -2388,12 +2642,30 @@ impl Presenter {
 
 const SCENE_FADE_EASE: [f32; 2] = [3.0, -2.0];
 
+struct Staged {
+    to: Option<vk::SceneTarget>,
+    from: Option<vk::SceneTarget>,
+}
+
+impl Staged {
+    fn views(&self) -> [Option<ash::vk::ImageView>; 2] {
+        [self.to.as_ref().map(|target| target.view), self.from.as_ref().map(|target| target.view)]
+    }
+
+    fn release(self, renderer: &vk::Renderer) {
+        for target in self.to.into_iter().chain(self.from) {
+            renderer.destroy_scene_target(target);
+        }
+    }
+}
+
 struct SceneFade<'a> {
     group: &'a Group,
     source: Option<&'a FadeSource>,
     progress: f32,
     style: TransitionStyle,
     size: [u32; 2],
+    staged: [Option<ash::vk::ImageView>; 2],
 }
 
 impl SceneFade<'_> {
@@ -2403,21 +2675,41 @@ impl SceneFade<'_> {
         target: &vk::RenderTarget,
         export: &mut vk::ExportImage,
     ) -> Result<()> {
-        let Self { group, source, progress, style, size: [width, height] } = self;
-        let to_uv = mode_uv(group.target.extent.width, group.target.extent.height, width, height);
-        let to = vk::Src::Rgba(group.target.view);
+        let Self {
+            group,
+            source,
+            progress,
+            style,
+            size: [width, height],
+            staged: [to_staged, from_staged],
+        } = self;
+        let extent = (group.target.extent.width, group.target.extent.height);
+        let look = group.look();
+        let to_uv = look.uv(extent, (width, height), mode_uv(extent.0, extent.1, width, height));
+        let (to, to_uv) = match to_staged {
+            Some(view) => (vk::Src::Rgba(view), View::default().uv),
+            None => (vk::Src::Rgba(group.target.view), to_uv),
+        };
         let Some(source) = source.filter(|_| progress < 1.0) else {
             renderer.clear_transition()?;
-            return renderer.render_to(target, export, &to, to_uv);
+            let graded = vk::Src::Scene(group.target.view, look.graded(to_uv));
+            return renderer.render_to(target, export, &graded, to_uv);
         };
+        renderer.seed_transition(source.seed);
         let from = match &source.source {
-            FadeFrom::Nv12(upload) => vk::Src::Views(upload.luma_view, upload.chroma_view),
-            FadeFrom::Scene(target) => vk::Src::Rgba(target.view),
+            FadeFrom::Nv12(upload, picture) => {
+                vk::Src::Views(upload.luma_view, upload.chroma_view, *picture)
+            }
+            FadeFrom::Scene(target) => vk::Src::Rgba(from_staged.unwrap_or(target.view)),
         };
-        let from_uv = mode_uv(source.width, source.height, width, height);
+        let from_uv = if from_staged.is_some() {
+            View::default().uv
+        } else {
+            mode_uv(source.width, source.height, width, height)
+        };
         if progress <= 0.0 {
             if let TransitionStyle::Effect(effect) = style {
-                renderer.prepare_transition(effect)?;
+                renderer.prepare_transition(effect, None)?;
             } else {
                 renderer.clear_transition()?;
             }
@@ -2533,21 +2825,16 @@ impl Group {
                 let mut system = layer.system;
                 let mut texture =
                     system.texture.take().context("dynamic particle texture missing")?;
-                let mut media_kinds = texture.system_texture.into_iter().collect::<Vec<_>>();
-                if let Some(pass) = &system.pass {
-                    media_kinds.extend(
-                        pass.textures
-                            .iter()
-                            .skip(1)
-                            .flatten()
-                            .filter_map(|extra| extra.system_texture),
-                    );
+                let extras = system.pass.iter().flat_map(|pass| pass.textures.iter().skip(1));
+                let mut media_kinds = Vec::new();
+                for key in MediaKey::of(&texture)
+                    .into_iter()
+                    .chain(extras.flatten().filter_map(MediaKey::of))
+                {
+                    if !media_kinds.contains(&key) {
+                        media_kinds.push(key);
+                    }
                 }
-                media_kinds.sort_unstable_by_key(|kind| match kind {
-                    paper_scene::model::MediaTexture::Current => 0,
-                    paper_scene::model::MediaTexture::Previous => 1,
-                });
-                media_kinds.dedup();
                 let mut interner = TextureInterner::new(Some(self.video_device.shared()));
                 interner.media_slots.clone_from(&media_slots);
                 let slot = interner.intern_texture(
@@ -2634,6 +2921,7 @@ impl Group {
             prewarm_particles(
                 &mut groups,
                 self.particle_frame,
+                self.fps_cap,
                 self.frame_clock(self.composed_at, 0.0),
             );
             if media_slots.len() > self.media_slots.len() && self.media.is_none() {
@@ -2647,7 +2935,7 @@ impl Group {
                     engine.destroy(&self.renderer);
                 }
             }
-            for texture in self.textures.drain(first_texture..) {
+            for texture in self.textures.drain_from(first_texture) {
                 self.renderer.destroy_scene_texture(texture);
             }
             return Err(error);
@@ -2878,13 +3166,9 @@ impl Group {
         if history_needed && self.scene_history.is_none() {
             self.scene_history = Some(self.renderer.create_scene_history(self.target.extent)?);
         }
-        if self.scene_history.is_some() {
+        if let Some(history) = self.history_binding() {
             for fx in &mut self.fx {
-                for (slot, binding) in fx.binds.iter().flatten() {
-                    if matches!(binding, EffectBind::SceneHistory) {
-                        material::history_mips(&mut fx.uniforms, *slot);
-                    }
-                }
+                material::bind_history(fx.binds.iter().flatten(), &mut fx.uniforms, history);
             }
         }
         Ok(())
@@ -2980,13 +3264,20 @@ impl Group {
         }
     }
 
-    pub(super) fn take_script_sounds(&mut self) -> Vec<(String, paper_audio::VoiceOp)> {
+    pub(super) fn take_script_sounds(&mut self) -> Vec<script::ScriptSound> {
         std::mem::take(&mut self.script_sounds)
     }
 
     pub(super) fn apply_script_sounds(&mut self, ctl: &mut ctl::Ctl) {
-        for (id, op) in self.take_script_sounds() {
-            ctl.scene_sound(&id, op);
+        for sound in self.take_script_sounds() {
+            match sound {
+                script::ScriptSound::Op(id, op) => ctl.scene_sound(&id, op),
+                script::ScriptSound::Add(voice) => ctl.add_scene_voice(
+                    voice,
+                    self.audio.as_ref().map(paper_audio::Analyser::playback_tap),
+                ),
+                script::ScriptSound::Remove(id) => ctl.remove_scene_voice(&id),
+            }
         }
     }
 
@@ -3029,6 +3320,10 @@ impl Group {
 
     fn animated(&self) -> bool {
         self.scene_history.is_some() || self.animated_inputs()
+    }
+
+    fn history_binding(&self) -> Option<vk::HistoryBinding> {
+        self.scene_history.as_ref().map(vk::SceneHistory::binding)
     }
 
     fn reconstructable(&self) -> bool {
@@ -3179,6 +3474,7 @@ impl Group {
             &mut self.particles,
             &ParticleStep {
                 dt,
+                fps: self.fps_cap,
                 frame: self.particle_frame,
                 clock,
                 mouse: Some(&self.mouse),
@@ -3307,7 +3603,28 @@ impl Group {
                     FX_VIEW_RIGHT.to_string(),
                     authored.map_or([1.0, 0.0, 0.0], |(_, right, _)| right).to_vec(),
                 );
+                overrides.insert(
+                    FX_VIEW_FORWARD.to_string(),
+                    self.camera
+                        .and_then(Camera::basis)
+                        .map_or(SCENE_VIEW_FORWARD, |basis| basis.forward)
+                        .to_vec(),
+                );
+                overrides.insert(FX_VIEW_PROJECTION.to_string(), view_projection.to_vec());
                 overrides.insert("g_EyePosition".to_string(), self.eye.to_vec());
+                overrides.insert(
+                    PARTICLE_NEAR_FADE.to_string(),
+                    particle_near_fade(
+                        self.camera,
+                        system.perspective.then(|| {
+                            object_depth(perspective_eye_distance(
+                                canvas.1,
+                                self.mesh_settings.perspective_fov,
+                            ))
+                        }),
+                    )
+                    .to_vec(),
+                );
                 let ribbon = render.renderer == paper_scene::particles::Renderer::Ribbon;
                 let trail_phase = group.sim.history.first().map_or(0.0, |trail| trail.phase());
                 let segment_max = if ribbon {
@@ -3705,7 +4022,7 @@ impl Group {
                 puppet.sample_authored(time, dt, scripted)?;
             }
         }
-        for (index, quad) in &self.passive_video_targets {
+        for (index, quad) in &self.passive_live_targets {
             self.renderer.render_scene(
                 &self.passive_scene_targets[*index],
                 [0.0; 4],
@@ -3717,15 +4034,11 @@ impl Group {
             let quads = &self.quads;
             for puppet in self.puppets.iter_mut().filter(|puppet| puppet_shown(quads, puppet)) {
                 puppet.samples.clear();
-                puppet.samples.extend(host.puppet_states(&puppet.id).into_iter().filter_map(
-                    |state| match state.sample {
-                        paper_scene::puppet::playback::Sample::Frame(seconds) => {
-                            Some((state.layer, seconds))
-                        }
-                        paper_scene::puppet::playback::Sample::Rest
-                        | paper_scene::puppet::playback::Sample::Retired => None,
-                    },
-                ));
+                puppet.samples.extend(
+                    host.puppet_states(&puppet.id)
+                        .into_iter()
+                        .filter_map(paper_scene::puppet::playback::State::frame),
+                );
                 let base = paper_scene::puppet::skin_samples(&puppet.puppet.mesh, &puppet.samples);
                 if let Some((_, world)) = host.puppet_bone_world(&puppet.id) {
                     let mut reference = Vec::new();
@@ -3783,6 +4096,11 @@ impl Group {
             }
         }
         self.advance_layer_animations(time)?;
+        if let Some(host) = self.scripts.as_ref().and_then(|scripts| scripts.host.as_ref()) {
+            for actor in &self.meshes {
+                actor.follow_script(host);
+            }
+        }
         for actor in self
             .meshes
             .iter_mut()
@@ -3885,16 +4203,18 @@ impl Group {
                     self.fx[fx_index].bypass(&mut self.quads, &mut self.textures);
                     continue;
                 }
-                let hidden_text = {
+                let hidden = {
                     let fx = &self.fx[fx_index];
-                    fx.text_backdrop.is_some()
-                        && fx.owner.iter().all(|owner| !fx.effects[*owner].visible)
+                    (fx.text_backdrop.is_some()
+                        && fx.owner.iter().all(|owner| !fx.effects[*owner].visible))
+                        || (!fx.gate.is_empty()
+                            && fx.gate.iter().all(|effect| !fx.effects[*effect].visible))
                 };
                 if let Some(blend) = self.fx[fx_index].bare_blend {
                     let fx = &self.fx[fx_index];
                     self.quads[fx.quad].blend = bare_quad_blend(blend, &fx.owner, &fx.effects);
                 }
-                if hidden_text {
+                if hidden {
                     let fx = &mut self.fx[fx_index];
                     fx.bypass(&mut self.quads, &mut self.textures);
                     if fx.sampled_targets.is_empty() {
@@ -4003,7 +4323,7 @@ impl Group {
                 self.run_fx_chain(fx_chain::FxChain {
                     index: fx_index,
                     mirror: false,
-                    hidden_text,
+                    hidden,
                     snapshot,
                     clock,
                     screen,
@@ -4076,6 +4396,28 @@ impl Group {
         }
     }
 
+    fn outgoing(&mut self) -> Result<FadeSource> {
+        let (width, height) = (self.target.extent.width, self.target.extent.height);
+        let dummy = vk::PresentedTarget::new(self.renderer.create_scene_target(1, 1)?);
+        let look = self.look();
+        let lut = match self.lut.take() {
+            Some((_, mut texture)) => {
+                self.renderer.detach_scene_texture(&mut texture)?;
+                Some(texture)
+            }
+            None => None,
+        };
+        let taken = std::mem::replace(&mut self.target, dummy);
+        Ok(FadeSource {
+            source: FadeFrom::Scene(taken),
+            width,
+            height,
+            seed: paper_shaders::transition_seed(),
+            look,
+            lut,
+        })
+    }
+
     fn fade_source(&self, output: &str) -> Option<&FadeSource> {
         self.output_from.get(output).or(self.from.as_ref())
     }
@@ -4085,14 +4427,17 @@ impl Group {
             self.from.take().into_iter().chain(std::mem::take(&mut self.output_from).into_values())
         {
             match source.source {
-                FadeFrom::Nv12(up) => self.renderer.destroy_upload_path(up),
+                FadeFrom::Nv12(up, _) => self.renderer.destroy_upload_path(up),
                 FadeFrom::Scene(rt) => rt.destroy(&self.renderer.device),
+            }
+            if let Some(lut) = source.lut {
+                self.renderer.destroy_scene_texture(lut);
             }
         }
     }
 
     fn destroy_layer_fx(&self, fx: LayerFx) {
-        for pipe in fx.pipelines {
+        for pipe in fx.pipelines.into_iter().chain(fx.composite.map(|(pipe, _)| pipe)) {
             self.renderer.destroy_effect_pipeline(pipe);
         }
         for storage in [fx.ping, fx.pong]
@@ -4133,8 +4478,14 @@ impl Group {
             let pipeline = fx.pipelines.remove(blend.pass);
             self.baked_fx_draws.push((pipeline, fx.verts.take().expect("effect vertices")));
         }
-        if let Some(slot) = fx.presentation {
-            let pipeline = fx.pipelines[slot].scene.take().expect("presentation pipeline");
+        if let Some(presented) = fx.presentation {
+            let pipeline = match presented {
+                Presentation::Pass(slot) => fx.pipelines[slot].scene.take(),
+                Presentation::Composite => {
+                    fx.composite.as_mut().and_then(|(pipeline, _)| pipeline.scene.take())
+                }
+            }
+            .expect("presentation pipeline");
             self.baked_fx_draws.push((*pipeline, fx.verts.take().expect("effect vertices")));
             for target in std::mem::take(&mut fx.presentation_inputs) {
                 if Some(target) != fx.output {
@@ -4317,7 +4668,7 @@ impl Group {
         }
         self.videos.clear();
         self.image_videos.clear();
-        self.passive_video_targets.clear();
+        self.passive_live_targets.clear();
         self.quads.clear();
         self.quad_scene_order.clear();
         self.particles.clear();
@@ -4334,6 +4685,7 @@ impl Group {
         if let Some(host) = self.scripts.as_mut().and_then(|s| s.host.as_mut()) {
             host.destroy();
         }
+        self.release_lut();
         self.drop_from();
         self.image_samples.clear();
         self.release_composition_inputs();
@@ -4418,7 +4770,7 @@ fn base_scene_blend(layer: &paper_scene::model::Layer) -> Option<vk::SceneBlend>
         paper_scene::effects::PassBlend::AlphaCoverage => Some(vk::SceneBlend::AlphaCoverage),
         paper_scene::effects::PassBlend::Alpha => Some(vk::SceneBlend::Alpha),
         paper_scene::effects::PassBlend::Add => Some(vk::SceneBlend::Add),
-        paper_scene::effects::PassBlend::Screen => None,
+        paper_scene::effects::PassBlend::Screen | paper_scene::effects::PassBlend::Multiply => None,
     }
 }
 
@@ -4553,6 +4905,7 @@ fn pass_blend(blend: paper_scene::effects::PassBlend) -> vk::SceneBlend {
         paper_scene::effects::PassBlend::Alpha => vk::SceneBlend::Alpha,
         paper_scene::effects::PassBlend::Add => vk::SceneBlend::Add,
         paper_scene::effects::PassBlend::Screen => vk::SceneBlend::Screen,
+        paper_scene::effects::PassBlend::Multiply => vk::SceneBlend::Multiply,
     }
 }
 
@@ -4725,17 +5078,19 @@ fn passive_target_quad(
     extent: ash::vk::Extent2D,
 ) -> vk::SceneQuad {
     let (uvw, uvh) = layer.texture.uv_scale();
+    let full = [
+        extent.width as f32 * 0.5,
+        extent.height as f32 * 0.5,
+        extent.width as f32,
+        extent.height as f32,
+    ];
+    let size = (layer.texture.width, layer.texture.height);
     vk::SceneQuad {
         uv_axes: None,
         uv_padding: false,
         projection: None,
         order_bias: 0,
-        rect: [
-            extent.width as f32 * 0.5,
-            extent.height as f32 * 0.5,
-            extent.width as f32,
-            extent.height as f32,
-        ],
+        rect: layer.text_composite.map_or(full, |composite| text_rect(composite, size)),
         uv: [0.0, 0.0, uvw, uvh],
         tint: composite_tint(layer),
         angle: 0.0,
@@ -4744,14 +5099,20 @@ fn passive_target_quad(
     }
 }
 
+fn text_rect(composite: paper_scene::text::Composite, texture: (u32, u32)) -> [f32; 4] {
+    let [width, height] = [texture.0 as f32, texture.1 as f32];
+    let [x, y] = composite.inset;
+    [width * 0.5 - x, height * 0.5 - y, width, height]
+}
+
 fn uncopyable_provider<'a>(
     layers: &'a [paper_scene::model::Layer],
-    referenced: &BTreeSet<String>,
+    passive: &[usize],
 ) -> Option<&'a paper_scene::model::Layer> {
-    layers.iter().find(|layer| {
-        layer.material.as_ref().is_some_and(|material| !material.copyable())
-            && referenced.contains(&layer.id)
-    })
+    passive
+        .iter()
+        .map(|&index| &layers[index])
+        .find(|layer| layer.material.as_ref().is_some_and(|material| !material.copyable()))
 }
 
 fn passive_provider_indices(
@@ -4769,9 +5130,7 @@ fn passive_provider_indices(
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct SceneDimensions {
-    /// Wallpaper Engine coordinates used by layer and particle geometry.
     logical: [f32; 2],
-    /// Physical pixels used by the bounded Vulkan composition target.
     raster: (u32, u32),
 }
 
@@ -4897,7 +5256,34 @@ fn layer_effect_dimensions(
             f64::from(layer.texture.height),
         );
     }
+    if untextured(layer) {
+        let [width, height] = layer.authored_size();
+        return bounded_effect_dimensions(f64::from(width.abs()), f64::from(height.abs()));
+    }
     effect_dimensions_for(layer.size, dimensions)
+}
+
+fn untextured(layer: &paper_scene::model::Layer) -> bool {
+    layer.kind == paper_scene::model::LayerKind::Image
+        && layer.texture_name.is_none()
+        && !layer.passthrough
+        && !layer.fullscreen
+        && layer.composition_size.is_none()
+        && layer.texture.system_texture.is_none()
+        && layer.texture.video.is_none()
+        && layer.texture.frames.is_empty()
+        && !layer.effects.iter().any(paper_scene::effects::Effect::blends)
+}
+
+fn world_effect_dimensions(layer: &paper_scene::model::Layer) -> Option<(u32, u32)> {
+    if layer.composition_size.is_some()
+        || layer.is_text()
+        || image_effect_dimensions(layer).is_some()
+    {
+        return None;
+    }
+    let [width, height] = layer.geometry?.size;
+    Some(bounded_effect_dimensions(f64::from(width.abs()), f64::from(height.abs())))
 }
 
 fn deferred_composition_layers(
@@ -4926,8 +5312,8 @@ fn effect_dimensions_for(size: (f32, f32), dimensions: SceneDimensions) -> (u32,
 
 fn bounded_effect_dimensions(raw_w: f64, raw_h: f64) -> (u32, u32) {
     let shrink = (f64::from(FBO_MAX_EXTENT) / raw_w.max(raw_h)).min(1.0);
-    let width = ((raw_w * shrink).round() as u32).clamp(EFFECT_MIN_EXTENT, FBO_MAX_EXTENT);
-    let height = ((raw_h * shrink).round() as u32).clamp(EFFECT_MIN_EXTENT, FBO_MAX_EXTENT);
+    let width = ((raw_w * shrink).round() as u32).clamp(1, FBO_MAX_EXTENT);
+    let height = ((raw_h * shrink).round() as u32).clamp(1, FBO_MAX_EXTENT);
     (width, height)
 }
 
@@ -4960,11 +5346,37 @@ fn scene_dimensions(model: &SceneModel, outputs: &[(u32, u32)], mode: FillMode) 
     dimensions
 }
 
-fn camera_dimensions(outputs: &[(u32, u32)], limit: u32) -> Option<SceneDimensions> {
-    let &(width, height) = outputs
+fn visible_canvas(dimensions: SceneDimensions, outputs: &[(u32, u32)], mode: FillMode) -> [f32; 4] {
+    let [width, height] = dimensions.logical;
+    let (scale, offset) = largest_output(outputs).map_or(([1.0; 2], [0.0; 2]), |output| {
+        paper_geom::fill_uv_remap(
+            width.round() as u32,
+            height.round() as u32,
+            output.0,
+            output.1,
+            mode,
+        )
+    });
+    let low = offset.map(|edge| edge.max(0.0));
+    let high = [(offset[0] + scale[0]).min(1.0), (offset[1] + scale[1]).min(1.0)];
+    [
+        (low[0] + high[0]) * 0.5 * width,
+        (low[1] + high[1]) * 0.5 * height,
+        (high[0] - low[0]) * width,
+        (high[1] - low[1]) * height,
+    ]
+}
+
+fn largest_output(outputs: &[(u32, u32)]) -> Option<(u32, u32)> {
+    outputs
         .iter()
+        .copied()
         .filter(|(width, height)| *width > 0 && *height > 0)
-        .max_by_key(|(width, height)| u64::from(*width) * u64::from(*height))?;
+        .max_by_key(|(width, height)| u64::from(*width) * u64::from(*height))
+}
+
+fn camera_dimensions(outputs: &[(u32, u32)], limit: u32) -> Option<SceneDimensions> {
+    let (width, height) = largest_output(outputs)?;
     Some(scene_dimensions_for((width as f32, height as f32), limit))
 }
 
@@ -5077,6 +5489,7 @@ fn validate_pipeline_skip(strict: bool, layer: &str, reason: &str) -> Result<()>
 
 const EFFECT_REDUCTION_CODE: &str = "effect-reduction";
 const STARVED_CHAIN: &str = "effect targets unavailable";
+const UNQUALIFIED_SKIN: &str = "puppet material lacks a qualified hlsl pipeline";
 
 fn record_effect_skip(
     strict: bool,
@@ -5087,6 +5500,37 @@ fn record_effect_skip(
     skipped.push(format!("{layer}: {reason}"));
     tracing::warn!(code = EFFECT_REDUCTION_CODE, layer, reason, "skwd-wall-vk: effect reduced");
     validate_pipeline_skip(strict, layer, reason)
+}
+
+fn drop_unqualified_skins(
+    model: &mut SceneModel,
+    strict: bool,
+    qualified: fn(&paper_scene::effects::EffectPass) -> bool,
+) -> Result<()> {
+    let dropped: Vec<usize> = model
+        .layers
+        .iter()
+        .enumerate()
+        .filter(|(_, layer)| {
+            layer
+                .material
+                .as_ref()
+                .is_some_and(|material| material.skin.is_some() && !qualified(&material.pass))
+        })
+        .map(|(index, _)| index)
+        .collect();
+    for &index in &dropped {
+        record_effect_skip(
+            strict,
+            &mut model.skipped,
+            &model.layers[index].name,
+            UNQUALIFIED_SKIN,
+        )?;
+    }
+    for index in dropped.into_iter().rev() {
+        model.layers.remove(index);
+    }
+    Ok(())
 }
 
 fn composite_layer(binding: &EffectBind) -> Option<String> {
@@ -5100,7 +5544,7 @@ fn create_puppets(
     renderer: &mut vk::Renderer,
     model: &mut SceneModel,
     layer_slots: &mut [usize],
-    textures: &mut Vec<vk::SceneTexture>,
+    textures: &mut SceneTextures,
     extent: ash::vk::Extent2D,
 ) -> Result<(Vec<PuppetGroup>, Option<vk::ClipPlanes>)> {
     let mut clipping = clip::Clipping::new(model, extent);
@@ -5187,6 +5631,14 @@ fn binds_history<'a>(binds: impl IntoIterator<Item = &'a (usize, EffectBind)>) -
     binds.into_iter().any(|(_, binding)| matches!(binding, EffectBind::SceneHistory))
 }
 
+fn scene_framing(viewport: Option<vk::SceneViewport>, camera: bool, size: (u32, u32)) -> View {
+    if let Some(vk::SceneViewport { source: [x, y, w, h], canvas: [width, height], .. }) = viewport
+    {
+        return View { uv: [w / width, h / height, x / width, y / height], ..View::default() };
+    }
+    View { aspect: camera.then(|| size.0 as f32 / size.1 as f32), ..View::default() }
+}
+
 fn build_group(
     sd: &shared::SharedDevice,
     model: &mut SceneModel,
@@ -5198,8 +5650,9 @@ fn build_group(
     #[cfg(target_os = "linux")]
     let _admission = crate::health::SceneBudget::new();
     let _compilation = paper_scene::shader::CompilationSession::new()?;
-    let resize_inputs_static = resize::static_inputs(model);
     let strict = strict || model.custom_shaders;
+    drop_unqualified_skins(model, strict, vk::hlsl_qualified)?;
+    let resize_inputs_static = resize::static_inputs(model);
     let scripted = paper_scene::model::scene_scripted(model.scripts.is_some(), &model.keyframes);
     let viewport = mesh::viewport(model, outputs, mode)?;
     if let Some(view) = viewport {
@@ -5210,11 +5663,17 @@ fn build_group(
         );
     }
     let dimensions = scene_dimensions(model, outputs, mode);
+    let [x, y, width, height] = visible_canvas(dimensions, outputs, mode);
     for layer in &mut model.layers {
         layer.fit_viewport((dimensions.logical[0], dimensions.logical[1]), dimensions.raster);
+        if layer.fullscreen {
+            layer.center = (x, y);
+            layer.size = (width, height);
+        }
     }
     let (canvas_w, canvas_h) =
         viewport.map_or(dimensions.raster, |view| (view.raster[0], view.raster[1]));
+    let framing = scene_framing(viewport, model.camera.is_some(), (canvas_w, canvas_h));
     let mut renderer =
         shared_renderer(sd, canvas_w, canvas_h).context("shared scene composition renderer")?;
     renderer.set_scene_multisample(!model.meshes.is_empty());
@@ -5319,7 +5778,8 @@ fn build_group(
             return Err(error);
         }
     };
-    let mut textures = Vec::with_capacity(model.layers.len());
+    renderer.begin_uploads()?;
+    let mut textures = SceneTextures::default();
     let mut texture_interner = TextureInterner::new(Some(sd));
     let mut layer_slots = Vec::with_capacity(model.layers.len());
     let mut layer_sources = HashMap::new();
@@ -5337,12 +5797,10 @@ fn build_group(
             cookies.texture.nearest,
             sampling,
         )?;
-        let slot = textures.len();
-        textures.push(texture);
+        let slot = textures.push(texture);
         (Some(slot), cookies.layout)
     } else if mutable_cookie || model.lights.iter().any(|light| light.cookie.is_some()) {
-        let slot = textures.len();
-        textures.push(renderer.create_scene_texture(1, 1, &[0; RGBA_CHANNELS])?);
+        let slot = textures.push(renderer.create_scene_texture(1, 1, &[0; RGBA_CHANNELS])?);
         (Some(slot), paper_scene::model::lighting::CookieLayout::default())
     } else {
         (None, paper_scene::model::lighting::CookieLayout::default())
@@ -5373,9 +5831,7 @@ fn build_group(
                     layer_sampling(true),
                     layer.texture.text_batch.as_ref(),
                 )?;
-                let slot = textures.len();
-                textures.push(texture);
-                slot
+                textures.push(texture)
             } else {
                 let mut key = TextureKey::take(&mut layer.texture, layer_sampling(true));
                 key.text = true;
@@ -5506,7 +5962,7 @@ fn build_group(
         .iter()
         .enumerate()
         .filter(|(_, layer)| layer.geometry.is_some())
-        .map(|(index, layer)| (index, LayerPose::from(layer)))
+        .map(|(index, layer)| (index, (LayerPose::from(layer), model.canvas)))
         .collect();
     let mut reflection_excluded: BTreeSet<usize> = model
         .layers
@@ -5805,7 +6261,12 @@ fn build_group(
         });
     }
     let image_samples = sampling::bind_sources(model, &layer_slots, &puppets, &mut particles);
-    prewarm_particles(&mut particles, 0, paper_scene::effects::FrameClock::now(0.0, 0.0));
+    prewarm_particles(
+        &mut particles,
+        0,
+        scene_fps(),
+        paper_scene::effects::FrameClock::now(0.0, 0.0),
+    );
     let mut referenced: BTreeSet<String> = fx
         .iter()
         .flat_map(|layer| &layer.binds)
@@ -5813,16 +6274,20 @@ fn build_group(
         .filter_map(|(_, binding)| composite_layer(binding))
         .collect();
     referenced.extend(mesh_composites.iter().map(|(layer, _)| layer.clone()));
-    if let Some(layer) = uncopyable_provider(&model.layers, &referenced) {
+    let active_layers: BTreeSet<usize> = fx.iter().map(|layer| layer.quad).collect();
+    let passive = passive_provider_indices(&model.layers, &active_layers, &referenced);
+    if let Some(layer) = uncopyable_provider(&model.layers, &passive) {
         return Err(anyhow!("{}: custom base composite provider unsupported", layer.name));
     }
-    let active_layers: BTreeSet<usize> = fx.iter().map(|layer| layer.quad).collect();
     let mut passive_scene_targets = Vec::new();
-    let mut passive_video_targets = Vec::new();
+    let mut passive_live_targets = Vec::new();
     let mut base_scene_targets = Vec::new();
-    for index in passive_provider_indices(&model.layers, &active_layers, &referenced) {
+    for &index in &passive {
         let layer = &model.layers[index];
-        let (width, height) = layer_effect_dimensions(layer, dimensions);
+        let (width, height) = layer.text_composite.map_or_else(
+            || layer_effect_dimensions(layer, dimensions),
+            |composite| (composite.size[0], composite.size[1]),
+        );
         let target = if layer.texture.clamp {
             renderer.create_scene_target(width, height)?
         } else {
@@ -5835,17 +6300,18 @@ fn build_group(
             .into_iter()
             .collect::<Vec<_>>();
         renderer.render_scene(&target, [0.0; 4], &target_quads, &textures)?;
-        if layer.texture.video.is_some()
-            && let Some(quad) = target_quads.first()
-        {
-            passive_video_targets.push((passive_scene_targets.len(), quad.clone()));
+        let live = layer.texture.video.is_some()
+            || layer.script_text.is_some()
+            || layer.live_text.is_some();
+        if live && let Some(quad) = target_quads.first() {
+            passive_live_targets.push((passive_scene_targets.len(), quad.clone()));
         }
         base_scene_targets.push(BaseLayerTarget {
             layer_id: layer.id.clone(),
             view: target.view,
             sampler: target.sampler,
             extent: target.extent,
-            dynamic: layer.texture.video.is_some(),
+            dynamic: live,
         });
         passive_scene_targets.push(target);
     }
@@ -5862,8 +6328,11 @@ fn build_group(
         texture_interner.slots.keys().map(|key| key.bytes()).sum::<usize>();
     let videos = std::mem::take(&mut texture_interner.videos);
     let media_slots = std::mem::take(&mut texture_interner.media_slots);
-    let static_media = media_slots.keys().copied().collect();
+    let static_media = media_slots.keys().cloned().collect();
     drop(texture_interner);
+    #[cfg(test)]
+    resize::tests::after_uploads()?;
+    renderer.finish_uploads()?;
     let unused_payload_bytes = release_model_texture_payloads(model);
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     unsafe {
@@ -5900,6 +6369,8 @@ fn build_group(
             .sum::<usize>(),
         texture_slots = textures.len(),
         texture_bytes,
+        uniform_blocks = renderer.ubos.borrow().leases(),
+        uniform_allocations = renderer.ubos.borrow().allocations(),
         "skwd-wall-vk: scene resources"
     );
     let live_text: Vec<LiveText> = model
@@ -5971,6 +6442,9 @@ fn build_group(
         })
         .unwrap_or_default();
     let mut group = Group {
+        shortcuts: model.shortcuts.clone(),
+        settings: paper_scene::settings::Settings::default(),
+        lut: None,
         lights: model.lights.clone(),
         sun_view: model.sun_view,
         fog: model.fog,
@@ -6000,6 +6474,7 @@ fn build_group(
         #[cfg(test)]
         snapshot_draws: Vec::new(),
         frozen: false,
+        framing,
         resize_inputs_static,
         composed_at: 0.0,
         from: None,
@@ -6011,11 +6486,19 @@ fn build_group(
         video_device,
         video_objects,
         image_videos: HashMap::new(),
-        passive_video_targets,
+        passive_live_targets,
         base_scene_targets,
         mesh_composites,
         passive_scene_targets,
         fx,
+        fx_settings: FxSettings {
+            dimensions,
+            scene_lights,
+            pointer_scene,
+            pass_cap,
+            fx_limit,
+            dynamic_chains,
+        },
         materials,
         meshes,
         mesh_settings,
@@ -6033,7 +6516,7 @@ fn build_group(
                 layer
                     .effects
                     .iter()
-                    .filter(|effect| !effect.state.available)
+                    .filter(|effect| !effect.state.available && !effect.state.visible)
                     .map(|effect| (layer.id.clone(), effect.state))
             })
             .collect(),
@@ -6045,6 +6528,7 @@ fn build_group(
         particles,
         spare_particle_slots: Vec::new(),
         particle_frame: 0,
+        fps_cap: scene_fps(),
         image_samples,
         animations,
         script_sounds: Vec::new(),
@@ -6340,6 +6824,80 @@ fn shared_scene_slot<'a>(
     })
 }
 
+fn stage_scene_presentation(
+    target: &mut wayland::Target,
+    sd: &shared::SharedDevice,
+    outputs: &[(u32, u32)],
+    size: (u32, u32),
+    shared_composition: bool,
+    share_exports: bool,
+    n_exports: usize,
+) -> Result<ScenePresentation> {
+    let (presenter_dims, mut ridx) = scene_presenter_layout(outputs, size, shared_composition);
+    let (presenters, dmabuf_present) =
+        build_wayland_presenters(target, sd, &presenter_dims, n_exports, share_exports)?;
+    let shared_pool = share_exports && dmabuf_present;
+    if shared_pool {
+        ridx.fill(0);
+    }
+    target.stage_scene_buffers(true);
+    let memory = create_scene_presentation_buffers(
+        target,
+        &presenters,
+        &presenter_dims,
+        &ridx,
+        dmabuf_present,
+        n_exports,
+    );
+    target.stage_scene_buffers(false);
+    Ok(ScenePresentation {
+        presenters,
+        memory: memory?,
+        presenter_dims,
+        ridx,
+        dmabuf_present,
+        shared_pool,
+    })
+}
+
+fn retire_presentation(
+    target: &mut wayland::Target,
+    retired: &mut Vec<RetiredScenePresentation>,
+    live: &mut ScenePresentation,
+    staged: ScenePresentation,
+) {
+    let generation = target.rotate_scene_buffers(&live.memory.buffers);
+    let old = std::mem::replace(live, staged);
+    retired.push(RetiredScenePresentation {
+        generation,
+        presenters: old.presenters,
+        memory: old.memory,
+    });
+}
+
+fn apply_scene_viewports(
+    target: &mut wayland::Target,
+    shared_composition: bool,
+    mode: FillMode,
+    presentation_size: (u32, u32),
+) -> Result<()> {
+    for si in 0..target.surface_count() {
+        if target.app.surfaces[si].closed {
+            continue;
+        }
+        if shared_composition && matches!(mode, FillMode::Fill | FillMode::Span) {
+            target.set_viewport_cover(si, presentation_size.0, presentation_size.1)?;
+        } else {
+            target.set_viewport_dst(si)?;
+        }
+    }
+    Ok(())
+}
+
+fn scene_swap_changes_presentation(canvas: (u32, u32), next_canvas: (u32, u32)) -> bool {
+    canvas != next_canvas
+}
+
 fn scene_presenter_layout(
     output_dimensions: &[(u32, u32)],
     scene_dimensions: (u32, u32),
@@ -6404,7 +6962,16 @@ fn load_from_frame(group: &Group, path: &str) -> Result<FadeSource> {
         group.renderer.destroy_upload_path(up);
         return Err(error);
     }
-    Ok(FadeSource { source: FadeFrom::Nv12(up), width: dec.width, height: dec.height })
+    let (width, height) = dec.shown_dims();
+    let picture = decode::picture::Picture::of(&frame);
+    Ok(FadeSource {
+        source: FadeFrom::Nv12(up, picture),
+        width,
+        height,
+        seed: paper_shaders::transition_seed(),
+        look: look::Look::neutral(group.canvas),
+        lut: None,
+    })
 }
 
 fn transition_style(shader: Option<&str>) -> TransitionStyle {
@@ -6464,21 +7031,7 @@ impl SceneAudio {
             if clips.is_empty() {
                 continue;
             }
-            let (min_gap, max_gap) = sound.gap_range();
-            voices.push(paper_audio::Voice {
-                id: sound.id,
-                name: sound.name,
-                clips,
-                gain: sound.volume,
-                mode: match sound.mode {
-                    paper_scene::sound::PlaybackMode::Loop => paper_audio::VoiceMode::Loop,
-                    paper_scene::sound::PlaybackMode::Once => paper_audio::VoiceMode::Once,
-                    paper_scene::sound::PlaybackMode::Random => paper_audio::VoiceMode::Random,
-                },
-                min_gap,
-                max_gap,
-                autostart: sound.autostart,
-            });
+            voices.push(scene_voice(sound, clips));
         }
         if voices.is_empty() {
             return Ok(None);
@@ -6497,6 +7050,24 @@ impl SceneAudio {
 
     fn summary(&self) -> String {
         self.sources.join(", ")
+    }
+}
+
+fn scene_voice(sound: paper_scene::sound::SceneSound, clips: Vec<String>) -> paper_audio::Voice {
+    let (min_gap, max_gap) = sound.gap_range();
+    paper_audio::Voice {
+        id: sound.id,
+        name: sound.name,
+        clips,
+        gain: sound.volume,
+        mode: match sound.mode {
+            paper_scene::sound::PlaybackMode::Loop => paper_audio::VoiceMode::Loop,
+            paper_scene::sound::PlaybackMode::Once => paper_audio::VoiceMode::Once,
+            paper_scene::sound::PlaybackMode::Random => paper_audio::VoiceMode::Random,
+        },
+        min_gap,
+        max_gap,
+        autostart: sound.autostart,
     }
 }
 
@@ -6547,9 +7118,14 @@ fn scene_properties_argv(properties: &paper_scene::model::Properties) -> Option<
     }
     let map: serde_json::Map<String, serde_json::Value> = properties
         .iter()
-        .map(|(name, values)| {
-            let joined = values.iter().map(ToString::to_string).collect::<Vec<_>>().join(" ");
-            (name.clone(), serde_json::Value::String(joined))
+        .map(|(name, property)| {
+            let text = match property {
+                paper_scene::model::Property::Numbers(values) => {
+                    values.iter().map(ToString::to_string).collect::<Vec<_>>().join(" ")
+                }
+                paper_scene::model::Property::Text(text) => text.clone(),
+            };
+            (name.clone(), serde_json::Value::String(text))
         })
         .collect();
     serde_json::to_string(&map).ok()
@@ -6562,6 +7138,7 @@ pub(super) fn run_scene(
     mute: bool,
     volume: u32,
     start_fade: Option<StartFade>,
+    start_ms: Option<u64>,
 ) -> Result<()> {
     let capture = paper_scene::source::Capture::start()?;
     let pkg_path = locate_pkg(dir)?;
@@ -6608,12 +7185,13 @@ pub(super) fn run_scene(
     let mode = fill_mode();
     let mut composition_dims = resize::composition_outputs(&dims, mode, target.span_size());
     let mut group = build_group(&sd, &mut model, strict, &composition_dims, mode)?;
+    group.apply_settings(dir, properties);
     drop(model);
     let shared_composition = target.supports_viewporter()
         && matches!(mode, FillMode::Fill | FillMode::Stretch | FillMode::Span);
     let mut canvas = (group.target.extent.width, group.target.extent.height);
     let mut presentation_size = scene_presentation_size(mode, target, canvas);
-    let (mut presenter_dims, mut ridx) =
+    let (presenter_dims, mut ridx) =
         scene_presenter_layout(&dims, presentation_size, shared_composition);
     tracing::info!(
         outputs = n_surf,
@@ -6627,9 +7205,9 @@ pub(super) fn run_scene(
     let share_exports = shared_composition
         && n_surf > 1
         && std::env::var("SKWD_VK_SCENE_POOL").as_deref() != Ok("0");
-    let (mut presenters, mut dmabuf_present) =
+    let (presenters, dmabuf_present) =
         build_wayland_presenters(target, &sd, &presenter_dims, n_exports, share_exports)?;
-    let mut shared_pool = share_exports && dmabuf_present;
+    let shared_pool = share_exports && dmabuf_present;
     if shared_pool {
         ridx.fill(0);
     }
@@ -6688,33 +7266,26 @@ pub(super) fn run_scene(
         tracing::info!("skwd-wall-vk: scene dumped {w}x{h} to {path}");
         return Ok(());
     }
-    let ScenePresentationBuffers { mut rbs, mut buffers, mut rings } =
-        create_scene_presentation_buffers(
-            target,
-            &presenters,
-            &presenter_dims,
-            &ridx,
-            dmabuf_present,
-            n_exports,
-        )?;
+    let memory = create_scene_presentation_buffers(
+        target,
+        &presenters,
+        &presenter_dims,
+        &ridx,
+        dmabuf_present,
+        n_exports,
+    )?;
+    let mut live =
+        ScenePresentation { presenters, memory, presenter_dims, ridx, dmabuf_present, shared_pool };
     init_free_buffers(target, n_exports);
     tracing::info!(
         "skwd-wall-vk: scene path = {}",
-        if dmabuf_present {
+        if live.dmabuf_present {
             "Vulkan DMA-BUF (no CPU readback)"
         } else {
             "Vulkan SHM readback fallback"
         }
     );
-    for si in 0..n_surf {
-        if !target.app.surfaces[si].closed {
-            if shared_composition && matches!(fill_mode(), FillMode::Fill | FillMode::Span) {
-                target.set_viewport_cover(si, presentation_size.0, presentation_size.1)?;
-            } else {
-                target.set_viewport_dst(si)?;
-            }
-        }
-    }
+    apply_scene_viewports(target, shared_composition, mode, presentation_size)?;
 
     let mut fade_ms = start_fade
         .as_ref()
@@ -6753,14 +7324,13 @@ pub(super) fn run_scene(
         }
     }
     let fading_enabled = fade_ms > 0 && (group.from.is_some() || !group.output_from.is_empty());
+    let mut fade_held = start_fade.as_ref().is_some_and(|sf| sf.held);
+    let mut not_before_ms = start_fade.as_ref().and_then(|sf| sf.not_before_ms);
     let mut trans_style = transition_style(start_fade.as_ref().and_then(|sf| sf.shader.as_deref()));
 
+    let led = group.lead_in(start_ms)?;
     let mut animated = group.animated();
-    let fps = std::env::var("SKWD_PAPER_WE_FPS")
-        .ok()
-        .and_then(|text| text.parse::<u32>().ok())
-        .unwrap_or(30)
-        .clamp(1, 240);
+    let fps = scene_fps();
     let frame_gap = Duration::from_secs_f64(1.0 / f64::from(fps));
     let transition_fps = super::shared_support::fade_fps_cap();
     let playback_fps: Vec<u32> =
@@ -6784,7 +7354,7 @@ pub(super) fn run_scene(
     let mut active_dir = dir.to_string();
     let mut active_properties = properties.clone();
     let mut property_source = properties::PropertySource::new(dir, properties);
-    let mut property_frame = false;
+    let mut property_frame = led.is_some();
     target.enable_pointer();
     target.sync_desktop_pointer(group.mouse.reads_pointer);
     let mut observed_screen = script::screen_resolution(&target.app.surfaces);
@@ -6797,9 +7367,9 @@ pub(super) fn run_scene(
     let mut fade_first_outputs = vec![false; n_surf];
     let mut fade_final_outputs = vec![false; n_surf];
     let mut fade_commits = vec![0u64; n_surf];
-    let mut epoch = Instant::now();
-    let mut next_frame = epoch;
-    let mut last_sim = epoch;
+    let mut last_sim = Instant::now();
+    let mut next_frame = last_sim;
+    let mut clock = SceneClock::starting(led);
     let mut suspended_at: Option<Instant> = None;
     let mut idle_paused = false;
     let mut retired_presentations: Vec<RetiredScenePresentation> = Vec::new();
@@ -6858,17 +7428,16 @@ pub(super) fn run_scene(
                 });
                 let new_size = scene_presentation_size(mode, target, new_canvas);
                 if new_dims != dims || new_size != presentation_size || replacement.is_some() {
-                    let (new_presenter_dims, mut new_ridx) =
-                        scene_presenter_layout(&new_dims, new_size, shared_composition);
-                    let prepared = build_wayland_presenters(
+                    let staged = match stage_scene_presentation(
                         target,
                         &sd,
-                        &new_presenter_dims,
-                        n_exports,
+                        &new_dims,
+                        new_size,
+                        shared_composition,
                         share_exports,
-                    );
-                    let (new_presenters, new_dmabuf_present) = match prepared {
-                        Ok(presenters) => presenters,
+                        n_exports,
+                    ) {
+                        Ok(staged) => staged,
                         Err(error) => {
                             if let Some(candidate) = replacement.take() {
                                 candidate.destroy();
@@ -6877,49 +7446,13 @@ pub(super) fn run_scene(
                             continue;
                         }
                     };
-                    let new_shared_pool = share_exports && new_dmabuf_present;
-                    if new_shared_pool {
-                        new_ridx.fill(0);
-                    }
-                    target.stage_scene_buffers(true);
-                    let prepared = create_scene_presentation_buffers(
-                        target,
-                        &new_presenters,
-                        &new_presenter_dims,
-                        &new_ridx,
-                        new_dmabuf_present,
-                        n_exports,
-                    );
-                    target.stage_scene_buffers(false);
-                    let ScenePresentationBuffers {
-                        rbs: new_rbs,
-                        buffers: new_buffers,
-                        rings: new_rings,
-                    } = match prepared {
-                        Ok(memory) => memory,
-                        Err(error) => {
-                            if let Some(candidate) = replacement.take() {
-                                candidate.destroy();
-                            }
-                            tracing::warn!("scene resize buffers rejected: {error:#}");
-                            continue;
-                        }
-                    };
                     tracing::info!(
                         old_composition_bytes = group.target.allocation_bytes,
                         new_composition_bytes = replacement
                             .as_ref()
                             .map_or(0, |candidate| candidate.target.allocation_bytes),
-                        old_export_bytes = presenters
-                            .iter()
-                            .flat_map(|presenter| &presenter.exports)
-                            .map(|export| export.allocation_size)
-                            .sum::<u64>(),
-                        new_export_bytes = new_presenters
-                            .iter()
-                            .flat_map(|presenter| &presenter.exports)
-                            .map(|export| export.allocation_size)
-                            .sum::<u64>(),
+                        old_export_bytes = live.export_bytes(),
+                        new_export_bytes = staged.export_bytes(),
                         retired_export_bytes = retired_presentations
                             .iter()
                             .flat_map(|retired| &retired.presenters)
@@ -6928,17 +7461,8 @@ pub(super) fn run_scene(
                             .sum::<u64>(),
                         "scene resize staged"
                     );
-                    let generation = target.rotate_scene_buffers(&buffers);
+                    retire_presentation(target, &mut retired_presentations, &mut live, staged);
                     init_free_buffers(target, n_exports);
-                    retired_presentations.push(RetiredScenePresentation {
-                        generation,
-                        presenters: std::mem::replace(&mut presenters, new_presenters),
-                        memory: ScenePresentationBuffers {
-                            rbs: std::mem::replace(&mut rbs, new_rbs),
-                            buffers: std::mem::replace(&mut buffers, new_buffers),
-                            rings: std::mem::replace(&mut rings, new_rings),
-                        },
-                    });
                     if let Some(mut candidate) = replacement.take() {
                         candidate.from = group.from.take();
                         candidate.output_from = std::mem::take(&mut group.output_from);
@@ -6949,15 +7473,11 @@ pub(super) fn run_scene(
                     composition_dims = new_composition_dims;
                     dims = new_dims;
                     presentation_size = new_size;
-                    presenter_dims = new_presenter_dims;
-                    ridx = new_ridx;
-                    dmabuf_present = new_dmabuf_present;
-                    shared_pool = new_shared_pool;
                     last_buffers.fill(None);
                     tracing::info!(
                         output_dimensions = ?dims,
-                        presenter_dimensions = ?presenter_dims,
-                        dmabuf_present,
+                        presenter_dimensions = ?live.presenter_dims,
+                        dmabuf_present = live.dmabuf_present,
                         "skwd-wall-vk: scene presentation resized in place across {} outputs",
                         dims.len()
                     );
@@ -6969,22 +7489,10 @@ pub(super) fn run_scene(
                     }
                     observed_screen = current;
                 }
-                for si in 0..n_surf {
-                    if target.app.surfaces[si].closed {
-                        continue;
-                    }
-                    if shared_composition && matches!(mode, FillMode::Fill | FillMode::Span) {
-                        target.set_viewport_cover(si, presentation_size.0, presentation_size.1)?;
-                    } else {
-                        target.set_viewport_dst(si)?;
-                    }
-                }
+                apply_scene_viewports(target, shared_composition, mode, presentation_size)?;
                 let now = Instant::now();
-                let elapsed = epoch.elapsed().as_secs_f32();
-                let dt = now
-                    .duration_since(last_sim)
-                    .as_secs_f32()
-                    .clamp(SCENE_FRAME_DT_MIN, SCENE_FRAME_DT_MAX);
+                let dt = rate_dt(now.duration_since(last_sim), group.settings.rate);
+                let elapsed = clock.advance(dt);
                 group.sync_sound_states(&ctl);
                 group.compose(elapsed, dt)?;
                 animated = group.animated();
@@ -7022,7 +7530,7 @@ pub(super) fn run_scene(
                 )
             {
                 active_properties = next_properties;
-                for presenter in &mut presenters {
+                for presenter in &mut live.presenters {
                     presenter.renderer.clear_transition()?;
                 }
                 group.drop_from();
@@ -7082,7 +7590,7 @@ pub(super) fn run_scene(
             let load_ms = swap_started.elapsed().as_millis();
             let current_composition_dims =
                 resize::composition_outputs(&dims, mode, target.span_size());
-            let next_group =
+            let mut next_group =
                 match build_group(&sd, &mut next, strict, &current_composition_dims, mode) {
                     Ok(built) => built,
                     Err(error) => {
@@ -7090,6 +7598,29 @@ pub(super) fn run_scene(
                         continue;
                     }
                 };
+            next_group.apply_settings(&req.to, &next_properties);
+            let next_canvas = (next_group.target.extent.width, next_group.target.extent.height);
+            let staged = if scene_swap_changes_presentation(canvas, next_canvas) {
+                let next_size = scene_presentation_size(mode, target, next_canvas);
+                match stage_scene_presentation(
+                    target,
+                    &sd,
+                    &dims,
+                    next_size,
+                    shared_composition,
+                    share_exports,
+                    n_exports,
+                ) {
+                    Ok(staged) => Some((staged, next_size)),
+                    Err(error) => {
+                        next_group.destroy();
+                        signal_swap_failure(&req.to, &format!("{error:#}"));
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
             tracing::info!(
                 load_ms,
                 build_ms = swap_started.elapsed().as_millis() - load_ms,
@@ -7104,6 +7635,19 @@ pub(super) fn run_scene(
             property_source = properties::PropertySource::new(&active_dir, &active_properties);
             property_frame = false;
             let mut old = std::mem::replace(&mut group, next_group);
+            if let Some((staged, next_size)) = staged {
+                retire_presentation(target, &mut retired_presentations, &mut live, staged);
+                init_free_buffers(target, n_exports);
+                canvas = next_canvas;
+                presentation_size = next_size;
+                last_buffers.fill(None);
+                tracing::debug!(
+                    canvas = ?canvas,
+                    presenter_dimensions = ?live.presenter_dims,
+                    "skwd-wall-vk: scene presentation resized on swap"
+                );
+                apply_scene_viewports(target, shared_composition, mode, presentation_size)?;
+            }
             target.sync_desktop_pointer(group.mouse.reads_pointer);
             ctl.set_scene_voices(
                 next_audio.as_ref().map(SceneAudio::voices).unwrap_or_default(),
@@ -7124,24 +7668,18 @@ pub(super) fn run_scene(
             old.drop_from();
             let swap_duration = scene_swap_duration(req.duration_ms);
             if swap_duration.is_some() {
-                let old_width = old.target.extent.width;
-                let old_height = old.target.extent.height;
-                let dummy = vk::PresentedTarget::new(old.renderer.create_scene_target(1, 1)?);
-                let taken = std::mem::replace(&mut old.target, dummy);
-                group.from = Some(FadeSource {
-                    source: FadeFrom::Scene(taken),
-                    width: old_width,
-                    height: old_height,
-                });
+                group.from = Some(old.outgoing()?);
             } else {
-                for presenter in &mut presenters {
+                for presenter in &mut live.presenters {
                     presenter.renderer.clear_transition()?;
                 }
             }
             old.destroy();
             trans_style = transition_style(req.shader.as_deref());
+            crate::transition_colours::adopt(req.colours.clone());
             let now = Instant::now();
             fade_ms = swap_duration.unwrap_or(0);
+            not_before_ms = req.not_before_ms;
             fade_start = swap_duration.map(|_| now);
             fade_first_frame = swap_duration.is_some();
             fade_first_outputs.fill(false);
@@ -7151,9 +7689,9 @@ pub(super) fn run_scene(
             committed_outputs.fill(false);
             render_pending.fill(true);
             animated = group.animated();
-            epoch = now;
-            next_frame = epoch;
-            last_sim = epoch;
+            clock = SceneClock::default();
+            next_frame = now;
+            last_sim = now;
             if suspended_at.is_some() {
                 suspended_at = Some(now);
             }
@@ -7179,6 +7717,10 @@ pub(super) fn run_scene(
         if std::mem::take(&mut ctl.reveal) && target.reveal_prepared()? {
             signal_ready();
         }
+        if std::mem::take(&mut ctl.blank) {
+            target.blank()?;
+            signal_ready();
+        }
         if let Some(capture) = ctl.take_capture() {
             let frame = if capture.source == active_dir && presented {
                 group.renderer.read_scene_target(&group.target)
@@ -7199,10 +7741,14 @@ pub(super) fn run_scene(
                 .iter()
                 .enumerate()
                 .find(|(_, surface)| !surface.closed && ctl.snapshots_surface(&surface.name))
-                .and_then(|(si, _)| last_buffers[si].map(|bi| (si, bi)))
                 .ok_or_else(|| anyhow::anyhow!("scene snapshot output is not ready"))
+                .and_then(|(si, _)| {
+                    last_buffers[si]
+                        .map(|bi| (si, bi))
+                        .ok_or_else(|| anyhow::Error::new(crate::freeze::NotPresented))
+                })
                 .and_then(|(si, bi)| {
-                    let presenter = &mut presenters[ridx[si]];
+                    let presenter = &mut live.presenters[live.ridx[si]];
                     let pixels = super::dmabuf_helpers::read_rgba_export(
                         &mut presenter.renderer,
                         &presenter.exports[bi],
@@ -7221,12 +7767,15 @@ pub(super) fn run_scene(
                     } else {
                         (target.size_at(si), target.app.surfaces[si].source)
                     };
-                    crate::freeze::write_view_requested(&mut ctl, pixels, size, crop)?;
+                    let extent = (group.target.extent.width, group.target.extent.height);
+                    let placed = View::placed(extent, pixels.dimensions(), mode);
+                    let uv = group.look().uv(extent, pixels.dimensions(), placed.uv);
+                    let view = group.framing.then(View { uv, ..placed });
+                    crate::freeze::write_view_requested(&mut ctl, pixels, size, crop, Some(view))?;
                 }
                 Err(error) => crate::freeze::fail_requested(&mut ctl, &error),
             }
         }
-        // Commit one frame before parking so startup/swap readiness cannot deadlock while idle.
         let idle_should_pause = target.app.idle && presented && fade_start.is_none();
         if !idle_should_pause && idle_paused {
             idle_paused = false;
@@ -7240,18 +7789,16 @@ pub(super) fn run_scene(
             if idle_should_pause {
                 idle_paused = true;
                 if let Some(audio) = &mut ctl.audio {
-                    // Idle remains authoritative if an unpause command arrives while idle.
                     audio.set_pause(true);
                 }
             }
             suspended_at.get_or_insert_with(Instant::now);
-            target.dispatch_wait_events(Instant::now() + Duration::from_secs(30))?;
+            target.dispatch_wait_events(ctl.wake_by())?;
             continue;
         }
         if !property_frame && let Some(started) = suspended_at.take() {
             let now = Instant::now();
             let suspended_for = now.saturating_duration_since(started);
-            epoch += suspended_for;
             if let Some(started) = &mut fade_start {
                 *started += suspended_for;
             }
@@ -7317,11 +7864,8 @@ pub(super) fn run_scene(
             }
             next_frame = now + frame_gap;
             if animated || mouse_driven {
-                let time = epoch.elapsed().as_secs_f32();
-                let dt = now
-                    .duration_since(last_sim)
-                    .as_secs_f32()
-                    .clamp(SCENE_FRAME_DT_MIN, SCENE_FRAME_DT_MAX);
+                let dt = rate_dt(now.duration_since(last_sim), group.settings.rate);
+                let time = clock.advance(dt);
                 last_sim = now;
                 group.sync_sound_states(&ctl);
                 group.compose(time, dt)?;
@@ -7341,7 +7885,7 @@ pub(super) fn run_scene(
             && !mouse_driven
             && !render_pending.iter().any(|pending| *pending)
         {
-            let elapsed = epoch.elapsed().as_secs_f32();
+            let elapsed = clock.now();
             let media_pending = group.media.as_ref().is_some_and(media::Media::has_pending);
             let wait = if media_pending { Some(0.0) } else { group.live_text_wait(elapsed) };
             if wait.is_none_or(|seconds| seconds > 0.0) {
@@ -7353,13 +7897,10 @@ pub(super) fn run_scene(
                 continue;
             }
             let now = Instant::now();
-            let dt = now
-                .duration_since(last_sim)
-                .as_secs_f32()
-                .clamp(SCENE_FRAME_DT_MIN, SCENE_FRAME_DT_MAX);
+            let dt = rate_dt(now.duration_since(last_sim), group.settings.rate);
             last_sim = now;
             group.sync_sound_states(&ctl);
-            group.compose(elapsed, dt)?;
+            group.compose(clock.advance(dt), dt)?;
             animated = group.animated();
             render_pending.fill(true);
         }
@@ -7367,12 +7908,12 @@ pub(super) fn run_scene(
         let mut committed = false;
         let now_ns = monotonic_ns();
         let mut shared_frame = None;
-        for (si, &gi) in ridx.iter().enumerate() {
+        for (si, &gi) in live.ridx.iter().enumerate() {
             if target.app.surfaces[si].closed || !target.commit_due_at(si, now_ns) {
                 continue;
             }
-            let bi = if shared_pool {
-                let count = presenters[0].exports.len();
+            let bi = if live.shared_pool {
+                let count = live.presenters[0].exports.len();
                 if count.saturating_sub(target.app.surfaces[si].free_buffers.len()) >= n_exports {
                     continue;
                 }
@@ -7386,7 +7927,7 @@ pub(super) fn run_scene(
                     ) {
                         Some(bi) => bi,
                         None if count < n_surf * n_exports => {
-                            presenters[0].grow_scene_pool(target, &mut buffers)?
+                            live.presenters[0].grow_scene_pool(target, &mut live.memory.buffers)?
                         }
                         None => continue,
                     }
@@ -7399,9 +7940,9 @@ pub(super) fn run_scene(
                 };
                 bi
             };
-            if !shared_pool || shared_frame.is_none() {
+            if !live.shared_pool || shared_frame.is_none() {
                 if fade_step.render_transition {
-                    presenters[gi].fade(
+                    live.presenters[gi].fade(
                         &group,
                         bi,
                         fade_step.mix,
@@ -7409,23 +7950,23 @@ pub(super) fn run_scene(
                         &target.app.surfaces[si].name,
                     )?;
                 } else {
-                    presenters[gi].present(&group.target, bi)?;
+                    live.presenters[gi].present(&group.target, &group.look(), bi)?;
                 }
-                if dmabuf_present {
-                    presenters[gi].wait_render()?;
+                if live.dmabuf_present {
+                    live.presenters[gi].wait_render()?;
                 }
-                shared_frame = (shared_pool
+                shared_frame = (live.shared_pool
                     && (!fade_step.render_transition || group.output_from.is_empty()))
                 .then_some(bi);
             }
-            if !dmabuf_present {
-                let (w, h) = presenter_dims[gi];
-                presenters[gi].read_export_to(bi, &rbs[gi])?;
+            if !live.dmabuf_present {
+                let (w, h) = live.presenter_dims[gi];
+                live.presenters[gi].read_export_to(bi, &live.memory.rbs[gi])?;
                 let src_stride = (w * 4) as usize;
-                let ring = &rings[si];
+                let ring = &live.memory.rings[si];
                 let dst_stride = ring.stride as usize;
                 unsafe {
-                    let src = rbs[gi].ptr;
+                    let src = live.memory.rbs[gi].ptr;
                     let dst = ring.ptrs[bi];
                     for y in 0..h as usize {
                         std::ptr::copy_nonoverlapping(
@@ -7436,7 +7977,7 @@ pub(super) fn run_scene(
                     }
                 }
             }
-            target.attach_at(si, &buffers[si][bi]);
+            target.attach_at(si, &live.memory.buffers[si][bi], Colours::Rgb);
             target.request_presentation_feedback_at(si);
             target.commit_at(si);
             committed_outputs[si] = true;
@@ -7498,6 +8039,12 @@ pub(super) fn run_scene(
                 ctl.set_paused(true);
             }
             signal_ready();
+            if fade_start.is_some() {
+                if std::mem::take(&mut fade_held) {
+                    ctl.await_release();
+                }
+                ctl.hold_until(not_before_ms.take());
+            }
         }
         if !committed && render_pending.iter().any(|pending| *pending) {
             target.dispatch_wait_events(Instant::now() + frame_gap)?;
@@ -7508,66 +8055,110 @@ pub(super) fn run_scene(
     Ok(())
 }
 
+pub(super) struct Timeline {
+    pub warmup: u32,
+    pub frames: u32,
+    pub dt: f32,
+    pub time0: f32,
+    pub real_time: bool,
+}
+
+impl Timeline {
+    fn warm_up(&self, group: &mut Group) -> Result<Duration> {
+        group.fps_cap = (1.0 / self.dt).round() as u32;
+        let started = Instant::now();
+        let mut paced = Duration::ZERO;
+        for index in 0..self.warmup {
+            let time = self.time0 - (self.warmup - index) as f32 * self.dt;
+            group.compose(time.max(0.0), scene_dt(self.dt))?;
+            if self.real_time {
+                let wait = Duration::from_secs_f32((index + 1) as f32 * self.dt)
+                    .saturating_sub(started.elapsed());
+                std::thread::sleep(wait);
+                paced += wait;
+            }
+        }
+        Ok(paced)
+    }
+
+    fn play(
+        &self,
+        group: &mut Group,
+        mut frame: impl FnMut(&mut Group, u32) -> Result<()>,
+    ) -> Result<()> {
+        for index in 0..self.frames.max(1) {
+            group.compose(self.time0 + index as f32 * self.dt, scene_dt(self.dt))?;
+            frame(group, index)?;
+        }
+        Ok(())
+    }
+}
+
+pub(super) struct Offscreen<'a> {
+    pub dir: &'a str,
+    pub properties: &'a paper_scene::model::Properties,
+    pub screen: Option<[u32; 2]>,
+    pub mode: FillMode,
+    pub daytime: f32,
+}
+
+impl Offscreen<'_> {
+    fn build(
+        &self,
+        sd: &shared::SharedDevice,
+        output: impl FnOnce(&SceneModel) -> (u32, u32),
+    ) -> Result<(Group, Vec<String>)> {
+        let pkg = paper_scene::pkg::Package::open(&locate_pkg(self.dir)?)?;
+        let strict = strict_scene_startup();
+        let mut model = paper_scene::model::load_from_dir_with_storage(
+            &pkg,
+            std::path::Path::new(self.dir),
+            self.properties,
+            None,
+            self.screen,
+        )?;
+        drop(pkg);
+        validate_scene_skips(strict, &model.skipped)?;
+        validate_scene_content(&model)?;
+        let size = output(&model);
+        let mut group = build_group(sd, &mut model, strict, &[size], self.mode)?;
+        group.fixed_daytime = Some(self.daytime);
+        group.apply_settings(self.dir, self.properties);
+        Ok((group, model.skipped))
+    }
+}
+
 pub(super) struct DumpSpec<'a> {
     pub dir: &'a str,
     pub properties: &'a paper_scene::model::Properties,
     pub size: (u32, u32),
-    pub frames: u32,
-    pub warmup: u32,
-    pub real_time: bool,
-    pub dt: f32,
-    pub time0: f32,
+    pub timeline: Timeline,
     pub daytime: f32,
     pub out_dir: &'a std::path::Path,
 }
 
 pub(super) fn dump_scene(spec: &DumpSpec<'_>) -> Result<()> {
-    let &DumpSpec { dir, properties, size, frames, warmup, real_time, dt, time0, daytime, out_dir } =
-        spec;
+    let &DumpSpec { dir, properties, size, ref timeline, daytime, out_dir } = spec;
     let (width, height) = (size.0.max(16), size.1.max(16));
     let pkg_path = locate_pkg(dir)?;
     let pkg_len = std::fs::metadata(&pkg_path).map(|meta| meta.len()).unwrap_or(0);
-    let pkg = paper_scene::pkg::Package::open(&pkg_path)?;
-    let strict = strict_scene_startup();
-    let mut model = paper_scene::model::load_from_dir_with_storage(
-        &pkg,
-        std::path::Path::new(dir),
-        properties,
-        None,
-        Some([width, height]),
-    )?;
-    drop(pkg);
-    validate_scene_skips(strict, &model.skipped)?;
-    validate_scene_content(&model)?;
     let sd = shared::create(std::ptr::null_mut()).context("scene dump shared device")?;
-    let mut group = build_group(&sd, &mut model, strict, &[(width, height)], fill_mode())?;
-    let skipped = model.skipped.clone();
-    drop(model);
-    group.fixed_daytime = Some(daytime);
+    let scene =
+        Offscreen { dir, properties, screen: Some([width, height]), mode: fill_mode(), daytime };
+    let (mut group, skipped) = scene.build(&sd, |_| (width, height))?;
     std::fs::create_dir_all(out_dir)?;
     let started = Instant::now();
+    let paced = timeline.warm_up(&mut group)?;
     let mut written = Vec::new();
-    let mut paced = Duration::ZERO;
-    for index in 0..warmup {
-        let time = time0 - (warmup - index) as f32 * dt;
-        group.compose(time.max(0.0), dt)?;
-        if real_time {
-            let wait =
-                Duration::from_secs_f32((index + 1) as f32 * dt).saturating_sub(started.elapsed());
-            std::thread::sleep(wait);
-            paced += wait;
-        }
-    }
-    for index in 0..frames.max(1) {
-        let time = time0 + index as f32 * dt;
-        group.compose(time, dt)?;
+    timeline.play(&mut group, |group, index| {
         let (w, h, rgba) = group.read_canvas()?;
         let name = format!("frame_{index:04}.png");
         let image = image::RgbaImage::from_raw(w, h, rgba)
             .ok_or_else(|| anyhow!("frame {index} buffer size mismatch"))?;
         image.save(out_dir.join(&name)).with_context(|| format!("write {name}"))?;
         written.push(name);
-    }
+        Ok(())
+    })?;
     let manifest = serde_json::json!({
         "scene": dir,
         "pkg": pkg_path.to_string_lossy(),
@@ -7575,8 +8166,8 @@ pub(super) fn dump_scene(spec: &DumpSpec<'_>) -> Result<()> {
         "canvas": [group.target.extent.width, group.target.extent.height],
         "logical_canvas": [group.canvas.0, group.canvas.1],
         "frames": written,
-        "time0": time0,
-        "dt": dt,
+        "time0": timeline.time0,
+        "dt": timeline.dt,
         "daytime": daytime,
         "pointer": [0.5, 0.5],
         "fill_mode": format!("{:?}", fill_mode()),
@@ -7610,12 +8201,28 @@ fn stream_model(
     )
 }
 
+pub(crate) fn fixed_size(
+    dir: &str,
+    properties: &paper_scene::model::Properties,
+    output: (u32, u32),
+) -> Result<Option<(u32, u32)>> {
+    let package = paper_scene::pkg::Package::open(&locate_pkg(dir)?)?;
+    let canvas = paper_scene::model::fixed_canvas(&package, std::path::Path::new(dir), properties)?;
+    Ok(canvas.map(|canvas| canvas_raster(canvas, output)))
+}
+
+pub(crate) fn canvas_raster(canvas: (f32, f32), output: (u32, u32)) -> (u32, u32) {
+    scene_dimensions_for_outputs(canvas, scene_limit(), &[output], fill_mode()).raster
+}
+
 pub(super) fn stream_scene(
     dir: &str,
     properties: &paper_scene::model::Properties,
     targets: Vec<crate::preview::StreamTarget>,
     mute: bool,
     volume: u32,
+    start_ms: Option<u64>,
+    write_header: bool,
 ) -> Result<()> {
     let mut targets: Vec<crate::preview::StreamTarget> = targets
         .into_iter()
@@ -7626,6 +8233,8 @@ pub(super) fn stream_scene(
         })
         .collect();
     anyhow::ensure!(!targets.is_empty(), "scene stream needs at least one target");
+    let cpu = targets[0].socket == crate::preview::NO_SOCKET;
+    anyhow::ensure!(!cpu || targets.len() == 1, "CPU scene stream needs one target");
     let sizes: Vec<(u32, u32)> =
         targets.iter().map(|target| (target.width, target.height)).collect();
     let fps = crate::preview::pacing_fps(&targets).min(144);
@@ -7645,12 +8254,31 @@ pub(super) fn stream_scene(
     validate_scene_content(&model)?;
     let sd = shared::create(std::ptr::null_mut()).context("scene stream shared device")?;
     let mut group = build_group(&sd, &mut model, strict, &sizes, fill_mode())?;
+    group.apply_settings(dir, properties);
+    group.fps_cap = fps;
     drop(model);
     let mut presenters = targets
         .iter()
-        .map(|target| build_stream_presenter(&sd, target.width, target.height))
+        .map(|target| {
+            if cpu {
+                build_presenter(&sd, target.width, target.height, 1, None)
+            } else {
+                build_stream_presenter(&sd, target.width, target.height)
+            }
+        })
         .collect::<Result<Vec<_>>>()?;
-    for (presenter, target) in presenters.iter().zip(&targets) {
+    let mut cpu_frames = cpu
+        .then(|| {
+            crate::preview::cpu::Frames::new(
+                &presenters[0].renderer,
+                targets[0].width,
+                targets[0].height,
+                write_header,
+                sd.venus,
+            )
+        })
+        .transpose()?;
+    for (presenter, target) in presenters.iter().zip(&targets).filter(|_| !cpu) {
         for (slot, export) in presenter.exports.iter().enumerate() {
             let init = crate::preview::packet(
                 4,
@@ -7671,8 +8299,9 @@ pub(super) fn stream_scene(
             .context("send scene stream semaphore")?;
         }
     }
-    let sockets: Vec<RawFd> = targets.iter().map(|target| target.socket).collect();
+    let sockets: Vec<RawFd> = targets.iter().filter(|_| !cpu).map(|target| target.socket).collect();
     let mut ctl = ctl::Ctl::start_opts(dir, mute, volume, false, true);
+    ctl.seed_widgets(ctl::startup_widgets());
     ctl.route_output_pauses();
     if let Some(audio) = &_scene_audio {
         ctl.set_scene_voices(
@@ -7682,16 +8311,18 @@ pub(super) fn stream_scene(
     }
     group.apply_script_sounds(&mut ctl);
     ctl.set_paused(targets.iter().all(|target| target.paused));
+    let led = group.lead_in(start_ms)?;
+    group.apply_script_sounds(&mut ctl);
     let mut animated = group.animated();
     let frame_gap = Duration::from_secs_f64(1.0 / f64::from(fps));
-    let mut epoch = Instant::now();
-    let mut last_frame = epoch;
-    let mut next_frame = epoch;
+    let mut last_frame = Instant::now();
+    let mut next_frame = last_frame;
+    let mut clock = SceneClock::starting(led);
     let mut suspended_at = None;
     let mut presented = false;
     let mut fade_start: Option<Instant> = None;
     let mut property_source = properties::PropertySource::new(dir, properties);
-    let mut property_frame = false;
+    let mut property_frame = led.is_some();
     let mut fade_ms = 0u64;
     let mut fade_first_frame = false;
     let mut trans_style = TransitionStyle::Fade;
@@ -7771,19 +8402,21 @@ pub(super) fn stream_scene(
                 continue;
             }
             let load_ms = swap_started.elapsed().as_millis();
-            let next_group = match build_group(&sd, &mut next, strict, &sizes, fill_mode()) {
+            let mut next_group = match build_group(&sd, &mut next, strict, &sizes, fill_mode()) {
                 Ok(group) => group,
                 Err(error) => {
                     signal_swap_failure(&req.to, &format!("{error:#}"));
                     continue;
                 }
             };
+            next_group.apply_settings(&req.to, &next_properties);
             tracing::info!(
                 load_ms,
                 build_ms = swap_started.elapsed().as_millis() - load_ms,
                 "skwd-wall-vk: scene stream swap built"
             );
             let mut old = std::mem::replace(&mut group, next_group);
+            group.fps_cap = fps;
             property_source = properties::PropertySource::new(&req.to, &next_properties);
             property_frame = false;
             ctl.set_scene_voices(
@@ -7795,15 +8428,7 @@ pub(super) fn stream_scene(
             old.drop_from();
             let duration = scene_swap_duration(req.duration_ms);
             if duration.is_some() {
-                let old_width = old.target.extent.width;
-                let old_height = old.target.extent.height;
-                let dummy = vk::PresentedTarget::new(old.renderer.create_scene_target(1, 1)?);
-                let target = std::mem::replace(&mut old.target, dummy);
-                group.from = Some(FadeSource {
-                    source: FadeFrom::Scene(target),
-                    width: old_width,
-                    height: old_height,
-                });
+                group.from = Some(old.outgoing()?);
             } else {
                 for presenter in &mut presenters {
                     presenter.renderer.clear_transition()?;
@@ -7815,8 +8440,9 @@ pub(super) fn stream_scene(
             fade_start = duration.map(|_| now);
             fade_first_frame = duration.is_some();
             trans_style = transition_style(req.shader.as_deref());
+            crate::transition_colours::adopt(req.colours.clone());
             animated = group.animated();
-            epoch = now;
+            clock = SceneClock::default();
             last_frame = now;
             next_frame = now;
             presented = false;
@@ -7862,7 +8488,6 @@ pub(super) fn stream_scene(
             && let Some(started) = suspended_at.take()
         {
             let suspended = Instant::now().saturating_duration_since(started);
-            epoch += suspended;
             last_frame += suspended;
             next_frame = Instant::now();
             if let Some(fade) = &mut fade_start {
@@ -7932,13 +8557,10 @@ pub(super) fn stream_scene(
         let now = Instant::now();
         next_frame = now + frame_gap;
         if !ctl.paused && (animated || mouse_driven) && !property_frame {
-            let dt = now
-                .duration_since(last_frame)
-                .as_secs_f32()
-                .clamp(SCENE_FRAME_DT_MIN, SCENE_FRAME_DT_MAX);
+            let dt = rate_dt(now.duration_since(last_frame), group.settings.rate);
             last_frame = now;
             group.sync_sound_states(&ctl);
-            group.compose(epoch.elapsed().as_secs_f32(), dt)?;
+            group.compose(clock.advance(dt), dt)?;
             animated = group.animated();
             render_pending.fill(true);
             group.apply_script_sounds(&mut ctl);
@@ -7952,7 +8574,9 @@ pub(super) fn stream_scene(
             render_pending.fill(true);
         }
         for (index, target) in targets.iter().enumerate() {
-            crate::preview::drain_acks(target.socket, &mut free[index])?;
+            if !cpu {
+                crate::preview::drain_acks(target.socket, &mut free[index])?;
+            }
             if !active[index] {
                 continue;
             }
@@ -7963,30 +8587,43 @@ pub(super) fn stream_scene(
             if (target.paused || ctl.paused)
                 && let Some(frozen) = &stream_frames[index].frozen
             {
-                presenter.present(frozen, slot)?;
+                presenter.present(frozen, &look::Look::neutral(group.canvas), slot)?;
             } else if fade_step.render_transition {
                 presenter.fade(&group, slot, fade_step.mix, trans_style, "")?;
                 stream_frames[index].progress = fade_step.mix;
             } else {
-                presenter.present(&group.target, slot)?;
+                presenter.present(&group.target, &group.look(), slot)?;
                 stream_frames[index].progress = 1.0;
             }
             presenter.wait_render()?;
-            presenter.renderer.complete_external_signal(&presenter.stream_semaphores[slot])?;
-            crate::preview::send_packet(
-                target.socket,
-                &crate::preview::packet(2, slot as u8, 0, 0, 0, 0, 0),
-                None,
-            )
-            .context("send scene stream frame")?;
-            free[index][slot] = false;
+            if let Some(output) = &mut cpu_frames {
+                if !output.write(&mut presenter.renderer, &presenter.exports[slot])? {
+                    return Ok(());
+                }
+            } else {
+                presenter.renderer.complete_external_signal(&presenter.stream_semaphores[slot])?;
+                crate::preview::send_packet(
+                    target.socket,
+                    &crate::preview::packet(2, slot as u8, 0, 0, 0, 0, 0),
+                    None,
+                )
+                .context("send scene stream frame")?;
+                free[index][slot] = false;
+            }
             render_pending[index] = false;
             widgets[index].pending = false;
             if !target.paused && !ctl.paused {
                 stream_frames[index].frozen = None;
             }
             if !emitted[index] {
-                paper_runtime::plasma::frame_ready_on(target.socket)?;
+                if cpu {
+                    paper_runtime::plasma::frame_ready(paper_runtime::plasma::LATE_ACKS)?;
+                } else {
+                    paper_runtime::plasma::frame_ready_on(
+                        target.socket,
+                        paper_runtime::plasma::LATE_ACKS,
+                    )?;
+                }
                 emitted[index] = true;
             }
         }
@@ -8032,6 +8669,9 @@ mod camera_graph_tests;
 #[path = "scene/effect_lifetime_tests.rs"]
 mod effect_lifetime_tests;
 #[cfg(test)]
+#[path = "scene/effect_skip_tests.rs"]
+mod effect_skip_tests;
+#[cfg(test)]
 #[path = "scene/puppet_fx_tests.rs"]
 mod puppet_fx_tests;
 #[cfg(test)]
@@ -8040,6 +8680,9 @@ mod sprite_tests;
 #[cfg(test)]
 mod tests;
 pub(super) mod thumbnail;
+#[cfg(test)]
+#[path = "scene/upload_tests.rs"]
+mod upload_tests;
 
 #[cfg(test)]
 #[path = "scene/customshader_tests.rs"]
@@ -8048,3 +8691,7 @@ mod customshader_tests;
 #[cfg(test)]
 #[path = "scene/binding_tests.rs"]
 mod binding_tests;
+
+#[cfg(test)]
+#[path = "scene/swap_presentation_tests.rs"]
+mod swap_presentation_tests;

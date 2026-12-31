@@ -14,12 +14,6 @@ const float WORLD_HEMISPHERE_POWER = 2.0;
 const float WORLD_DIELECTRIC = 0.04;
 const float WORLD_MIN_ROUGHNESS = 0.0525;
 const float WORLD_EXPOSURE = 1.12 / 0.6;
-const float WORLD_SRGB_CUTOFF = 0.04045;
-const float WORLD_LINEAR_CUTOFF = 0.0031308;
-const float WORLD_SRGB_SLOPE = 12.92;
-const float WORLD_SRGB_SCALE = 1.055;
-const float WORLD_SRGB_OFFSET = 0.055;
-const float WORLD_SRGB_POWER = 2.4;
 const vec2 WORLD_FRESNEL_EXP = vec2(-5.55473, -6.98316);
 const mat3 WORLD_ACES_INPUT = mat3(0.59719, 0.07600, 0.02840, 0.35458, 0.90834, 0.13383, 0.04823, 0.01566, 0.83777);
 const mat3 WORLD_ACES_OUTPUT = mat3(1.60475, -0.10208, -0.00327, -0.53108, 1.10813, -0.07276, -0.07367, -0.00605, 1.07602);
@@ -79,16 +73,12 @@ float world_plane(vec3 origin, vec3 ray, vec2 size) {
     return distance >= WORLD_NEAR && all(lessThanEqual(abs(p), size * 0.5)) ? distance : WORLD_FAR;
 }
 
-vec3 world_linear(vec3 color) {
-    return mix(pow((color + WORLD_SRGB_OFFSET) / WORLD_SRGB_SCALE, vec3(WORLD_SRGB_POWER)), color / WORLD_SRGB_SLOPE, lessThanEqual(color, vec3(WORLD_SRGB_CUTOFF)));
-}
-
 vec3 world_output(vec3 color) {
     vec3 mapped = WORLD_ACES_INPUT * (color * WORLD_EXPOSURE);
     vec3 numerator = mapped * (mapped + WORLD_ACES_NUMERATOR.x) - WORLD_ACES_NUMERATOR.y;
     vec3 denominator = mapped * (WORLD_ACES_DENOMINATOR.x * mapped + WORLD_ACES_DENOMINATOR.y) + WORLD_ACES_DENOMINATOR.z;
     mapped = clamp(WORLD_ACES_OUTPUT * (numerator / denominator), 0.0, 1.0);
-    return mix(WORLD_SRGB_SCALE * pow(mapped, vec3(1.0 / WORLD_SRGB_POWER)) - WORLD_SRGB_OFFSET, mapped * WORLD_SRGB_SLOPE, lessThanEqual(mapped, vec3(WORLD_LINEAR_CUTOFF)));
+    return studio_srgb(mapped);
 }
 
 vec3 world_light(vec3 normal, vec3 view, vec3 light, vec3 specular, float roughness) {
@@ -109,7 +99,7 @@ vec3 world_light(vec3 normal, vec3 view, vec3 light, vec3 specular, float roughn
 }
 
 vec3 world_material(vec3 normal, vec3 view, vec3 color, vec3 finish) {
-    vec3 linear = world_linear(color);
+    vec3 linear = studio_linear(color);
     vec3 diffuse = linear * (1.0 - finish.y);
     vec3 specular = mix(vec3(WORLD_DIELECTRIC), linear, finish.y);
     float roughness = max(finish.x, WORLD_MIN_ROUGHNESS);

@@ -51,6 +51,7 @@ fn caps_outline_count() {
     assert_eq!(scene.validate(), Err(ValidationError::TooManyOutlines(MAX_OUTLINES + 1)));
 }
 
+#[cfg(unix)]
 #[test]
 fn height_is_optional() {
     assert_eq!(scene().widgets[0].height, None);

@@ -29,7 +29,7 @@ fn host(script: &str) -> SceneScripts {
         ("materials/video.tex", &texture),
     ]))
     .unwrap();
-    let assets = crate::effects::Assets::discover(Some(""));
+    let assets = crate::effects::Assets::new(None);
     let images = ImageResources::new(&package, &assets);
     SceneScripts::load_with_storage(
         &mut scene,

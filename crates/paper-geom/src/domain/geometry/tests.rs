@@ -136,3 +136,13 @@ fn span_crop_offset() {
     let rect = span_crop_rect(0, 0, bounds, (0, 0, 1920, 1080));
     assert!(rect.2 > 0 && rect.3 > 0);
 }
+
+#[test]
+fn shader_flags_map_fill_modes() {
+    assert_eq!(fill_flag(FillMode::Fill), 0);
+    assert_eq!(fill_flag(FillMode::Span), 0);
+    assert_eq!(fill_flag(FillMode::Stretch), 0);
+    assert_eq!(fill_flag(FillMode::Fit), 1);
+    assert_eq!(fill_flag(FillMode::Center), 1);
+    assert_eq!(fill_flag(FillMode::Tile), 2);
+}

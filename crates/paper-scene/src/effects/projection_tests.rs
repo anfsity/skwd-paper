@@ -26,7 +26,7 @@ void main() {
         ("shaders/view.frag", fragment),
     ]))
     .unwrap();
-    let assets = Assets::discover(Some("/nonexistent"));
+    let assets = Assets::new(None);
     let mut effects = if scene.is_some_and(|scene| {
         crate::model::ProjectionMode::of(scene) != crate::model::ProjectionMode::Other
     }) {

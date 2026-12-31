@@ -34,6 +34,10 @@ impl App {
     }
 
     pub(super) fn attach_span(&mut self, idx: usize) {
+        if self.startup_readiness.is_deferred() {
+            self.attach_transparent(idx);
+            return;
+        }
         if !self.ensure_raw_pixels() {
             return;
         }

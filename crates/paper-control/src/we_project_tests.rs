@@ -20,11 +20,12 @@ fn chained_presets_inherit_declarations_and_override_in_order() {
     item(root.path(), "2", &json!({"dependency":"1","preset":{"rain":false,"clock":false}}));
     let preset = item(root.path(), "3", &json!({"dependency":2,"preset":{"clock":true}}));
     let resolved = Project::resolve(&preset).unwrap();
-    assert_eq!(resolved.scene_package().unwrap(), base.join("scene.pkg"));
+    assert_eq!(resolved.scene_package().unwrap(), base.join("scene.pkg").canonicalize().unwrap());
     assert_eq!(resolved.directories.len(), 3);
     let properties = resolved.declarations();
     assert_eq!(properties["rain"], json!({"type":"bool","value":false,"text":"Rain"}));
     assert_eq!(properties["clock"]["value"], true);
+    assert_eq!(Value::Object(resolved.preset), json!({"rain":false,"clock":true}));
     assert_eq!(read(&base).unwrap()["general"]["properties"]["rain"]["value"], true);
 }
 
@@ -44,6 +45,7 @@ fn rejects_missing_cyclic_and_invalid_dependencies() {
     assert!(dependency(&json!({"dependency":"1","preset":[]})).is_err());
 }
 
+#[cfg(unix)]
 #[test]
 fn resolves_library_links_and_bounds_chains() {
     let root = tempfile::tempdir().unwrap();
@@ -81,11 +83,31 @@ fn video_file_resolves_through_presets_and_stays_inside_the_item() {
     assert_eq!(resolved.video_file().unwrap(), base.join("media/clip.mp4").canonicalize().unwrap());
 
     std::fs::write(root.path().join("outside.mp4"), b"fixture").unwrap();
+    #[cfg(unix)]
     std::os::unix::fs::symlink(root.path().join("outside.mp4"), base.join("link.mp4")).unwrap();
-    for file in ["link.mp4", "../outside.mp4", "/outside.mp4", "missing.mp4", ""] {
+    let bad_files: &[&str] = if cfg!(unix) {
+        &["link.mp4", "../outside.mp4", "/outside.mp4", "missing.mp4", ""]
+    } else {
+        &["../outside.mp4", "/outside.mp4", "missing.mp4", ""]
+    };
+    for file in bad_files {
         let project = item(root.path(), "3", &json!({"type":"video","file":file}));
         assert!(Project::resolve(&project).unwrap().video_file().is_err(), "{file}");
     }
     let untyped = item(root.path(), "4", &json!({}));
     assert_eq!(Project::resolve(&untyped).unwrap().kind(), None);
+}
+
+#[test]
+fn declaration_order_kept() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("1");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(
+        dir.join("project.json"),
+        b"\xef\xbb\xbf{\"title\":\"x\",\"general\":{\"supportsvideo\":[1,2],\"properties\":{\"zeta\":{\"order\":1},\"alpha\":{\"order\":1,\"text\":{\"nested\":true}},\"mid\":{}}}}",
+    )
+    .unwrap();
+    let project = Project::resolve(&dir).unwrap();
+    assert_eq!(project.declaration_order(), ["zeta", "alpha", "mid"]);
 }

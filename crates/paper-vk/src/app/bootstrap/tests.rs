@@ -1,4 +1,7 @@
-use super::{control_stdin_enabled, parse_idle_secs, renderer_path, transition_hold_enabled};
+use super::{
+    control_stdin_enabled, dump_timeline, parse_idle_secs, renderer_path, start_fade,
+    transition_hold_enabled,
+};
 #[cfg(feature = "shared-device")]
 use super::{preview_drawing, stream_targets};
 
@@ -22,6 +25,27 @@ fn staged_transition_keeps_control_stdin() {
 }
 
 #[test]
+fn fade_end_reported() {
+    use paper_control::transitions::{HOLD_ARG, REPORT_END_ARG};
+    const PERSIST: &str = "--persist";
+    for (flags, overlay, reports) in [
+        (&[HOLD_ARG][..], true, true),
+        (&[HOLD_ARG, PERSIST], false, false),
+        (&[HOLD_ARG, PERSIST, REPORT_END_ARG], false, true),
+        (&[PERSIST, REPORT_END_ARG], false, false),
+        (&[], true, false),
+    ] {
+        let options: Vec<String> = ["--transition-from", "/old.png"]
+            .iter()
+            .chain(flags)
+            .map(ToString::to_string)
+            .collect();
+        let fade = start_fade(&options).unwrap();
+        assert_eq!((fade.overlay, fade.reports_end), (overlay, reports), "{flags:?}");
+    }
+}
+
+#[test]
 fn idle_seconds_are_shared_by_single_and_multi_paths() {
     assert_eq!(parse_idle_secs(Some("45")), 45);
     assert_eq!(parse_idle_secs(Some("0")), 0);
@@ -32,27 +56,39 @@ fn idle_seconds_are_shared_by_single_and_multi_paths() {
 
 #[test]
 fn kwin_defaults_to_shared_vulkan_presentation() {
-    assert_eq!(renderer_path(None, true, false), "shared");
-    assert_eq!(renderer_path(None, false, false), "dmabuf-present");
+    assert_eq!(renderer_path(None, true, false, 1), "shared");
+    assert_eq!(renderer_path(None, false, false, 1), "dmabuf-present");
+}
+
+#[test]
+fn kwin_multi_output_dmabuf() {
+    assert_eq!(renderer_path(None, true, false, 2), "dmabuf-present");
+    assert_eq!(renderer_path(Some("cpu"), true, false, 2), "dmabuf-present");
+}
+
+#[test]
+fn many_surfaces_skip_shared() {
+    assert_eq!(renderer_path(Some("shared"), true, false, 2), "dmabuf-present");
+    assert_eq!(renderer_path(Some("shared"), false, false, 3), "dmabuf-present");
 }
 
 #[test]
 fn explicit_renderer_path_overrides_kwin_default() {
-    assert_eq!(renderer_path(Some("dmabuf-present"), true, false), "dmabuf-present");
-    assert_eq!(renderer_path(Some("shared"), false, false), "shared");
+    assert_eq!(renderer_path(Some("dmabuf-present"), true, false, 1), "dmabuf-present");
+    assert_eq!(renderer_path(Some("shared"), false, false, 1), "shared");
 }
 
 #[test]
 fn transitions_always_use_the_transition_capable_path() {
-    assert_eq!(renderer_path(None, true, true), "dmabuf-present");
-    assert_eq!(renderer_path(Some("shared"), true, true), "dmabuf-present");
-    assert_eq!(renderer_path(Some("nv12"), false, true), "dmabuf-present");
+    assert_eq!(renderer_path(None, true, true, 1), "dmabuf-present");
+    assert_eq!(renderer_path(Some("shared"), true, true, 1), "dmabuf-present");
+    assert_eq!(renderer_path(Some("nv12"), false, true, 1), "dmabuf-present");
 }
 
 #[test]
 fn retired_cpu_path_uses_the_vulkan_default() {
-    assert_eq!(renderer_path(Some("cpu"), true, false), "shared");
-    assert_eq!(renderer_path(Some("cpu"), false, false), "dmabuf-present");
+    assert_eq!(renderer_path(Some("cpu"), true, false, 1), "shared");
+    assert_eq!(renderer_path(Some("cpu"), false, false, 1), "dmabuf-present");
 }
 
 #[cfg(feature = "shared-device")]
@@ -152,4 +188,34 @@ fn separates_stream_geometry() {
     assert_eq!(targets[1].output, "stream-8");
     assert_eq!(targets[1].connector, "DP-2");
     assert_eq!(targets[1].logical, [3840, 2160]);
+}
+
+#[test]
+fn cpu_stream_keeps_geometry() {
+    let args = [
+        "--stream-output",
+        "instance-1",
+        "--stream-connector",
+        "DP-1",
+        "--stream-logical",
+        "1920x1080",
+    ]
+    .map(str::to_owned);
+    let stream = super::cpu_stream(&args, 3840, 2160, 60, true);
+    assert_eq!(stream.socket, crate::preview::NO_SOCKET);
+    assert_eq!((stream.width, stream.height, stream.fps), (3840, 2160, 60));
+    assert_eq!(stream.output, "instance-1");
+    assert_eq!(stream.connector, "DP-1");
+    assert_eq!(stream.logical, [1920, 1080]);
+    assert!(stream.paused);
+}
+
+#[test]
+fn warmup_advances_time() {
+    let args = |list: &[&str]| list.iter().map(|arg| (*arg).to_owned()).collect::<Vec<String>>();
+    let warmed = dump_timeline(&args(&["--warmup", "16", "--dt", "0.0625"]));
+    assert_eq!((warmed.warmup, warmed.time0), (16, 1.0));
+    let pinned = dump_timeline(&args(&["--warmup", "16", "--time0", "0.5"]));
+    assert_eq!(pinned.time0, 0.5);
+    assert_eq!(dump_timeline(&[]).time0, 0.0);
 }

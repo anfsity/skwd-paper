@@ -1,6 +1,30 @@
 use super::super::{FrameImages, FrameViews, Renderer};
+use super::model::Grade;
+use crate::decode::picture::Picture;
 use anyhow::{Context, Result};
 use ash::vk;
+
+const GRADE_COLOUR: i32 = 1;
+const GRADE_LUT: i32 = 2;
+const NEUTRAL_GRADE: [f32; 4] = [1.0, 1.0, 1.0, 0.0];
+
+#[repr(C)]
+struct BlitPush {
+    uv: [f32; 4],
+    fill: i32,
+    blur: f32,
+    dim: f32,
+    background_blur: f32,
+    background: [f32; 4],
+    texel: [f32; 4],
+    picture: i32,
+    align: [i32; 3],
+    grade: [f32; 4],
+    lut_strength: f32,
+    grade_flags: i32,
+}
+
+pub(in crate::vk) const BLIT_PUSH_BYTES: u32 = size_of::<BlitPush>() as u32;
 
 impl Renderer {
     pub(in crate::vk) fn submit_fenced(&self, submits: &[vk::SubmitInfo]) -> Result<()> {
@@ -16,7 +40,7 @@ impl Renderer {
             unsafe { self.device.wait_for_fences(&[self.fence], true, u64::MAX)? };
             self.fence_pending.set(false);
         }
-        Ok(())
+        self.flush_uploads()
     }
 
     pub(in crate::vk) fn present_image(&self, index: u32) -> ash::prelude::VkResult<bool> {
@@ -34,8 +58,9 @@ impl Renderer {
         )
     }
 
-    pub fn draw(&mut self, frame: &FrameImages, uv: [f32; 4]) -> Result<()> {
+    pub fn draw(&mut self, frame: &FrameImages, picture: Picture, uv: [f32; 4]) -> Result<()> {
         let views = FrameViews {
+            picture,
             luma_view: frame.luma_view,
             chroma_view: frame.chroma_view,
             pre_barrier: true,
@@ -155,7 +180,12 @@ impl Renderer {
                 &[self.desc_set],
                 &[],
             );
-            self.push_blit(uv);
+            self.push_blit(
+                uv,
+                views.picture.flags(),
+                paper_geom::View::default().uv,
+                Grade::default(),
+            );
             self.device.cmd_draw(self.cmd, 3, 1, 0, 0);
             self.device.cmd_end_render_pass(self.cmd);
             self.device.end_command_buffer(self.cmd)?;
@@ -234,8 +264,9 @@ impl Renderer {
         &mut self,
         set: vk::DescriptorSet,
         image: vk::Image,
+        format: vk::Format,
     ) -> Result<()> {
-        let (lv, cv) = self.plane_views_for(image)?;
+        let (lv, cv) = self.plane_views_for(image, format)?;
         let infos_l = [vk::DescriptorImageInfo::default()
             .sampler(self.sampler)
             .image_view(lv)
@@ -303,25 +334,24 @@ impl Renderer {
         }
     }
 
-    pub(super) fn push_blit(&self, uv: [f32; 4]) {
-        #[repr(C)]
-        struct BlitPush {
-            uv: [f32; 4],
-            fill: i32,
-            blur: f32,
-            dim: f32,
-            background_blur: f32,
-            background: [f32; 4],
-        }
+    pub(super) fn push_blit(&self, uv: [f32; 4], picture: i32, texel: [f32; 4], grade: Grade) {
         let (blur, dim) = crate::surface::effects();
         let background = paper_control::worker_background();
+        let colour = grade.colour.map_or(0, |_| GRADE_COLOUR);
+        let lut = grade.lut.map_or(0, |_| GRADE_LUT);
         let push = BlitPush {
             uv,
-            fill: crate::fill_flag(),
+            fill: grade.fill.unwrap_or_else(crate::fill_flag),
             blur,
             dim,
             background_blur: if background.blur { 1.0 } else { 0.0 },
             background: background.rgba().map(|channel| f32::from(channel) / 255.0),
+            texel,
+            picture,
+            align: Default::default(),
+            grade: grade.colour.unwrap_or(NEUTRAL_GRADE),
+            lut_strength: grade.lut.map_or(0.0, |(_, strength)| strength),
+            grade_flags: colour | lut,
         };
         unsafe {
             self.device.cmd_push_constants(
@@ -329,7 +359,7 @@ impl Renderer {
                 self.pipeline_layout,
                 vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
                 0,
-                std::slice::from_raw_parts((&raw const push).cast(), 48),
+                std::slice::from_raw_parts((&raw const push).cast(), BLIT_PUSH_BYTES as usize),
             );
         }
     }
@@ -339,6 +369,7 @@ impl Renderer {
         &self,
         pipeline: vk::Pipeline,
         set: vk::DescriptorSet,
+        src: &super::model::Src,
         uv: &[f32; 4],
     ) {
         unsafe {
@@ -351,7 +382,7 @@ impl Renderer {
                 &[set],
                 &[],
             );
-            self.push_blit(*uv);
+            self.push_blit(*uv, src.picture_flags(), src.texel().uv, src.grade());
             self.device.cmd_draw(self.cmd, 3, 1, 0, 0);
         }
     }

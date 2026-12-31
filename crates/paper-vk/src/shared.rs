@@ -1,9 +1,10 @@
 use anyhow::{Context, Result, anyhow};
 use ash::vk;
 use ffmpeg_the_third as ff;
-use std::ffi::CString;
+use std::ffi::{CStr, CString, c_char};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum DeviceSelector {
@@ -13,12 +14,14 @@ enum DeviceSelector {
     Cpu,
     Index(usize),
     Uuid([u8; 16]),
+    Pci(String),
     Name(String),
 }
 
 #[derive(Clone)]
 struct DeviceChoice {
     uuid: [u8; 16],
+    pci: Option<String>,
     enumeration_index: usize,
     name: String,
     device_type: vk::PhysicalDeviceType,
@@ -106,6 +109,11 @@ const VIDEO_FEATURE_EXTENSIONS: &[&str] = &[
     "VK_KHR_video_encode_av1",
 ];
 const KHR_MAINTENANCE_PREFIX: &str = "VK_KHR_maintenance";
+const INSTANCE_EXTENSIONS: [&CStr; 3] = [
+    ash::khr::surface::NAME,
+    ash::khr::wayland_surface::NAME,
+    ash::khr::get_physical_device_properties2::NAME,
+];
 
 fn wanted_device_extension(name: &str) -> bool {
     if VIDEO_FEATURE_EXTENSIONS.contains(&name) {
@@ -136,17 +144,79 @@ pub struct SharedDevice {
     pub hwdev: *mut ff::ffi::AVBufferRef,
     pub queue_sync: bool,
     pub software: bool,
+    pub venus: bool,
     pub foreign_queue: bool,
     pub video_decode: bool,
     pub render_node: Option<PathBuf>,
     pub decode_fingerprint: String,
     pub decode_device: DecodeDevice,
+    pub enabled: Arc<Enabled>,
+}
+
+pub struct Enabled {
+    features: vk::PhysicalDeviceFeatures2<'static>,
+    v11: vk::PhysicalDeviceVulkan11Features<'static>,
+    v12: vk::PhysicalDeviceVulkan12Features<'static>,
+    v13: vk::PhysicalDeviceVulkan13Features<'static>,
+    instance_extensions: [*const c_char; INSTANCE_EXTENSIONS.len()],
+    device_names: Vec<CString>,
+    device_extensions: Vec<*const c_char>,
+}
+
+impl Enabled {
+    fn query(
+        instance: &ash::Instance,
+        phys: vk::PhysicalDevice,
+        device_names: Vec<CString>,
+    ) -> Arc<Self> {
+        let mut enabled = Arc::new(Self {
+            features: vk::PhysicalDeviceFeatures2::default(),
+            v11: vk::PhysicalDeviceVulkan11Features::default(),
+            v12: vk::PhysicalDeviceVulkan12Features::default(),
+            v13: vk::PhysicalDeviceVulkan13Features::default(),
+            instance_extensions: INSTANCE_EXTENSIONS.map(CStr::as_ptr),
+            device_extensions: device_names.iter().map(|name| name.as_ptr()).collect(),
+            device_names,
+        });
+        let chain = Arc::get_mut(&mut enabled).expect("new Arc");
+        chain.v12.p_next = (&raw mut chain.v13).cast();
+        chain.v11.p_next = (&raw mut chain.v12).cast();
+        chain.features.p_next = (&raw mut chain.v11).cast();
+        unsafe { instance.get_physical_device_features2(phys, &mut chain.features) };
+        enabled
+    }
 }
 
 unsafe impl Send for SharedDevice {}
 unsafe impl Sync for SharedDevice {}
+unsafe impl Send for Enabled {}
+unsafe impl Sync for Enabled {}
 
 const QUEUE_LOCKS: u32 = 64;
+pub(crate) const DEVICE_CREATE_RETRIES: u32 = 3;
+pub(crate) const DEVICE_CREATE_RETRY_DELAY: std::time::Duration =
+    std::time::Duration::from_millis(200);
+
+pub(crate) fn retry_transient<T>(
+    retries: u32,
+    delay: std::time::Duration,
+    mut create: impl FnMut() -> Result<T, vk::Result>,
+) -> Result<T, vk::Result> {
+    let mut failed = 0;
+    loop {
+        match create() {
+            Err(vk::Result::ERROR_INITIALIZATION_FAILED) if failed < retries => {
+                failed += 1;
+                tracing::warn!(
+                    "vkCreateDevice failed with initialization error, retry {failed}/{retries} in {} ms",
+                    delay.as_millis()
+                );
+                std::thread::sleep(delay);
+            }
+            result => return result,
+        }
+    }
+}
 
 static mut QUEUE_MUTEXES: [libc::pthread_mutex_t; QUEUE_LOCKS as usize] =
     [libc::PTHREAD_MUTEX_INITIALIZER; QUEUE_LOCKS as usize];
@@ -207,7 +277,19 @@ pub(crate) fn submit(
     fence: vk::Fence,
 ) -> ash::prelude::VkResult<()> {
     let _guard = QueueGuard::acquire(family);
+    #[cfg(test)]
+    SUBMITS.set(SUBMITS.get() + 1);
     unsafe { device.queue_submit(queue, submits, fence) }
+}
+
+#[cfg(test)]
+thread_local! {
+    static SUBMITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn submits() -> usize {
+    SUBMITS.get()
 }
 
 #[expect(clippy::disallowed_methods, reason = "the queue is locked here")]
@@ -299,6 +381,9 @@ fn parse_device_selector(value: Option<&str>) -> DeviceSelector {
     {
         return DeviceSelector::Uuid(uuid);
     }
+    if paper_control::gpu::is_id(value) {
+        return DeviceSelector::Pci(value.to_ascii_lowercase());
+    }
     match value.to_ascii_lowercase().as_str() {
         "" | "auto" | "default" => DeviceSelector::Auto,
         "integrated" | "low" | "low-power" => DeviceSelector::Integrated,
@@ -323,7 +408,7 @@ fn device_selector_name(selector: &DeviceSelector) -> String {
         DeviceSelector::Uuid(uuid) => {
             format!("uuid:{}", uuid.iter().map(|byte| format!("{byte:02x}")).collect::<String>())
         }
-        DeviceSelector::Name(name) => name.clone(),
+        DeviceSelector::Pci(id) | DeviceSelector::Name(id) => id.clone(),
     }
 }
 
@@ -401,6 +486,7 @@ fn select_device(choices: &[DeviceChoice], selector: &DeviceSelector) -> DeviceS
                 DeviceSelector::Cpu => choice.device_type == vk::PhysicalDeviceType::CPU,
                 DeviceSelector::Index(wanted) => choice.enumeration_index == *wanted,
                 DeviceSelector::Uuid(wanted) => choice.uuid == *wanted,
+                DeviceSelector::Pci(wanted) => choice.pci.as_ref() == Some(wanted),
                 DeviceSelector::Name(wanted) => {
                     choice.name.to_ascii_lowercase().contains(wanted.as_str())
                 }
@@ -477,25 +563,55 @@ pub(crate) fn create_with_policy(
     avoid_unreliable_virtual_driver: bool,
     expected: Option<&DecodeDevice>,
 ) -> Result<SharedDevice> {
-    unsafe {
-        let entry = ash::Entry::load().context("load libvulkan")?;
-        let app = vk::ApplicationInfo::default()
-            .application_name(c"skwd-wall-vk")
-            .api_version(vk::API_VERSION_1_3);
-        let inst_exts = [
-            ash::khr::surface::NAME.as_ptr(),
-            ash::khr::wayland_surface::NAME.as_ptr(),
-            ash::khr::get_physical_device_properties2::NAME.as_ptr(),
-        ];
-        let instance = entry
-            .create_instance(
-                &vk::InstanceCreateInfo::default()
-                    .application_info(&app)
-                    .enabled_extension_names(&inst_exts),
-                None,
-            )
-            .context("create instance")?;
+    let _ = display;
+    let entry = unsafe { ash::Entry::load() }.context("load libvulkan")?;
+    let instance = create_instance(&entry)?;
+    open_device(&entry, &instance, avoid_unreliable_virtual_driver, expected)
+        .inspect_err(|_| unsafe { instance.destroy_instance(None) })
+}
 
+fn create_instance(entry: &ash::Entry) -> Result<ash::Instance> {
+    let app = vk::ApplicationInfo::default()
+        .application_name(c"skwd-wall-vk")
+        .api_version(vk::API_VERSION_1_3);
+    let extensions = INSTANCE_EXTENSIONS.map(CStr::as_ptr);
+    let _loader = crate::decode::loader_guard();
+    unsafe {
+        entry.create_instance(
+            &vk::InstanceCreateInfo::default()
+                .application_info(&app)
+                .enabled_extension_names(&extensions),
+            None,
+        )
+    }
+    .context("create instance")
+}
+
+fn ffmpeg_device(
+    configure: impl FnOnce(*mut std::ffi::c_void) -> Option<bool>,
+) -> Result<(*mut ff::ffi::AVBufferRef, bool)> {
+    unsafe {
+        let mut hwdev = ff::ffi::av_hwdevice_ctx_alloc(ff::ffi::AVHWDeviceType::VULKAN);
+        anyhow::ensure!(!hwdev.is_null(), "av_hwdevice_ctx_alloc failed");
+        let context = (*hwdev).data.cast::<ff::ffi::AVHWDeviceContext>();
+        configure((*context).hwctx.cast())
+            .ok_or_else(|| anyhow!("configure FFmpeg Vulkan device context failed"))
+            .and_then(|queue_sync| {
+                let rc = ff::ffi::av_hwdevice_ctx_init(hwdev);
+                anyhow::ensure!(rc >= 0, "av_hwdevice_ctx_init failed ({rc})");
+                Ok((hwdev, queue_sync))
+            })
+            .inspect_err(|_| ff::ffi::av_buffer_unref(&raw mut hwdev))
+    }
+}
+
+fn open_device(
+    entry: &ash::Entry,
+    instance: &ash::Instance,
+    avoid_unreliable_virtual_driver: bool,
+    expected: Option<&DecodeDevice>,
+) -> Result<SharedDevice> {
+    unsafe {
         let compositor_device = crate::wayland::compositor_drm_device();
         let mut candidates = Vec::new();
         for (enumeration_index, physical_device) in
@@ -515,7 +631,7 @@ pub(crate) fn create_with_policy(
             let name = props
                 .device_name_as_c_str()
                 .map_or_else(|_| String::new(), |name| name.to_string_lossy().into_owned());
-            let drm_nodes = drm_nodes_for_device(&instance, physical_device)?;
+            let drm_nodes = drm_nodes_for_device(instance, physical_device)?;
             let compositor_match = compositor_device.is_some_and(|device| {
                 drm_nodes.is_some_and(|nodes| drm_node_matches(nodes, device))
             });
@@ -526,6 +642,7 @@ pub(crate) fn create_with_policy(
                 physical_device,
                 choice: DeviceChoice {
                     uuid: ids.device_uuid,
+                    pci: paper_control::gpu::vulkan_id(instance, physical_device),
                     enumeration_index,
                     name,
                     device_type: props.device_type,
@@ -550,6 +667,7 @@ pub(crate) fn create_with_policy(
                 device_id = format_args!("{:#06x}", candidate.choice.device_id),
                 drm_primary = ?candidate.drm_nodes.and_then(|nodes| nodes.primary),
                 drm_render = ?candidate.drm_nodes.and_then(|nodes| nodes.render),
+                pci = ?candidate.choice.pci,
                 compositor_match = candidate.choice.compositor_match,
                 "skwd-wall-vk: Vulkan device candidate"
             );
@@ -558,7 +676,7 @@ pub(crate) fn create_with_policy(
         let choices: Vec<DeviceChoice> =
             candidates.iter().map(|candidate| candidate.choice.clone()).collect();
         let mut selection = probe_selection(&candidates, expected, || {
-            let selector_value = std::env::var("SKWD_VK_DEVICE").ok();
+            let selector_value = std::env::var(paper_control::gpu::DEVICE_ENV).ok();
             let selector = parse_device_selector(selector_value.as_deref());
             let mut selection = select_device(&choices, &selector);
             if selector != DeviceSelector::Auto && !selection.explicit {
@@ -567,7 +685,7 @@ pub(crate) fn create_with_policy(
                     "skwd-wall-vk: Vulkan device override did not match; using automatic selection"
                 );
             }
-            if let Ok(value) = std::env::var("SKWD_PAPER_PLASMA_DEVICE_UUID") {
+            if let Ok(value) = std::env::var(paper_control::gpu::PLASMA_DEVICE_ENV) {
                 let uuid = parse_device_uuid(&value)?;
                 let driver = std::env::var("SKWD_PAPER_PLASMA_DRIVER_UUID")
                     .ok()
@@ -616,22 +734,11 @@ pub(crate) fn create_with_policy(
                 wanted_device_extension(name)
             })
             .collect();
-        let ext_ptrs: Vec<*const i8> = ext_names.iter().map(|cname| cname.as_ptr()).collect();
-        let foreign_queue =
-            ext_names.iter().any(|name| name.as_c_str() == ash::ext::queue_family_foreign::NAME);
-
-        let f11: &'static mut vk::PhysicalDeviceVulkan11Features<'static> =
-            Box::leak(Box::new(vk::PhysicalDeviceVulkan11Features::default()));
-        let f12: &'static mut vk::PhysicalDeviceVulkan12Features<'static> =
-            Box::leak(Box::new(vk::PhysicalDeviceVulkan12Features::default()));
-        let f13: &'static mut vk::PhysicalDeviceVulkan13Features<'static> =
-            Box::leak(Box::new(vk::PhysicalDeviceVulkan13Features::default()));
-        let feats: &'static mut vk::PhysicalDeviceFeatures2<'static> =
-            Box::leak(Box::new(vk::PhysicalDeviceFeatures2::default()));
-        f12.p_next = (f13 as *mut vk::PhysicalDeviceVulkan13Features).cast();
-        f11.p_next = (f12 as *mut vk::PhysicalDeviceVulkan12Features).cast();
-        feats.p_next = (f11 as *mut vk::PhysicalDeviceVulkan11Features).cast();
-        instance.get_physical_device_features2(phys, feats);
+        let enabled = Enabled::query(instance, phys, ext_names);
+        let foreign_queue = enabled
+            .device_names
+            .iter()
+            .any(|name| name.as_c_str() == ash::ext::queue_family_foreign::NAME);
 
         let qf_props_len = instance.get_physical_device_queue_family_properties(phys).len();
         let mut video_props: Vec<vk::QueueFamilyVideoPropertiesKHR> =
@@ -671,30 +778,13 @@ pub(crate) fn create_with_policy(
 
         let mut device_info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queue_infos)
-            .enabled_extension_names(&ext_ptrs);
-        device_info.p_next = (feats as *mut vk::PhysicalDeviceFeatures2).cast();
-        let device = instance
-            .create_device(phys, &device_info, None)
-            .context("create device (all extensions)")?;
+            .enabled_extension_names(&enabled.device_extensions);
+        device_info.p_next = std::ptr::from_ref(&enabled.features).cast();
+        let device = retry_transient(DEVICE_CREATE_RETRIES, DEVICE_CREATE_RETRY_DELAY, || {
+            instance.create_device(phys, &device_info, None)
+        })
+        .context("create device (all extensions)")?;
         let queue = device.get_device_queue(gfx_family, 0);
-
-        let hwdev = ff::ffi::av_hwdevice_ctx_alloc(ff::ffi::AVHWDeviceType::VULKAN);
-        if hwdev.is_null() {
-            return Err(anyhow!("av_hwdevice_ctx_alloc failed"));
-        }
-        let dev_ctx = (*hwdev).data as *mut ff::ffi::AVHWDeviceContext;
-        let vkctx = (*dev_ctx).hwctx.cast::<std::ffi::c_void>();
-
-        let inst_ext_names: &'static [CString] = Vec::leak(vec![
-            CString::new("VK_KHR_surface").unwrap(),
-            CString::new("VK_KHR_wayland_surface").unwrap(),
-            CString::new("VK_KHR_get_physical_device_properties2").unwrap(),
-        ]);
-        let inst_ext_ptrs: &'static [*const i8] =
-            Vec::leak(inst_ext_names.iter().map(|cname| cname.as_ptr()).collect());
-        let dev_ext_names: &'static [CString] = Vec::leak(ext_names);
-        let dev_ext_ptrs: &'static [*const i8] =
-            Vec::leak(dev_ext_names.iter().map(|cname| cname.as_ptr()).collect());
 
         let queue_for = |required: vk::QueueFlags| {
             families
@@ -709,7 +799,7 @@ pub(crate) fn create_with_policy(
         };
         let queues = families
             .iter()
-            .map(|(idx, flags)| crate::ffmpeg_vulkan::DeviceQueue {
+            .map(|(idx, flags)| paper_ffvk::DeviceQueue {
                 index: *idx,
                 flags: *flags,
                 video_caps: video_props
@@ -718,34 +808,31 @@ pub(crate) fn create_with_policy(
                     .unwrap_or_default(),
             })
             .collect::<Vec<_>>();
-        let queue_sync = crate::ffmpeg_vulkan::configure_device(
-            vkctx,
-            entry.static_fn().get_instance_proc_addr as usize,
-            instance.handle(),
-            phys,
-            device.handle(),
-            feats,
-            inst_ext_ptrs,
-            dev_ext_ptrs,
-            &queues,
-            crate::ffmpeg_vulkan::LegacyQueues {
-                graphics: gfx_family as i32,
-                transfer: queue_for(vk::QueueFlags::TRANSFER) as i32,
-                compute: queue_for(vk::QueueFlags::COMPUTE) as i32,
-                encode: video_queue(0xffff_0000).unwrap_or(-1),
-                decode: video_queue(0x0000_ffff).unwrap_or(-1),
-            },
-            lock_queue as *const () as usize,
-            unlock_queue as *const () as usize,
-        )
-        .ok_or_else(|| anyhow!("configure FFmpeg Vulkan device context failed"))?;
-
-        let rc = ff::ffi::av_hwdevice_ctx_init(hwdev);
-        if rc < 0 {
-            return Err(anyhow!("av_hwdevice_ctx_init failed ({rc})"));
-        }
-        let _ = display;
+        let (hwdev, queue_sync) = ffmpeg_device(|context| {
+            paper_ffvk::configure_device(
+                context,
+                entry.static_fn().get_instance_proc_addr as usize,
+                instance.handle(),
+                phys,
+                device.handle(),
+                &enabled.features,
+                &enabled.instance_extensions,
+                &enabled.device_extensions,
+                &queues,
+                &paper_ffvk::LegacyQueues {
+                    graphics: gfx_family as i32,
+                    transfer: queue_for(vk::QueueFlags::TRANSFER) as i32,
+                    compute: queue_for(vk::QueueFlags::COMPUTE) as i32,
+                    encode: video_queue(0xffff_0000).unwrap_or(-1),
+                    decode: video_queue(0x0000_ffff).unwrap_or(-1),
+                },
+                lock_queue as *const () as usize,
+                unlock_queue as *const () as usize,
+            )
+        })
+        .inspect_err(|_| device.destroy_device(None))?;
         let software = selected_props.device_type == vk::PhysicalDeviceType::CPU;
+        let venus = unreliable_virtual_driver_name(&selected.choice.name);
         let video_decode = video_queue(0x0000_ffff).is_some();
         let render_node = render_node_for(selected.drm_nodes.and_then(|nodes| nodes.render));
         let kernel = std::fs::read_to_string("/proc/sys/kernel/osrelease")
@@ -771,8 +858,8 @@ pub(crate) fn create_with_policy(
             fingerprint: decode_fingerprint.clone(),
         };
         Ok(SharedDevice {
-            entry,
-            instance,
+            entry: entry.clone(),
+            instance: instance.clone(),
             phys,
             device,
             gfx_family,
@@ -780,11 +867,13 @@ pub(crate) fn create_with_policy(
             hwdev,
             queue_sync,
             software,
+            venus,
             foreign_queue,
             video_decode,
             render_node,
             decode_fingerprint,
             decode_device,
+            enabled,
         })
     }
 }
@@ -798,6 +887,10 @@ pub(crate) fn test_device() -> std::sync::MutexGuard<'static, SharedDevice> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+#[cfg(test)]
+mod scoped;
+#[cfg(test)]
+pub(crate) use scoped::ScopedDevice;
 #[cfg(test)]
 mod tests;
 

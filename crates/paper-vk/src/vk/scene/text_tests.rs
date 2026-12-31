@@ -722,3 +722,26 @@ fn glyph_texture_lifetimes() -> Result<()> {
     assert_eq!(crate::vk::Renderer::scene_texture_live_allocations(), baseline);
     Ok(())
 }
+
+#[test]
+#[ignore = "requires isolated Vulkan qualification"]
+fn coloured_text_unmasked() -> Result<()> {
+    let mut renderer = headless(32)?;
+    for (texel, coloured) in [([255, 255, 255, 255], false), ([255, 0, 0, 255], true)] {
+        let rgba: Vec<u8> = (0..16).flat_map(|_| texel).collect();
+        let texture =
+            renderer.create_text_texture(&Pixels::rgba(4, 4, rgba), MipSampling::Disabled, None)?;
+        assert_eq!(texture.text_coloured, coloured);
+        renderer.destroy_scene_texture(texture);
+    }
+    Ok(())
+}
+
+#[test]
+fn coloured_support_counted() {
+    let rgba = [0, 0, 255, 255, 0, 0, 0, 0, 255, 0, 0, 0];
+    let rects = support(&rgba, 3).unwrap();
+    assert_eq!(rects.len(), 2);
+    assert_eq!((rects[0].left, rects[0].right), (0, 1));
+    assert_eq!((rects[1].left, rects[1].right), (2, 3));
+}

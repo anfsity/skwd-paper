@@ -1,8 +1,6 @@
 use anyhow::{Result, anyhow};
 use std::collections::BTreeMap;
 use std::fmt::Write;
-use std::io::Write as _;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
 pub(crate) const GLSL_UINT: &str = "uint";
 const GLSL_MAT4X3: &str = "mat4x3";
@@ -53,6 +51,13 @@ pub const PRELUDE: &str = r"#version 450
 #define MAKE_SAMPLER2D_ARGUMENT(s) s
 #define mul(v, m) ((m) * (v))
 vec2 mix(vec2 before, vec2 after, bool select) { return select ? after : before; }
+#define SKWD_SCALAR_MIX(T) \
+T mix(float before, T after, float amount) { return mix(T(before), after, amount); } \
+T mix(T before, float after, float amount) { return mix(before, T(after), amount); }
+SKWD_SCALAR_MIX(vec2)
+SKWD_SCALAR_MIX(vec3)
+SKWD_SCALAR_MIX(vec4)
+#undef SKWD_SCALAR_MIX
 ";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -62,6 +67,8 @@ pub enum Stage {
     Fragment,
 }
 
+mod cache;
+pub use cache::{cached_spirv, spirv_cache_dir, store_spirv};
 mod geometry;
 pub use geometry::{interfaces as geometry_interfaces, translate_geometry};
 
@@ -166,6 +173,7 @@ pub struct Sampler {
     pub components: Vec<Option<String>>,
 }
 
+#[derive(Clone)]
 pub struct Translated {
     pub source: String,
     pub uniforms: Vec<Uniform>,
@@ -220,13 +228,15 @@ fn default_values(kind: &UniformKind, note: Option<&serde_json::Value>) -> Optio
     match raw {
         serde_json::Value::Number(num) => out.push(num.as_f64()? as f32),
         serde_json::Value::String(text) => {
-            for part in text.split_whitespace() {
-                out.push(part.parse().ok()?);
-            }
+            out.extend(
+                text.split_whitespace()
+                    .map(|token| crate::effects::numeric_prefix(token).unwrap_or(0.0)),
+            );
         }
         serde_json::Value::Bool(flag) => out.push(f32::from(u8::from(*flag))),
         _ => return None,
     }
+    let fill = if raw.is_string() { None } else { out.last().copied() };
     let want = match kind {
         UniformKind::Float | UniformKind::Int | UniformKind::Uint => 1,
         UniformKind::Vec2 => 2,
@@ -234,11 +244,7 @@ fn default_values(kind: &UniformKind, note: Option<&serde_json::Value>) -> Optio
         UniformKind::Vec4 => 4,
         _ => return None,
     };
-    while out.len() < want {
-        let fill = *out.last().unwrap_or(&0.0);
-        out.push(fill);
-    }
-    out.truncate(want);
+    out.resize(want, fill.unwrap_or(0.0));
     Some(out)
 }
 
@@ -284,6 +290,8 @@ const SHADOW_BEGIN: &str = "#if SKWD_LIGHT_SHADOWS\n";
 const SHADOW_END: &str = "#endif\n";
 pub const SHADOW_SAMPLE: &str = include_str!("shader/shadow.glsl");
 
+pub(crate) const MISSING_INCLUDE: &str = "// missing include";
+
 pub fn resolve_includes(
     source: &str,
     load: &dyn Fn(&str) -> Option<String>,
@@ -315,7 +323,7 @@ pub fn resolve_includes(
                     out.push_str(COMMON_H_FALLBACK);
                 }
                 None => {
-                    let _ = writeln!(out, "// missing include {name}");
+                    let _ = writeln!(out, "{MISSING_INCLUDE} {name}");
                 }
             }
             if name == "common.h" {
@@ -1046,7 +1054,7 @@ impl VaryingPack {
 }
 
 pub(crate) const PACKED_COMPONENTS: u32 = 4;
-const SCALAR_LANES: [&str; 4] = ["x", "y", "z", "w"];
+pub(crate) const SCALAR_LANES: [&str; 4] = ["x", "y", "z", "w"];
 const VECTOR_LANES: [&str; 2] = ["xy", "zw"];
 const COMPONENT_LANES: &str = "xyzw";
 
@@ -1406,12 +1414,19 @@ pub fn translate(source: &str, stage: Stage, combos: &BTreeMap<String, i64>) -> 
     translate_with(source, stage, combos, None)
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TRANSLATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub fn translate_with(
     source: &str,
     stage: Stage,
     combos: &BTreeMap<String, i64>,
     varyings: Option<&BTreeMap<String, VaryingSlot>>,
 ) -> Translated {
+    #[cfg(test)]
+    TRANSLATIONS.set(TRANSLATIONS.get() + 1);
     let mut source = rename_authored_mod(source);
     for word in RESERVED {
         if source.contains(word) {
@@ -1763,7 +1778,7 @@ pub fn unify_uniform_stages(stages: &mut [&mut Translated]) {
 
 const IDENTITY4: [f32; 16] =
     [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
-const SPLAT_LANES: usize = 4;
+pub(crate) const SPLAT_LANES: usize = 4;
 const IDENTITY3_STD140: [f32; 12] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
 
 pub fn pack_uniforms(uniforms: &[Uniform], values: &BTreeMap<String, Vec<f32>>) -> Vec<u8> {
@@ -1816,68 +1831,6 @@ pub fn pack_with<'a>(
         }
     }
     out
-}
-
-pub fn spirv_cache_dir() -> std::path::PathBuf {
-    let base = std::env::var("XDG_CACHE_HOME").map_or_else(
-        |_| std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".cache"),
-        std::path::PathBuf::from,
-    );
-    base.join("skwd-wall/scene-shaders")
-}
-
-fn cache_temp_suffix() -> String {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    format!("{}.{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed))
-}
-
-fn cache_key(source: &str, tag: &str) -> String {
-    let mut hash: u64 = 0xcbf29ce484222325;
-    for byte in source.as_bytes() {
-        hash = (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3);
-    }
-    format!("{hash:016x}.{tag}.spv")
-}
-
-const MAX_CACHED_SPIRV_BYTES: u64 = 16 * 1024 * 1024;
-
-#[must_use]
-pub fn cached_spirv(source: &str, tag: &str) -> Option<Vec<u32>> {
-    use std::io::Read;
-    let path = spirv_cache_dir().join(cache_key(source, tag));
-    let file = std::fs::File::open(&path).ok()?;
-    if file.metadata().ok()?.len() > MAX_CACHED_SPIRV_BYTES {
-        return None;
-    }
-    let mut bytes = Vec::new();
-    file.take(MAX_CACHED_SPIRV_BYTES + 1).read_to_end(&mut bytes).ok()?;
-    if bytes.is_empty() || bytes.len() % 4 != 0 || bytes.len() as u64 > MAX_CACHED_SPIRV_BYTES {
-        return None;
-    }
-    Some(
-        bytes
-            .chunks_exact(4)
-            .map(|word| u32::from_le_bytes([word[0], word[1], word[2], word[3]]))
-            .collect(),
-    )
-}
-
-pub fn store_spirv(source: &str, tag: &str, words: &[u32]) {
-    let dir = spirv_cache_dir();
-    let path = dir.join(cache_key(source, tag));
-    let _ = std::fs::create_dir_all(&dir);
-    let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
-    let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
-    let tmp = path.with_extension(format!("{}.tmp", cache_temp_suffix()));
-    if let Ok(mut file) =
-        std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)
-    {
-        if file.write_all(&bytes).is_ok() && file.sync_all().is_ok() {
-            let _ = std::fs::rename(&tmp, &path);
-        }
-        let _ = std::fs::remove_file(&tmp);
-    }
 }
 
 pub struct CompilationSession {

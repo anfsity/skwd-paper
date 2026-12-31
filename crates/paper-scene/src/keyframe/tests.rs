@@ -604,3 +604,30 @@ fn failed_sync_stops_scripts() {
         assert_eq!(host.diagnostics.len(), reports);
     }
 }
+
+#[test]
+fn unnamed_animation_by_key() {
+    let mut scene = json!({"objects":[
+        {"id":1,"name":"ship","origin":{"value":"0 0 0","animation":{"relative":true,
+            "options":{"fps":10,"length":10,"mode":"single","startpaused":true},
+            "c0":[{"frame":0,"value":0},{"frame":10,"value":100}]}},
+        "alpha":{"value":1,"animation":{"options":{"fps":10,"length":10,"mode":"single","parent":{"key":"origin"}},
+            "c0":[{"frame":0,"value":0},{"frame":10,"value":1}]}}},
+        {"id":2,"alpha":{"value":1,"script":"export function init(v){thisScene.getLayer('ship').getAnimation('origin').play();return v;}"}}
+    ]});
+    let (mut bindings, mut host) = host(&mut scene);
+    bindings.apply(&mut host.scene, 0.5);
+    let x = host.scene["objects"][0]["origin"][0].as_f64().unwrap();
+    let alpha = host.scene["objects"][0]["alpha"].as_f64().unwrap();
+    assert!(x > 0.0, "origin {x}");
+    assert!((x - 100.0 * alpha).abs() < 1e-3, "{x} vs {alpha}");
+}
+
+#[test]
+fn keyframe_value_strtod() {
+    let raw = json!({"value":"0.5, 2 x","animation":{"options":{"fps":10,"length":20,"mode":"loop"},
+        "c0":[{"frame":0,"value":0},{"frame":20,"value":1}]}});
+    let (track, _) = Track::parse(&raw, &[]).unwrap();
+    assert_eq!(track.components, 3);
+    assert_eq!(track.base[..3], [0.5, 2.0, 0.0]);
+}

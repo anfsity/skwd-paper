@@ -14,7 +14,7 @@ fn fixture() -> Fixture {
     std::fs::create_dir_all(root.join("shaders")).unwrap();
     std::fs::create_dir_all(root.join("fonts")).unwrap();
     std::fs::create_dir_all(&fonts).unwrap();
-    Fixture { _directory: directory, assets: Assets::discover(root.to_str()), fonts }
+    Fixture { _directory: directory, assets: Assets::discover(root.to_str(), None), fonts }
 }
 
 fn font(family: &str, full: &str) -> Vec<u8> {
@@ -68,11 +68,14 @@ fn exact_prefix_family_and_full_name_keep_the_selected_font() {
     std::fs::write(fixture.fonts.join("requested.ttf"), &requested).unwrap();
     std::fs::write(fixture.fonts.join("arial.ttf"), &fallback).unwrap();
     for family in ["skwd fixture", "SkwdFixtureRegular"] {
-        assert_eq!(Cache::default().resolve(&fixture.assets, family), Some(requested.clone()));
+        assert_eq!(
+            Cache::default().resolve(&fixture.assets, family).as_deref(),
+            Some(&requested[..])
+        );
     }
     assert_eq!(
-        Cache::default().resolve(&fixture.assets, "skwd_missing_font_family"),
-        Some(fallback)
+        Cache::default().resolve(&fixture.assets, "skwd_missing_font_family").as_deref(),
+        Some(&fallback[..])
     );
 }
 
@@ -86,19 +89,66 @@ fn cached_requests_share_the_assets_lifetime_and_new_assets_refresh_fonts() {
         .unwrap();
     let package = crate::pkg::Package::parse(crate::tests::build_pkg(&[])).unwrap();
     assert_eq!(
-        super::super::font_bytes(&package, &fixture.assets, "systemfont_Skwd Fixture"),
-        Some(requested.clone())
+        super::super::font_bytes(&package, &fixture.assets, "systemfont_Skwd Fixture").as_deref(),
+        Some(&requested[..])
     );
     std::fs::remove_file(fixture.fonts.join("requested.ttf")).unwrap();
     assert_eq!(
-        super::super::font_bytes(&package, &fixture.assets, "systemfont_skwdfixture"),
-        Some(requested)
+        super::super::font_bytes(&package, &fixture.assets, "systemfont_skwdfixture").as_deref(),
+        Some(&requested[..])
     );
-    let refreshed = Assets::discover(fixture.assets.root().unwrap().to_str());
+    let refreshed = Assets::discover(fixture.assets.root().unwrap().to_str(), None);
     assert_eq!(
-        super::super::font_bytes(&package, &refreshed, "systemfont_Skwd Fixture"),
-        Some(fallback)
+        super::super::font_bytes(&package, &refreshed, "systemfont_Skwd Fixture").as_deref(),
+        Some(&fallback[..])
     );
+}
+
+#[test]
+fn snapshots_share_fonts() {
+    let fixture = fixture();
+    let requested = font("Skwd Fixture", "Skwd Fixture");
+    let path = fixture.fonts.join("requested.ttf");
+    std::fs::write(&path, &requested).unwrap();
+    let package = crate::pkg::Package::parse(crate::tests::build_pkg(&[])).unwrap();
+    let family = "systemfont_Skwd Fixture";
+    let first = super::super::font_bytes(&package, &fixture.assets, family).unwrap();
+    std::fs::remove_file(path).unwrap();
+    let snapshot = fixture.assets.snapshot();
+    let second = super::super::font_bytes(&package, &snapshot, family);
+    assert_eq!(second.as_deref(), Some(&first[..]));
+}
+
+#[test]
+fn reloads_free_fonts() {
+    let fixture = fixture();
+    let latin = include_bytes!("../fixtures/fonts/latin.ttf").as_slice();
+    let scene = br#"{"objects":[
+        {"id":1,"text":"A","font":"fonts/chosen.ttf"},
+        {"id":2,"text":"B","font":"fonts/chosen.ttf"}]}"#;
+    let package = crate::pkg::Package::parse(crate::tests::build_pkg(&[
+        ("scene.json", scene.as_slice()),
+        ("fonts/chosen.ttf", latin),
+    ]))
+    .unwrap();
+    for _ in 0..3 {
+        let model = crate::model::load_with(&package, &fixture.assets).unwrap();
+        assert_eq!(model.layers.len(), 2);
+        assert!(fixture.assets.fonts().shared.is_empty());
+    }
+}
+
+#[test]
+fn releases_only_unused() {
+    let mut cache = Cache::default();
+    let held = cache.share(b"held");
+    drop(cache.share(b"unused"));
+    cache.release_unused();
+    assert_eq!(cache.shared.len(), 1);
+    assert!(Arc::ptr_eq(&held, &cache.share(b"held")));
+    drop(held);
+    cache.finish_load();
+    assert!(cache.shared.is_empty());
 }
 
 #[test]
@@ -111,16 +161,16 @@ fn packaged_fonts_remain_authoritative_and_fontconfig_substitutions_are_rejected
         crate::pkg::Package::parse(crate::tests::build_pkg(&[("fonts/chosen.ttf", &embedded)]))
             .unwrap();
     assert_eq!(
-        super::super::font_bytes(&package, &fixture.assets, "fonts/chosen.ttf"),
-        Some(embedded)
+        super::super::font_bytes(&package, &fixture.assets, "fonts/chosen.ttf").as_deref(),
+        Some(&embedded[..])
     );
     assert!(host_font("skwd_missing_font_family").is_none());
 }
 
 #[test]
-#[ignore = "requires Wallpaper Engine assets, its Proton Arial font, and host Noto Sans"]
+#[ignore = "requires Wallpaper Engine assets, its Proton Arial font, and host Noto Sans through SKWD_PAPER_HOST_FONTS"]
 fn installed_fonts_resolve_by_real_names_and_render_with_the_prefix_fallback() {
-    let installed = Assets::discover(None);
+    let installed = Assets::new(None);
     let noto = installed.read_bytes(super::super::FALLBACK_FONT).unwrap();
     let arial = prefix_fonts(installed.root())
         .into_iter()
@@ -131,10 +181,28 @@ fn installed_fonts_resolve_by_real_names_and_render_with_the_prefix_fallback() {
     std::fs::write(fixture.fonts.join("noto.ttf"), &noto).unwrap();
     std::fs::write(fixture.fonts.join("arial.ttf"), &arial).unwrap();
     let mut cache = Cache::default();
-    assert_eq!(cache.resolve(&fixture.assets, "Noto Sans"), Some(noto));
+    assert_eq!(cache.resolve(&fixture.assets, "Noto Sans").as_deref(), Some(&noto[..]));
     let resolved = cache.resolve(&fixture.assets, "skwd_missing_font_family").unwrap();
-    assert_eq!(resolved, arial);
-    assert!(super::super::Face::parse(&resolved, 64.0).unwrap().measure("12:34").is_some());
+    assert_eq!(*resolved, arial[..]);
+    assert!(super::super::Face::parse(resolved, 64.0).unwrap().measure("12:34").is_some());
     let host = host_font("Noto Sans").unwrap();
     assert!(names(&host).unwrap().0.contains("notosans"));
+}
+
+#[test]
+fn missing_fontconfig_skips() {
+    assert!(fontconfig("libskwd-missing.so.1").is_none());
+}
+
+#[test]
+fn fixture_fonts_only() {
+    if !fixture_fonts() {
+        return;
+    }
+    let library = LIBRARY.as_ref().expect("fontconfig");
+    let fixtures = Path::new(FIXTURE_FONTS).parent().expect("fixture directory");
+    for pattern in ["sans-serif", "DejaVu Sans", "Noto Sans CJK JP", "Noto Kufi Arabic"] {
+        let file = matched_file(library, pattern).expect(pattern);
+        assert!(file.starts_with(fixtures), "{pattern}: {}", file.display());
+    }
 }

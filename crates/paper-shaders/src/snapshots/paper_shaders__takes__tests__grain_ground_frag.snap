@@ -1,0 +1,126 @@
+---
+source: crates/paper-shaders/src/takes_tests.rs
+expression: "crate::grain_ground_frag_vk()"
+---
+#version 450
+layout(push_constant) uniform PC {
+    vec2 u_res;
+    float u_progress;
+    int u_style;
+    int u_pid_base;
+    int u_fill;
+    int u_picture_a;
+    int u_picture_b;
+    vec4 u_uv_a;
+    vec4 u_uv_b;
+    uint u_texels[4];
+    uint u_colours[3];
+    float u_clock;
+    int u_ink_style;
+};
+layout(set = 0, binding = 0) uniform sampler2D luma_a;
+layout(set = 0, binding = 1) uniform sampler2D chroma_a;
+layout(set = 1, binding = 0) uniform sampler2D luma_b;
+layout(set = 1, binding = 1) uniform sampler2D chroma_b;
+layout(location = 0) in vec2 v_uv;
+layout(location = 0) out vec4 frag;
+const int PICTURE_RGBA = 1;
+const int PICTURE_FULL_RANGE = 2;
+const int PICTURE_TURN_SHIFT = 2;
+const int TURN_RIGHT = 1;
+const int TURN_HALF = 2;
+const int TURN_LEFT = 3;
+const float LUMA_FLOOR = 16.0 / 255.0;
+const float LUMA_GAIN = 255.0 / 219.0;
+const float CHROMA_CENTRE = 128.0 / 255.0;
+const float CHROMA_GAIN = 255.0 / 224.0;
+const vec3 RGB_FROM_CB = vec3(0.0, -0.1873, 1.8556);
+const vec3 RGB_FROM_CR = vec3(1.5748, -0.4681, 0.0);
+vec2 texel_uv(vec2 uv, uint inset, uint offset) {
+    return uv * (1.0 - unpackUnorm2x16(inset)) + unpackUnorm2x16(offset);
+}
+vec2 picture_uv(vec2 uv, int picture) {
+    int turn = picture >> PICTURE_TURN_SHIFT;
+    if (turn == TURN_RIGHT) return vec2(uv.y, 1.0 - uv.x);
+    if (turn == TURN_HALF) return vec2(1.0) - uv;
+    if (turn == TURN_LEFT) return vec2(1.0 - uv.y, uv.x);
+    return uv;
+}
+float picture_luma(float y, int picture) {
+    return (picture & PICTURE_FULL_RANGE) != 0 ? y : (y - LUMA_FLOOR) * LUMA_GAIN;
+}
+vec2 picture_chroma(vec2 c, int picture) {
+    return (c - CHROMA_CENTRE) * ((picture & PICTURE_FULL_RANGE) != 0 ? 1.0 : CHROMA_GAIN);
+}
+vec3 picture_rgb(float y, vec2 c, int picture) {
+    vec2 uv = picture_chroma(c, picture);
+    return clamp(picture_luma(y, picture) + RGB_FROM_CB * uv.x + RGB_FROM_CR * uv.y, 0.0, 1.0);
+}
+const int FILL_LETTERBOX = 1;
+const int FILL_TILE = 2;
+bool fill_oob(vec2 uv, int fill) {
+    return fill == FILL_LETTERBOX && (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0))));
+}
+bool fill_oob(vec2 uv) {
+    return fill_oob(uv, u_fill);
+}
+vec2 fill_wrap(vec2 uv, int fill) {
+    return fill == FILL_TILE ? fract(uv) : uv;
+}
+vec2 fill_wrap(vec2 uv) {
+    return fill_wrap(uv, u_fill);
+}
+vec4 texA(vec2 p) {
+    vec2 uv = clamp(p, vec2(0.0), vec2(1.0)) * u_uv_a.xy + u_uv_a.zw;
+    if (fill_oob(uv)) return vec4(0.0, 0.0, 0.0, 1.0);
+    uv = texel_uv(fill_wrap(uv), u_texels[0], u_texels[1]);
+    if (u_picture_a == PICTURE_RGBA) return texture(luma_a, uv);
+    uv = picture_uv(uv, u_picture_a);
+    vec3 rgb = picture_rgb(texture(luma_a, uv).r, texture(chroma_a, uv).rg, u_picture_a);
+    return vec4(rgb, 1.0);
+}
+vec4 texB(vec2 p) {
+    vec2 uv = clamp(p, vec2(0.0), vec2(1.0)) * u_uv_b.xy + u_uv_b.zw;
+    if (fill_oob(uv)) return vec4(0.0, 0.0, 0.0, 1.0);
+    uv = texel_uv(fill_wrap(uv), u_texels[2], u_texels[3]);
+    if (u_picture_b == PICTURE_RGBA) return texture(luma_b, uv);
+    uv = picture_uv(uv, u_picture_b);
+    vec3 rgb = picture_rgb(texture(luma_b, uv).r, texture(chroma_b, uv).rg, u_picture_b);
+    return vec4(rgb, 1.0);
+}
+float vk_hash1(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+}
+vec2 vk_hash2(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * vec3(0.1031, 0.1030, 0.0973));
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.xx + p3.yz) * p3.zy);
+}
+const int GRAIN_CENTRE = 0;
+const int GRAIN_DEPTH = 1;
+const int GRAIN_BOX = 2;
+const int GRAIN_SIZES = 3;
+const int GRAIN_READING = 4;
+const int GRAIN_RASTER = 5;
+const int GRAIN_CELLS = 6;
+const int GRAIN_TABLE_WIDTH = 1024;
+const float GRAIN_WORD = 65535.0;
+const int GRAIN_WORD_SPAN = 65536;
+const ivec2 GROUND_GRID = ivec2(12, 7);
+const int GROUND_SIDES = 2;
+const int GROUND_TAPS = 16;
+void main() {
+    ivec2 texel = ivec2(gl_FragCoord.xy);
+    int side = texel.y / GROUND_GRID.y;
+    vec2 cell = vec2(texel.x, texel.y - side * GROUND_GRID.y);
+    vec3 sum = vec3(0.0);
+    for (int row = 0; row < GROUND_TAPS; row++) {
+        for (int col = 0; col < GROUND_TAPS; col++) {
+            vec2 p = (cell + (vec2(col, row) + 0.5) / float(GROUND_TAPS)) / vec2(GROUND_GRID);
+            sum += (side == 0 ? texA(p) : texB(p)).rgb;
+        }
+    }
+    frag = vec4(sum / float(GROUND_TAPS * GROUND_TAPS), 1.0);
+}

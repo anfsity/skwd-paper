@@ -51,6 +51,7 @@ fn bare_vaapi_device(render_node: Option<&std::path::Path>) -> Result<()> {
     let node = render_node.and_then(|path| path.to_str()).unwrap_or_default();
     let c_node = std::ffi::CString::new(node).unwrap_or_default();
     let node_ptr = if node.is_empty() { std::ptr::null() } else { c_node.as_ptr() };
+    let loader = crate::decode::loader_guard();
     let rc = unsafe {
         ff::ffi::av_hwdevice_ctx_create(
             &raw mut dev,
@@ -60,6 +61,7 @@ fn bare_vaapi_device(render_node: Option<&std::path::Path>) -> Result<()> {
             0,
         )
     };
+    drop(loader);
     if rc < 0 || dev.is_null() {
         return Err(anyhow!("av_hwdevice_ctx_create returned {rc}"));
     }

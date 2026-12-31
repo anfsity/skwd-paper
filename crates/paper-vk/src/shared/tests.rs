@@ -1,6 +1,7 @@
 use super::{
-    DeviceChoice, DeviceSelector, QUEUE_LOCKS, QUEUE_MUTEXES, parse_device_selector, select_device,
-    software_decode_required, unreliable_virtual_driver_name, wanted_device_extension,
+    DeviceChoice, DeviceSelector, QUEUE_LOCKS, QUEUE_MUTEXES, parse_device_selector,
+    retry_transient, select_device, software_decode_required, unreliable_virtual_driver_name,
+    wanted_device_extension,
 };
 use ash::vk;
 use std::ffi::{CStr, c_void};
@@ -14,6 +15,7 @@ fn choice(
 ) -> DeviceChoice {
     DeviceChoice {
         uuid: [enumeration_index as u8; 16],
+        pci: Some(paper_control::gpu::pci_id(0, enumeration_index as u32, 0, 0)),
         enumeration_index,
         name: name.into(),
         device_type,
@@ -264,4 +266,52 @@ fn ledger_skips_quiet_device() {
     ledger.record(first, 6);
     assert!(ledger.quiet(first, 6));
     assert!(!ledger.quiet(second, 6));
+}
+
+const NO_DELAY: std::time::Duration = std::time::Duration::ZERO;
+const RETRIES: u32 = 3;
+
+#[test]
+fn retries_transient() {
+    let mut calls = 0;
+    let result = retry_transient(RETRIES, NO_DELAY, || {
+        calls += 1;
+        if calls <= 2 { Err(vk::Result::ERROR_INITIALIZATION_FAILED) } else { Ok(calls) }
+    });
+    assert_eq!(result, Ok(3));
+}
+
+#[test]
+fn gives_up_at_limit() {
+    let mut calls = 0;
+    let result: Result<(), _> = retry_transient(RETRIES, NO_DELAY, || {
+        calls += 1;
+        Err(vk::Result::ERROR_INITIALIZATION_FAILED)
+    });
+    assert_eq!(result, Err(vk::Result::ERROR_INITIALIZATION_FAILED));
+    assert_eq!(calls, RETRIES + 1);
+}
+
+#[test]
+fn skips_other_errors() {
+    let mut calls = 0;
+    let result: Result<(), _> = retry_transient(RETRIES, NO_DELAY, || {
+        calls += 1;
+        Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY)
+    });
+    assert_eq!(result, Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY));
+    assert_eq!(calls, 1);
+}
+
+#[test]
+fn pci_selector_exact() {
+    let choices: Vec<DeviceChoice> = (0..3)
+        .map(|index| choice(index, "GPU", vk::PhysicalDeviceType::DISCRETE_GPU, false))
+        .collect();
+    let selector = parse_device_selector(Some("pci:0000:02:00.0"));
+    assert_eq!(selector, DeviceSelector::Pci("pci:0000:02:00.0".into()));
+    let selection = select_device(&choices, &selector);
+    assert_eq!((selection.candidate_index, selection.explicit), (2, true));
+    let missing = select_device(&choices, &parse_device_selector(Some("pci:0000:09:00.0")));
+    assert!(!missing.explicit);
 }

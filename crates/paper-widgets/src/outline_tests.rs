@@ -83,3 +83,31 @@ fn missing_manifest_fails() {
     let manifest = Path::new("/nonexistent/manifest.json");
     assert!(Outline::load(manifest, Path::new("/nonexistent/source.png")).is_err());
 }
+
+#[test]
+fn loads_prepared_matte() {
+    use sha2::{Digest, Sha256};
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source.png");
+    std::fs::write(&source, b"source").unwrap();
+    let matte = paper_control::Plane { size: [3, 2], data: vec![0, 9, 255, 40, 0, 7] };
+    let stage = [0; paper_control::STAGE_BYTES];
+    let maps = paper_control::encode_maps(&[(paper_control::Section::Matte(&matte), stage)]);
+    std::fs::write(dir.path().join("maps.skm"), maps.unwrap()).unwrap();
+    let metadata = std::fs::metadata(&source).unwrap();
+    let modified = metadata.modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap();
+    let manifest = serde_json::json!({
+        "version": paper_control::DRAWING_VERSION,
+        "source": {
+            "path": source, "size": metadata.len(), "mtime_ns": modified.as_nanos(),
+            "sha256": format!("{:x}", Sha256::digest(b"source")),
+        },
+        "width": 3, "height": 2, "maps": "maps.skm",
+        "timing_width": 3, "timing_height": 2, "focus": [0.5, 0.5],
+    });
+    let artifact = dir.path().join("manifest.json");
+    std::fs::write(&artifact, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    let outline = Outline::load(&artifact, &source).unwrap();
+    assert_eq!((outline.width, outline.height), (3, 2));
+    assert_eq!(outline.mask, matte.data);
+}

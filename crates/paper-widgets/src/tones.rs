@@ -1,6 +1,7 @@
 use paper_control::Palette;
 
 use crate::canvas::{Ink, WHITE};
+use crate::place::Place;
 
 const TEXT_FLOOR: f32 = 4.5;
 const CHANNELS: usize = 4;
@@ -42,6 +43,17 @@ impl Tones {
             muted: Ink::solid(muted),
             shade: Ink::solid(shade),
         }
+    }
+
+    pub fn under(palette: &Palette, picture: &[u8], frame: [u32; 4], place: &Place) -> Self {
+        let [left, top, width, _] = frame;
+        let area = [
+            (place.origin[0] - left) as usize,
+            (place.origin[1] - top) as usize,
+            place.size[0],
+            place.size[1],
+        ];
+        Self::over(palette, ground(picture, width as usize, area))
     }
 }
 

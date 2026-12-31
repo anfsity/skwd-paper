@@ -1,19 +1,25 @@
+use super::colours::{Step, route, step};
 use super::mirror::{dmabuf_layout, shm_fourcc};
 use super::model::{App, BufferGenerations, SurfaceUi, Target};
+use crate::dmabuf::{Colours, Nv12Route};
 use anyhow::{Result, anyhow};
 use paper_geom::FillMode;
-use paper_runtime::mirror::{Layout, Memory, Plane};
-use wayland_client::protocol::{wl_buffer, wl_region, wl_shm};
+use paper_runtime::mirror::{Layout, Plane};
+use wayland_client::protocol::{wl_buffer, wl_region, wl_shm, wl_surface};
 use wayland_client::{Connection, Proxy};
 use wayland_protocols::wp::content_type::v1::client::wp_content_type_v1;
 use wayland_protocols::wp::linux_dmabuf::zv1::client::zwp_linux_buffer_params_v1;
+use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 
 const MULTI_JSON_ARG: &str = "--multi-json";
 const SCENE_ARG: &str = "--scene";
-const WIDGETS_SCENE_ARG: &str = "--widgets-scene";
 const WIDGET_TIMER_POLL_INDEX: usize = 3;
 const OUTPUT_SEPARATOR: &str = ",";
+const VK_NAMESPACE: &str = "skwd-wall-vk";
+const REVEALED_ARG: &str = "--revealed";
+const NO_CROP: [f64; 4] = [-1.0; 4];
+const KWIN_DESKTOP_NAMESPACE: &str = "desktop";
 static RETAINED_OUTPUTS: std::sync::Mutex<Option<Vec<String>>> = std::sync::Mutex::new(None);
 
 fn fps_limit(name: &str) -> u32 {
@@ -103,8 +109,11 @@ pub fn setup(target_output: &str, layer_arg: Option<&str>) -> Result<Target> {
         dmabuf_feedback_all: Vec::new(),
         dmabuf_feedback_score: 0,
         viewporter: None,
+        covers: Vec::new(),
         xdg_output_manager: None,
         content_type_manager: None,
+        colour_manager: None,
+        supported: Vec::new(),
         shm: None,
         subcompositor: None,
         widgets: None,
@@ -128,6 +137,7 @@ pub fn setup(target_output: &str, layer_arg: Option<&str>) -> Result<Target> {
         mirror_buffers: super::mirror::Buffers::default(),
         buffer_generations: BufferGenerations::default(),
         pointer_surfaces: Vec::new(),
+        kwin: false,
     };
     queue.roundtrip(&mut app)?;
     if let Some(manager) = &app.xdg_output_manager {
@@ -159,10 +169,17 @@ pub fn setup(target_output: &str, layer_arg: Option<&str>) -> Result<Target> {
     if input_passthrough {
         tracing::info!("skwd-wall-vk: input passthrough enabled");
     }
+    let namespace = namespace_for(configured_namespace(), app.kwin);
     for (si, info) in picked.iter().enumerate() {
         let surface = compositor.create_surface(&qh, ());
-        let layer =
-            shell.get_layer_surface(&surface, Some(&info.output), vk_layer, namespace(), &qh, si);
+        let layer = shell.get_layer_surface(
+            &surface,
+            Some(&info.output),
+            vk_layer,
+            namespace.clone(),
+            &qh,
+            si,
+        );
         fill_output(&layer);
         surface.set_buffer_scale(info.scale);
         let input_region = if input_passthrough {
@@ -199,6 +216,8 @@ pub fn setup(target_output: &str, layer_arg: Option<&str>) -> Result<Target> {
             source: None,
             attached: None,
             mirror: None,
+            declared: None,
+            representation: None,
         });
     }
 
@@ -208,20 +227,23 @@ pub fn setup(target_output: &str, layer_arg: Option<&str>) -> Result<Target> {
     if app.closed || app.surfaces.iter().all(|surf| surf.closed || surf.width == 0) {
         return Err(anyhow!("layer surface closed or zero size"));
     }
-    let mut target = Target {
-        conn,
-        queue,
-        app,
-        layer: vk_layer,
-        ctl_fd: None,
-        hidden: std::env::var_os(paper_control::PREPARE_HIDDEN_ENV).is_some(),
-    };
+    let mut target = Target { conn, queue, app, layer: vk_layer, ctl_fd: None, hidden: false };
     let args: Vec<String> = std::env::args().collect();
-    if let Some([_, scene]) = args.windows(2).find(|pair| pair[0] == WIDGETS_SCENE_ARG) {
-        let widgets: paper_control::WidgetScene = serde_json::from_str(scene)?;
+    if starts_hidden(prepared_hidden(), &args) {
+        target.map_hidden()?;
+    }
+    if let Some(widgets) = crate::ctl::startup_widgets() {
         target.set_widgets(widgets);
     }
     Ok(target)
+}
+
+fn starts_hidden(prepared: bool, args: &[String]) -> bool {
+    prepared && !args.iter().any(|arg| arg == REVEALED_ARG)
+}
+
+fn prepared_hidden() -> bool {
+    std::env::var_os(paper_control::PREPARE_HIDDEN_ENV).is_some()
 }
 
 fn parse_layer(value: Option<&str>) -> Result<zwlr_layer_shell_v1::Layer> {
@@ -248,8 +270,12 @@ pub(super) fn fill_output(layer: &zwlr_layer_surface_v1::ZwlrLayerSurfaceV1) {
     layer.set_size(0, 0);
 }
 
-pub(super) fn namespace() -> String {
-    std::env::var("SKWD_PAPER_NAMESPACE").unwrap_or_else(|_| "skwd-wall-vk".into())
+pub(super) fn configured_namespace() -> Option<String> {
+    std::env::var(paper_control::NAMESPACE_ENV).ok()
+}
+
+pub(super) fn namespace_for(configured: Option<String>, kwin: bool) -> String {
+    configured.unwrap_or_else(|| if kwin { KWIN_DESKTOP_NAMESPACE } else { VK_NAMESPACE }.into())
 }
 
 fn input_passthrough() -> bool {
@@ -360,6 +386,21 @@ impl Target {
         self.app.surfaces.len()
     }
 
+    pub fn sizes(&self) -> Vec<(u32, u32)> {
+        (0..self.surface_count()).map(|si| self.size_at(si)).collect()
+    }
+
+    pub fn refresh_period_at(&self, si: usize) -> Option<f64> {
+        let output = &self.app.surfaces[si].output;
+        let info = self.app.outputs.iter().find(|info| info.output == *output)?;
+        crate::timing::period_from_millihertz(info.refresh_mhz)
+    }
+
+    pub fn presented_period_at(&self, si: usize) -> Option<f64> {
+        let refresh = self.app.surfaces[si].refresh_ns;
+        (refresh > 0).then(|| std::time::Duration::from_nanos(u64::from(refresh)).as_secs_f64())
+    }
+
     pub fn size_at(&self, si: usize) -> (u32, u32) {
         let surf = &self.app.surfaces[si];
         let (mut mw, mut mh) = surf.mode;
@@ -383,10 +424,10 @@ impl Target {
         let surf = &mut self.app.surfaces[si];
         let viewport =
             surf.viewport.get_or_insert_with(|| viewporter.get_viewport(&surf.surface, &qh, ()));
-        surf.surface.set_buffer_scale(1);
-        viewport.set_source(-1.0, -1.0, -1.0, -1.0);
-        viewport.set_destination(surf.width as i32, surf.height as i32);
         surf.source = None;
+        if !self.hidden {
+            send_viewport(&surf.surface, viewport, (surf.width, surf.height), None);
+        }
         Ok(())
     }
 
@@ -481,6 +522,9 @@ impl Target {
         tracing::info!("skwd-wall-vk: output resized, restarting renderer");
         let argv: Vec<String> = std::env::args().collect();
         let mut rebuilt = rebuild_argv(&argv, source);
+        if !self.hidden && starts_hidden(prepared_hidden(), &rebuilt) {
+            rebuilt.push(REVEALED_ARG.to_owned());
+        }
         retain_widgets_arg(&mut rebuilt, self.app.widgets.as_ref().map(|widgets| &widgets.scene))?;
         let retained = RETAINED_OUTPUTS.lock().expect("retained outputs lock");
         if let Some(outputs) = retained.as_ref() {
@@ -634,18 +678,12 @@ impl Target {
             self.app.mirror_buffers.record(
                 &buffer,
                 &[fd],
-                Layout {
+                Layout::shm(
                     width,
                     height,
-                    fourcc: shm_fourcc(format),
-                    modifier: 0,
-                    memory: Memory::Shm,
-                    planes: [
-                        Plane { stride, offset: (slot * slot_bytes) as u32 },
-                        Plane::default(),
-                    ],
-                    plane_count: 1,
-                },
+                    shm_fourcc(format),
+                    Plane { stride, offset: (slot * slot_bytes) as u32 },
+                ),
             );
             buffers.push(buffer);
             ptrs.push(unsafe { (base as *mut u8).add(slot * slot_bytes) });
@@ -669,7 +707,6 @@ impl Target {
         let surf = &mut self.app.surfaces[si];
         let viewport =
             surf.viewport.get_or_insert_with(|| viewporter.get_viewport(&surf.surface, &qh, ()));
-        surf.surface.set_buffer_scale(1);
         let (x, y, width, height) = viewport_crop(
             crate::fill::fill_mode(),
             (video_w, video_h),
@@ -677,9 +714,11 @@ impl Target {
             surf.position,
             bounds,
         );
-        viewport.set_source(f64::from(x), f64::from(y), f64::from(width), f64::from(height));
-        viewport.set_destination(surf.width as i32, surf.height as i32);
-        surf.source = Some([x, y, width, height]);
+        let crop = Some([x, y, width, height]);
+        surf.source = crop;
+        if !self.hidden {
+            send_viewport(&surf.surface, viewport, (surf.width, surf.height), crop);
+        }
         Ok(())
     }
 
@@ -829,26 +868,56 @@ impl Target {
         Ok(self.app.probe_result.take().unwrap_or(false))
     }
 
-    pub fn attach_at(&mut self, si: usize, buffer: &wl_buffer::WlBuffer) {
-        let surf = &mut self.app.surfaces[si];
-        if !self.hidden {
-            surf.surface.attach(Some(buffer), 0, 0);
+    pub fn attach_at(&mut self, si: usize, buffer: &wl_buffer::WlBuffer, colours: Colours) {
+        self.declare(si, (!self.hidden).then_some(colours));
+        if self.hidden {
+            if let Some(&slot) = buffer.data() {
+                self.app.hide_buffer(slot);
+            }
+        } else {
+            self.app.surfaces[si].surface.attach(Some(buffer), 0, 0);
+            self.app.buffer_generations.show(si);
         }
+        let surf = &mut self.app.surfaces[si];
         surf.surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
-        surf.attached = Some(buffer.clone());
+        surf.attached = Some((buffer.clone(), colours));
         if surf.mirror.is_some() {
             self.app.publish_mirror(si, buffer);
         }
     }
 
-    pub fn request_presentation_feedback_at(&mut self, si: usize) {
-        if self.hidden {
+    pub fn request_presentation_feedback_at(&mut self, si: usize) -> bool {
+        let Some(pres) = self.app.presentation.as_ref().filter(|_| !self.hidden) else {
+            return false;
+        };
+        let qh = self.queue.handle();
+        pres.feedback(&self.app.surfaces[si].surface, &qh, si);
+        true
+    }
+
+    fn declare(&mut self, si: usize, shown: Option<Colours>) {
+        let Some(manager) = &self.app.colour_manager else {
             return;
+        };
+        let surf = &mut self.app.surfaces[si];
+        match step(&mut surf.declared, &self.app.supported, shown) {
+            Step::Keep => {}
+            Step::Set((coefficients, range)) => {
+                let qh = self.queue.handle();
+                surf.representation
+                    .get_or_insert_with(|| manager.get_surface(&surf.surface, &qh, ()))
+                    .set_coefficients_and_range(coefficients, range);
+            }
+            Step::Unset => {
+                if let Some(representation) = surf.representation.take() {
+                    representation.destroy();
+                }
+            }
         }
-        if let Some(pres) = self.app.presentation.as_ref() {
-            let qh = self.queue.handle();
-            pres.feedback(&self.app.surfaces[si].surface, &qh, si);
-        }
+    }
+
+    pub(crate) fn nv12_route(&self) -> Nv12Route {
+        route(&self.app.supported)
     }
 
     pub fn supports_presentation_feedback(&self) -> bool {
@@ -861,19 +930,55 @@ impl Target {
         }
     }
 
+    fn map_hidden(&mut self) -> Result<()> {
+        self.hidden = true;
+        let shm = self.app.shm.clone().ok_or_else(|| anyhow!("no wl_shm"))?;
+        let viewporter = self.app.viewporter.clone().ok_or_else(|| anyhow!("no wp_viewporter"))?;
+        let qh = self.queue.handle();
+        for index in 0..self.app.surfaces.len() {
+            if self.app.surfaces[index].closed {
+                continue;
+            }
+            self.declare(index, Some(Colours::Rgb));
+            let surf = &mut self.app.surfaces[index];
+            let cover = super::pointer::clear_buffer(&shm, &qh, index)?;
+            let viewport = surf
+                .viewport
+                .get_or_insert_with(|| viewporter.get_viewport(&surf.surface, &qh, ()));
+            send_viewport(&surf.surface, viewport, (surf.width, surf.height), None);
+            surf.surface.attach(Some(&cover), 0, 0);
+            surf.surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
+            surf.surface.commit();
+            self.app.covers.push(cover);
+        }
+        self.queue.roundtrip(&mut self.app)?;
+        Ok(())
+    }
+
+    pub fn blank(&mut self) -> Result<()> {
+        self.map_hidden()
+    }
+
     pub fn reveal_prepared(&mut self) -> Result<bool> {
         if !std::mem::take(&mut self.hidden) {
             return Ok(false);
         }
         for index in 0..self.app.surfaces.len() {
-            if let Some(buffer) = self.app.surfaces[index].attached.clone() {
-                self.attach_at(index, &buffer);
+            let surf = &self.app.surfaces[index];
+            if let Some((buffer, colours)) = surf.attached.clone() {
+                if let Some(viewport) = &surf.viewport {
+                    send_viewport(&surf.surface, viewport, (surf.width, surf.height), surf.source);
+                }
+                self.attach_at(index, &buffer, colours);
                 self.request_presentation_feedback_at(index);
                 self.commit_at(index);
             }
         }
         self.flush()?;
         self.queue.roundtrip(&mut self.app)?;
+        for cover in self.app.covers.drain(..) {
+            cover.destroy();
+        }
         Ok(true)
     }
 
@@ -899,9 +1004,6 @@ impl Target {
         commit_due(&mut surface.next_commit_ns, surface.fps_limit, now_ns)
     }
 
-    /// Return a ring slot acquired for a frame that output cadence throttling
-    /// decided not to commit. With no compositor attachment there will be no
-    /// `wl_buffer.release` event to return it for us.
     pub fn return_uncommitted_buffer_at(&mut self, si: usize, bi: usize) {
         let surface = &mut self.app.surfaces[si];
         if !surface.closed {
@@ -1186,6 +1288,7 @@ impl Target {
 
     fn settle_mirrors(&mut self) {
         self.app.apply_mirror_requests();
+        self.app.send_stills();
         self.app.service_mirrors();
     }
 
@@ -1282,16 +1385,28 @@ fn retain_output_args(args: &mut [String], outputs: &[String]) -> Result<()> {
     Ok(())
 }
 
+fn send_viewport(
+    surface: &wl_surface::WlSurface,
+    viewport: &WpViewport,
+    (width, height): (u32, u32),
+    crop: Option<[u32; 4]>,
+) {
+    surface.set_buffer_scale(1);
+    let [x, y, w, h] = crop.map_or(NO_CROP, |crop| crop.map(f64::from));
+    viewport.set_source(x, y, w, h);
+    viewport.set_destination(width as i32, height as i32);
+}
+
 fn retain_widgets_arg(
     args: &mut Vec<String>,
     scene: Option<&paper_control::WidgetScene>,
 ) -> Result<()> {
-    if let Some(pos) = args.iter().position(|arg| arg == WIDGETS_SCENE_ARG) {
+    if let Some(pos) = args.iter().position(|arg| arg == paper_control::stream::WIDGETS) {
         let end = (pos + 2).min(args.len());
         args.drain(pos..end);
     }
     if let Some(scene) = scene {
-        args.push(WIDGETS_SCENE_ARG.to_owned());
+        args.push(paper_control::stream::WIDGETS.to_owned());
         args.push(serde_json::to_string(scene)?);
     }
     Ok(())

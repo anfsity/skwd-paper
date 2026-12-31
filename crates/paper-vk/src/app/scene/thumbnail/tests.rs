@@ -32,6 +32,7 @@ fn request(destination: &Path, reference: bool) -> SceneThumbnailRequest {
         destination: destination.display().to_string(),
         properties: serde_json::Map::default(),
         reference,
+        start_ms: None,
     }
 }
 
@@ -90,6 +91,7 @@ fn video_reference_first_frame() {
                 destination: destination.to_string_lossy().into_owned(),
                 properties: serde_json::Map::default(),
                 reference,
+                start_ms: None,
             },
         )
         .unwrap();
@@ -99,6 +101,26 @@ fn video_reference_first_frame() {
         let image = image.into_rgba8();
         assert_eq!(image.dimensions(), (64, 36));
         assert!(image.get_pixel(8, 8).0[channel] > 180);
+    }
+}
+
+#[test]
+fn reference_start_moment() {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("clip.gif");
+    clip(&source);
+    let destination = root.path().join("frame");
+    let mut request = request(&destination, true);
+    request.source = source.display().to_string();
+    for (start, channel, captured) in [
+        (Some(500), 2, Some(500)),
+        (Some(60_000), 2, Some(500)),
+        (Some(0), 0, None),
+        (None, 0, None),
+    ] {
+        request.start_ms = start;
+        assert_eq!(capture(&mut None, &request).unwrap(), (captured, None));
+        assert!(decode(&destination).1.into_rgba8().get_pixel(8, 8).0[channel] > 180);
     }
 }
 
@@ -125,6 +147,7 @@ fn reference_preserves_large_frame() {
         destination: destination.display().to_string(),
         reference: false,
         properties: serde_json::Map::default(),
+        start_ms: None,
     };
     let mut shared = None;
     for (reference, expected) in [(false, (1280, 640)), (true, (2560, 1280))] {
@@ -182,4 +205,97 @@ fn translucent_reference_lossless() {
     assert_eq!(format, image::ImageFormat::WebP);
     assert_eq!(decoded.color(), image::ColorType::Rgba8);
     assert_eq!(decoded.to_rgba8().get_pixel(8, 8).0, [200, 120, 40, 7]);
+}
+
+const STRIPES: u32 = 16;
+const STRIPE: u32 = 4;
+
+fn fade_in() -> serde_json::Value {
+    serde_json::json!({"value":0.0,"animation":{
+        "options":{"fps":10,"length":200,"mode":"single"},
+        "c0":[{"frame":0,"value":0.0},{"frame":30,"value":0.0},{"frame":50,"value":1.0},{"frame":200,"value":1.0}]}})
+}
+
+fn painted_scene(root: &Path, alpha: &serde_json::Value, peak: f32) -> PathBuf {
+    let directory = root.join("scene");
+    fs::create_dir_all(&directory).unwrap();
+    let objects: Vec<_> = (0..STRIPES)
+        .map(|idx| {
+            let red = peak * (idx + 1) as f32 / STRIPES as f32;
+            let x = idx * STRIPE + STRIPE / 2;
+            serde_json::json!({
+                "id": idx + 1, "image": "models/flat.json", "origin": format!("{x} 32 0"),
+                "size": format!("{STRIPE} 64"), "color": format!("{red} 0 0"), "alpha": alpha,
+            })
+        })
+        .collect();
+    let scene = serde_json::json!({
+        "general":{"orthogonalprojection":{"width":64,"height":64},"clearcolor":"0 0 0"},
+        "objects": objects,
+    })
+    .to_string();
+    let files: &[(&str, &[u8])] = &[
+        ("scene.json", scene.as_bytes()),
+        ("models/flat.json", br#"{"material":"materials/flat.json"}"#),
+        ("materials/flat.json", br#"{"passes":[{"shader":"flat"}]}"#),
+    ];
+    let package = super::super::effect_lifetime_tests::package_bytes(files);
+    fs::write(directory.join("scene.pkg"), package).unwrap();
+    directory
+}
+
+#[test]
+#[ignore = "requires Vulkan"]
+fn reference_skips_intro() {
+    let fade = fade_in();
+    for (alpha, peak, window, red) in [
+        (fade, 1.0, 4500..=8000, 180..=255),
+        (serde_json::json!(1.0), 0.05, 1967..=1967, 0..=30),
+        (serde_json::json!(1.0), 1.0, 1967..=1967, 180..=255),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let destination = root.path().join("reference");
+        let mut request = request(&destination, true);
+        request.source = painted_scene(root.path(), &alpha, peak).display().to_string();
+        let mut shared = None;
+        let (start, media) = capture(&mut shared, &request).unwrap();
+        assert!(matches!(media, Some(MediaSize::Canvas(_))), "{media:?}");
+        let reference = decode(&destination).1.into_rgb8();
+        let (width, height) = reference.dimensions();
+        let pixel = reference.get_pixel(width - width / STRIPES / 2, height / 2).0;
+        assert!(start.is_some_and(|start| window.contains(&start)), "{peak} {start:?}");
+        assert!(red.contains(&pixel[0]), "{peak} {pixel:?}");
+    }
+}
+
+#[test]
+#[ignore = "requires Vulkan"]
+fn live_start_jumps() {
+    const START_MS: u64 = 4000;
+    const SLOP: u8 = 3;
+    let fade = fade_in();
+    let root = tempfile::tempdir().unwrap();
+    let mut request = request(&root.path().join("reference"), true);
+    request.source = painted_scene(root.path(), &fade, 1.0).display().to_string();
+    let shared = crate::shared::test_device();
+    let (mut replayed, _) = build_scene(&shared, &request).unwrap();
+    replayed.play_frames(0..lead::frames_for(START_MS)).unwrap();
+    let exact = read_frame(&mut replayed).unwrap();
+    replayed.destroy();
+    let (mut live, _) = build_scene(&shared, &request).unwrap();
+    let built = live.particle_frame;
+    assert_eq!(live.lead_in(Some(START_MS)).unwrap(), Some(Duration::from_millis(START_MS)));
+    let (composes, shown) = (live.particle_frame, read_frame(&mut live).unwrap());
+    live.destroy();
+    assert_eq!(composes - built, 1, "composes");
+    assert!(exact.iter().zip(shown.iter()).all(|(&want, &got)| want.abs_diff(got) <= SLOP));
+    assert!(exact.pixels().any(|pixel| pixel[0] > 60), "mid fade");
+}
+
+#[test]
+fn search_stops_bounded() {
+    let first = lead::CAPTURE_FRAMES;
+    assert!(keeps_searching(first, Duration::ZERO));
+    assert!(!keeps_searching(lead::FRAME_LIMIT, Duration::ZERO));
+    assert!(!keeps_searching(first, SEARCH_LIMIT));
 }

@@ -14,10 +14,10 @@ class __Vector {
         const source = x && typeof x === 'object' ? x : null;
         const parsed = typeof x === 'string' ? x.trim().split(/\s+/).map(Number) : null;
         const scalar = y === undefined && z === undefined && w === undefined;
-        this.x = parsed ? parsed[0] || 0 : source ? source.x ?? 0 : x;
-        this.y = parsed ? parsed[1] || 0 : source ? source.y ?? 0 : y ?? (scalar ? x : 0);
-        if (dimension >= __vectorDimensions.three) this.z = parsed ? parsed[2] || 0 : source ? source.z ?? 0 : z ?? (scalar ? x : 0);
-        if (dimension >= __vectorDimensions.four) this.w = parsed ? parsed[3] || 0 : source ? source.w ?? 0 : w ?? (scalar ? x : 0);
+        this.x = parsed ? parsed[0] ?? 0 : source ? source.x ?? 0 : x;
+        this.y = parsed ? parsed[1] ?? 0 : source ? source.y ?? 0 : y ?? (scalar ? x : 0);
+        if (dimension >= __vectorDimensions.three) this.z = parsed ? parsed[2] ?? 0 : source ? source.z ?? 0 : z ?? (scalar ? x : 0);
+        if (dimension >= __vectorDimensions.four) this.w = parsed ? parsed[3] ?? 0 : source ? source.w ?? 0 : w ?? (scalar ? x : 0);
     }
     copy() { return new this.constructor(this); }
     add(v) { return this.map((x, k) => x + __operand(this, v, k, 0)); }
@@ -207,7 +207,7 @@ const __textNumbers = {...__visualNumbers,
     maxrows:{convert:Math.trunc}, maxwidth:{convert:Math.fround}, dropshadowsize:{convert:Math.fround, initial:6},
     pointsize:{convert:Math.fround}, backgroundbrightness:{convert:Math.fround}};
 const __soundNumbers = {...__orderNumbers, mindistance:{convert:Math.fround, initial:1}, maxtime:{convert:Math.fround, initial:5},
-    mintime:{convert:Math.fround, initial:1}, attenuation:{convert:Math.fround, initial:1}, volume:{convert:Math.fround}};
+    mintime:{convert:Math.fround, initial:1}, attenuation:{convert:Math.fround, initial:1}, volume:{convert:Math.fround, initial:1}};
 const __classPolicies = new Map([
     ['image', {numbers:__visualNumbers, fields:new Set([...__transformProperties, ...__visualProperties, 'alignment']), methods:new Set([...__layerMethods, ...__visualMethods, 'getTextureAnimation'])}],
     ['text', {numbers:__textNumbers, fields:new Set([...__transformProperties, ...__visualProperties, 'anchor', 'verticalalign', 'horizontalalign', 'depthtest', 'dropshadowoffset', 'dropshadowcolor', 'blursize', 'outlinethickness', 'dropshadowopacity', 'dropshadow', 'blur', 'outline', 'msdf', 'maxrows', 'maxwidth', 'spacing', 'text', 'blockalign', 'limituseellipsis', 'limitrows', 'dropshadowsize', 'limitwidth', 'font', 'backgroundcolor', 'outlinecolor', 'pointsize', 'opaquebackground', 'padding', 'backgroundbrightness']), methods:new Set([...__layerMethods, ...__visualMethods])}],
@@ -241,7 +241,7 @@ function __customNested(target, key, custom, deleted, effect, nativeLength) {
 function __call(module, callback, ...args) {
     const previous = __current;
     __current = module;
-    try { return callback(...args); }
+    try { return callback.apply(module?.ns, args); }
     finally {
         try { __runJobs(); } finally { __current = previous; }
     }
@@ -266,7 +266,8 @@ function __nativeValueField(state, key) {
     const kinds = __typedNativeFields.get(key);
     return !kinds || kinds.some(kind => Object.hasOwn(state.initial, kind));
 }
-const __vectors = new Set(['origin', __scaleProperty, 'angles', 'color', 'size', 'parallaxDepth', 'clearcolor', 'ambientcolor', 'skylightcolor', 'bloomtint', 'backgroundcolor', 'padding']);
+const __vectors = new Set(['origin', __scaleProperty, 'angles', 'color', 'size', 'parallaxDepth', 'clearcolor', 'ambientcolor', 'skylightcolor', 'bloomtint', 'backgroundcolor', 'padding',
+    'colorn', ...Array.from({length:__particleControlPointCount}, (_, index) => 'controlpoint' + index)]);
 function __coerce(value, key) {
     if (__vectors.has(key)) {
         const fields = value && typeof value === 'object' && !(value instanceof __Vector) && 'x' in value ? [value] : null;
@@ -365,6 +366,10 @@ function __plain(value, key) {
         return parts.join(' ');
     }
     return value;
+}
+function __plainAuthored(value, key) {
+    return value && typeof value === 'object' && !(value instanceof __Vector) && 'value' in value
+        ? {...value, value: __plain(value.value, key)} : __plain(value, key);
 }
 function __wrap(value, path, key, eager = false, converted = false, owner = null) {
     value = __coerce(value, key);
@@ -794,8 +799,9 @@ function __installLayer(layer, slot) {
     __installMethod(layer, 'getAnimation', name => __getAnimation(layer, __objectPrefix + slot, name));
     if (__nativeValue(layer, 'image') !== undefined) {
         let animation;
-        __installMethod(layer, 'getTextureAnimation', () => __sprites.has(slot) ? animation ??= __textureAnimation(slot) : undefined);
-        __installMethod(layer, 'getVideoTexture', () => __videoTexture(layer, slot));
+        __installMethod(layer, 'getTextureAnimation', () => __sprites.has(slot) ? animation ??= __textureAnimation(slot) : null);
+        __installMethod(layer, 'getVideoTexture', () => __videoTexture(layer, slot) ?? null);
+        for (const [key, value] of Object.entries(__absentPuppet)) __installMethod(layer, key, value);
     }
     if (state.policy?.methods.has('getEffectCount') || __nativeValue(layer, 'image') !== undefined)
         __installMethod(layer, 'getEffectCount', () => (__nativeValue(layer, 'effects') || []).length);
@@ -843,6 +849,15 @@ function __installLayer(layer, slot) {
         });
     }
 }
+const __absentPuppet = {
+    getAnimationLayerCount: () => 0, getAnimationLayer: () => null, createAnimationLayer: () => null, playSingleAnimation: () => null,
+    destroyAnimationLayer: () => false, getBoneCount: () => 0, getBoneIndex: () => -1, getBoneParentIndex: () => -1,
+    getBoneTransform: () => Mat4.identity(), getLocalBoneTransform: () => Mat4.identity(),
+    getLocalBoneAngles: () => new Vec3(0, 0, 0), getLocalBoneOrigin: () => new Vec3(0, 0, 0),
+    getBlendShapeIndex: () => -1, getBlendShapeWeight: () => 0, setBoneTransform: () => {}, setLocalBoneTransform: () => {},
+    setLocalBoneAngles: () => {}, setLocalBoneOrigin: () => {}, applyBonePhysicsImpulse: () => {},
+    resetBonePhysicsSimulation: () => {}, setBlendShapeWeight: () => {}
+};
 let __initialJson = [];
 function __layerOutline(layer) {
     return layer && Object.fromEntries(Object.keys(layer).map(key => [key, key === 'id' ? layer.id : null]));
@@ -870,8 +885,9 @@ function __setup(initialLayers, json, props, screenWidth, screenHeight) {
     globalThis.__layerSlots = new WeakMap(__layers.map((layer, index) => [layer, index]));
     globalThis.__byId = new Map(__layers.map(layer => [String(__layerId(layer)), layer]));
     __setUserProperties(JSON.parse(props));
-    engine.canvasSize = new Vec2(__scene.general?.orthogonalprojection?.width ?? 1920, __scene.general?.orthogonalprojection?.height ?? 1080);
-    engine.screenResolution = new Vec2(screenWidth ?? engine.canvasSize.x, screenHeight ?? engine.canvasSize.y);
+    const ortho = __scene.general?.orthogonalprojection;
+    engine.canvasSize = ortho ? new Vec2(ortho.width ?? 1920, ortho.height ?? 1080) : new Vec2(0, 0);
+    engine.screenResolution = new Vec2(screenWidth ?? (ortho ? engine.canvasSize.x : 1920), screenHeight ?? (ortho ? engine.canvasSize.y : 1080));
     __bloomEnabled = !!thisScene.bloom;
     __layers.forEach(__installLayer);
     __changes.clear();
@@ -883,6 +899,7 @@ function __owner(path) {
     return [object, key];
 }
 const __animationLayerPath = /^\/objects\/(\d+)\/animationlayers\/(\d+)\//;
+const __animationLayersSegment = '/animationlayers/';
 function __authoredAnimation(slot, index) {
     const definition = __puppetLayers.get(slot)?.find(entry => entry?.authored === index);
     return definition ? __puppetHandle(definition) : null;
@@ -1002,31 +1019,52 @@ function __setParent(layer, key, attachmentOrAdjust, adjustTransform) {
     return true;
 }
 let __keyframes = [];
+let __createdKeyframes = [];
 let __timelineDefinitions = [];
+const __createdTimelines = new Map();
 const __timelineHandles = new Map();
 const __timelineOps = {play:0, pause:1, stop:2, setFrame:3, setRate:4, getFrame:5, getRate:6, isPlaying:7};
+const __pathParts = path => path.split('/').slice(1).map(s => s.replace(/~1/g,'/').replace(/~0/g,'~'));
 function __setKeyframes(json) {
     __timelineDefinitions = JSON.parse(json);
-    __keyframes = __timelineDefinitions.map(entry => entry.path.split('/').slice(1).map(s => s.replace(/~1/g,'/').replace(/~0/g,'~')));
+    __keyframes = __timelineDefinitions.map(entry => __pathParts(entry.path));
+}
+function __setCreatedKeyframes(json) {
+    const entries = JSON.parse(json);
+    const live = new Set(entries.map(entry => entry.id));
+    for (const [id, definition] of __createdTimelines) if (!live.has(id)) {
+        definition.retired = true;
+        __timelineHandles.delete(definition);
+        __createdTimelines.delete(id);
+    }
+    for (const entry of entries) {
+        if (!__createdTimelines.has(entry.id)) __createdTimelines.set(entry.id, {created:true});
+        Object.assign(__createdTimelines.get(entry.id), entry);
+    }
+    __createdKeyframes = entries.map(entry => __pathParts(entry.path));
 }
 function __getAnimation(object, path, name) {
-    const definition = __timelineDefinitions.find(entry => name === undefined
+    const property = path + '/' + name;
+    const matches = entry => name === undefined
         ? __current?.object === object && entry.path === __current.path
-        : entry.name === name && entry.path.startsWith(path + '/'));
+        : entry.name == null ? entry.path === property : entry.name === name && entry.path.startsWith(path + '/');
+    const definition = __timelineDefinitions.find(matches) ?? [...__createdTimelines.values()].find(matches);
     if (!definition) return undefined;
+    const control = (op, value = 0) => definition.retired ? undefined
+        : (definition.created ? __createdControl : __timelineControl)(definition.clock, op, value);
     if (!__timelineHandles.has(definition)) __timelineHandles.set(definition, {
         get fps() { return definition.fps; },
         get frameCount() { return definition.length; },
         get duration() { return definition.length / definition.fps; },
         get name() { return definition.name ?? ''; },
-        get rate() { return __timelineControl(definition.clock, __timelineOps.getRate, 0); },
-        set rate(value) { __timelineControl(definition.clock, __timelineOps.setRate, Number(value)); },
-        play() { __timelineControl(definition.clock, __timelineOps.play, 0); },
-        pause() { __timelineControl(definition.clock, __timelineOps.pause, 0); },
-        stop() { __timelineControl(definition.clock, __timelineOps.stop, 0); },
-        getFrame() { return __timelineControl(definition.clock, __timelineOps.getFrame, 0); },
-        setFrame(frame) { __timelineControl(definition.clock, __timelineOps.setFrame, Number(frame)); },
-        isPlaying() { return !!__timelineControl(definition.clock, __timelineOps.isPlaying, 0); }
+        get rate() { return control(__timelineOps.getRate); },
+        set rate(value) { control(__timelineOps.setRate, Number(value)); },
+        play() { control(__timelineOps.play); },
+        pause() { control(__timelineOps.pause); },
+        stop() { control(__timelineOps.stop); },
+        getFrame() { return control(__timelineOps.getFrame); },
+        setFrame(frame) { control(__timelineOps.setFrame, Number(frame)); },
+        isPlaying() { return !!control(__timelineOps.isPlaying); }
     });
     return __timelineHandles.get(definition);
 }
@@ -1061,7 +1099,10 @@ function __puppetHandle(definition) {
                 if (!__puppetCallbacks.has(definition.clock)) __puppetCallbacks.set(definition.clock, []);
                 __puppetCallbacks.get(definition.clock).push({module:__current, callback});
             },
-            getAnimation() { return undefined; }
+            getAnimation(name = undefined) {
+                if (definition.authored === null || definition.authored === undefined) return undefined;
+                return __getAnimation(__current?.object, __objectPrefix + definition.slot + __animationLayersSegment + definition.authored, name);
+            }
         };
         __puppetHandles.set(definition.clock, animation);
         return animation;
@@ -1183,6 +1224,25 @@ function __setPuppets(json, bonesJson, shapesJson) {
         __installMethod(layer, 'setBoneTransform', (key, value) => setBone(key, value, false));
         __installMethod(layer, 'getLocalBoneTransform', key => getBone(key, true));
         __installMethod(layer, 'setLocalBoneTransform', (key, value) => setBone(key, value, true));
+        __installMethod(layer, 'getLocalBoneOrigin', key => getBone(key, true)?.translation());
+        __installMethod(layer, 'getLocalBoneAngles', key => getBone(key, true)?.decompose().rotation);
+        __installMethod(layer, 'setLocalBoneOrigin', (key, origin) => {
+            const local = getBone(key, true);
+            if (local) setBone(key, local.translation(origin), true);
+        });
+        __installMethod(layer, 'setLocalBoneAngles', (key, angles) => {
+            const local = getBone(key, true)?.decompose();
+            if (local) setBone(key, Mat4.compose(local.translation, angles, local.scale), true);
+        });
+        const physics = (key, impulse) => {
+            const bone = key === '' || key === undefined ? null : index(key);
+            if (bone !== null && (bone < 0 || bone >= bones.length)) return;
+            __puppetPhysics(slot, bone, impulse === null ? '' : JSON.stringify(impulse));
+        };
+        const axes = value => [Number(value?.x) || 0, Number(value?.y) || 0, Number(value?.z) || 0];
+        __installMethod(layer, 'applyBonePhysicsImpulse', (key, linear, angular) =>
+            physics(key, {linear:axes(linear), angular:axes(angular)}));
+        __installMethod(layer, 'resetBonePhysicsSimulation', key => physics(key, null));
     }
 }
 const __puppetCallbacks = new Map();
@@ -1212,7 +1272,12 @@ function __puppetEvent(slot, name, frame) {
     __emit('animationEvent', {name, frame, nodeId:Number(__layerId(layer))});
 }
 function __keyframe(index, a, b, c, d, count) {
-    const parts = __keyframes[index];
+    __writeKeyframe(__keyframes[index], a, b, c, d, count);
+}
+function __createdKeyframe(index, a, b, c, d, count) {
+    __writeKeyframe(__createdKeyframes[index], a, b, c, d, count);
+}
+function __writeKeyframe(parts, a, b, c, d, count) {
     const key = parts[parts.length - 1];
     let object = __scene;
     for (let i = 0; i < parts.length - 1; i++) { object = object && __nativeValue(object, parts[i]); }
@@ -1228,13 +1293,15 @@ function __keyframe(index, a, b, c, d, count) {
 }
 const __cursorHooks = ['cursorEnter','cursorLeave','cursorMove','cursorDown','cursorUp','cursorClick'];
 function __pathLayer(path) { return path.startsWith(__objectPrefix) ? __layers[Number(path.split('/')[2])] : null; }
+const __audioResolutionMessage = 'Resolution must be either 16, 32 or 64.';
+const __nanToken = 'NaN';
 const __shaderConstantPath = /\/constantshadervalues\//;
 function __scriptValue(module) {
     const value = __nativeValue(module.object, module.key);
     if (typeof value !== 'string' || !__shaderConstantPath.test(module.path)) return value;
     const parts = value.trim().split(/\s+/);
     const vector = [Vec2, Vec3, Vec4][parts.length - __vectorDimensions.two];
-    return vector && parts.every(part => Number.isFinite(Number(part))) ? new vector(value) : value;
+    return vector && parts.every(part => part === __nanToken || !Number.isNaN(Number(part))) ? new vector(value) : value;
 }
 function __prepareModule(index, path) {
     const [object,key] = __owner(path);
@@ -1281,7 +1348,7 @@ function __drain() {
     __changes.clear();
     return result;
 }
-function __frame(time, dt, x, y, updates) {
+function __frame(time, dt, frametime, cursor, world, updates) {
     for (const [layer, transforms] of __boneWorlds) {
         transforms.world = null;
         transforms.edits.clear();
@@ -1292,9 +1359,12 @@ function __frame(time, dt, x, y, updates) {
     }
     __bonesReady = true;
     __startCamera();
-    engine.runtime = time; engine.frametime = dt;
-    input.cursorWorldPosition = new Vec3(x * engine.canvasSize.x, (1 - y) * engine.canvasSize.y, 0);
-    input.cursorScreenPosition = new Vec2(x * engine.canvasSize.x, y * engine.canvasSize.y);
+    engine.runtime = time; engine.frametime = frametime;
+    __cursor(cursor, world);
+}
+function __cursor([x, y, screenX, screenY], world) {
+    input.cursorWorldPosition = world ? new Vec3(world[0], world[1], world[2]) : new Vec3(x * engine.canvasSize.x, (1 - y) * engine.canvasSize.y, 0);
+    input.cursorScreenPosition = new Vec2(screenX * engine.screenResolution.x, screenY * engine.screenResolution.y);
 }
 const __scriptProperties = new Map();
 const __schemeColorProperty = 'schemecolor';
@@ -1319,15 +1389,18 @@ function __updateUserProperties(json) {
         const [object,key] = __owner(path);
         __nativeSet(object, key, value);
     }
-    for (const [index,properties] of update.scripts) {
-        const target = __scriptProperties.get(index);
-        if (!target) continue;
-        for (const [key,value] of Object.entries(properties)) if (key in target.values) target.values[key] = target.colors.has(key) ? __coerce(value, 'color') : value;
-    }
+    __setScriptProperties(update.scripts);
     __setUserProperties(update.properties);
     const changed = {};
     for (const name of Object.keys(update.changed)) changed[name] = engine.userProperties[name];
     if (Object.keys(changed).length) __applyUserProperties(changed);
+}
+function __setScriptProperties(scripts) {
+    for (const [index,properties] of scripts) {
+        const target = __scriptProperties.get(index);
+        if (!target) continue;
+        for (const [key,value] of Object.entries(properties)) if (key in target.values) target.values[key] = target.colors.has(key) ? __coerce(value, 'color') : value;
+    }
 }
 function __createScriptProperties(defaults = {}, index = -1) {
     const values = {};
@@ -1345,14 +1418,14 @@ const engine = {
     registerAsset(file) {
         if (!__current?.compiling) throw new SyntaxError('registerAsset can only be called from global scope.');
         const asset = String(file);
-        if (__current.assets.has(asset)) return null;
         __current.assets.add(asset);
         return asset;
     },
     openUserShortcut:__openShortcut,
     get timeOfDay(){const d=new Date();return (d.getHours()*3600+d.getMinutes()*60+d.getSeconds())/86400;},
     registerAudioBuffers: size => {
-        if (!__current?.compiling || !__audioResolutions.has(size)) throw Error('Invalid audio buffer registration');
+        if (!__current?.compiling) throw Error('Invalid audio buffer registration');
+        if (!__audioResolutions.has(size)) throw new SyntaxError(__audioResolutionMessage);
         let b = __audio.get(size);
         if (!b) {
             b = {left:new Float32Array(size),right:new Float32Array(size),average:new Float32Array(size)};
@@ -1548,7 +1621,26 @@ Object.defineProperty(__createdLayerPrototype, 'constructor', {value:__createdLa
 const __dynamicBindingKeys = new Set(['script', 'scriptproperties', 'user', 'animation']);
 const __jsonObjectStart = '{';
 const __particleAssetPrefix = 'particles/';
+const __soundAssetPrefix = 'sounds/';
 const __modelAssetSuffix = '.mdl';
+const __layerKinds = ['image', 'model', 'particle', 'sprite', 'text', 'light', 'sound', 'camera', 'shape'];
+const __solidLayerModel = 'models/util/solidlayer_depthtest.json';
+const __createdBindings = [];
+function __takeScripts(value, path, bindings) {
+    if (!value || typeof value !== 'object') return value;
+    if (Array.isArray(value)) return value.map((child, index) => __takeScripts(child, path + '/' + index, bindings));
+    if (typeof value.script === 'string' && value.script.trim()) {
+        bindings.push([path, value.script, value.scriptproperties ?? {}]);
+        return value.value;
+    }
+    return Object.fromEntries(Object.entries(value).map(([key, child]) =>
+        [key, __takeScripts(child, path + '/' + key.replace(/~/g,'~0').replace(/\//g,'~1'), bindings)]));
+}
+function __drainBindings() {
+    const result = JSON.stringify(__createdBindings);
+    __createdBindings.length = 0;
+    return result;
+}
 const __imageContextKeys = ['parent', 'attachment', 'origin', 'scale', 'angles', 'visible', 'parallaxDepth', 'image', 'text', 'particle', 'size'];
 const __imageGeneralKeys = ['cameraparallax', 'cameraparallaxamount', 'cameraparallaxmouseinfluence', 'cameraparallaxdelay'];
 const __imageProjectionKeys = ['width', 'height', 'auto'];
@@ -1668,18 +1760,49 @@ function __validationObjects(candidate, slot, general) {
     }
     return objects;
 }
-function __createLayer(config) {
+function __placeLayer(layer, index) {
+    const from = __layerOrder.indexOf(layer);
+    if (from < 0) return false;
+    const to = Math.min(index, __layerOrder.length - 1);
+    if (from !== to) {
+        __layerOrder.splice(from, 1);
+        __layerOrder.splice(to, 0, layer);
+        __layerLookup = undefined;
+        const members = new Set(__layerOrder);
+        let position = 0;
+        __nativeOrder = __nativeOrder.map(entry => members.has(entry) ? __layerOrder[position++] : entry);
+        __sortPending = true;
+    }
+    return true;
+}
+function __insertionIndex(index) {
+    if (typeof index === 'number') return Math.max(0, Math.trunc(index));
+    if (index !== IScene.BEFORE && index !== IScene.AFTER) return __layerOrder.length;
+    const anchor = __layerOrder.indexOf(__current?.layer);
+    if (anchor < 0) return null;
+    return index === IScene.BEFORE ? anchor : anchor + 1;
+}
+function __createLayer(config = {}, index = undefined) {
+    const position = __insertionIndex(index);
+    if (position === null) return null;
     if (typeof config === 'string') {
         config = config.trim();
         config = config.startsWith(__jsonObjectStart) ? JSON.parse(config)
             : config.startsWith(__particleAssetPrefix) ? {particle:config}
+            : config.startsWith(__soundAssetPrefix) ? {sound:[config]}
             : config.toLowerCase().endsWith(__modelAssetSuffix) ? {model:config} : {image:config};
     }
     if (!config || typeof config !== 'object' || Array.isArray(config)) throw Error('Invalid SceneScript layer');
-    if (__hasDynamicBindings(config)) throw Error('SceneScript dynamic script bindings are unsupported');
+    if (!__layerKinds.some(kind => Object.hasOwn(config, kind))) config = {...config, image:__solidLayerModel};
+    const authored = Object.fromEntries(Object.entries(config).map(([key,value]) => [key,__plainAuthored(value,key)]));
+    const scripts = [];
+    const stripped = __takeScripts(authored, '', scripts);
+    const keyframed = __hasDynamicBindings(stripped);
+    let candidate = keyframed ? JSON.parse(__resolveKeyframes(JSON.stringify(stripped))) : stripped;
+    if (__hasDynamicBindings(candidate)) throw Error('SceneScript dynamic script bindings are unsupported');
+    if (!Object.hasOwn(candidate, 'name')) candidate.name = '';
     const slot = __freeSlots.values().next().value ?? __layers.length;
     if (slot >= __maxSceneObjects) throw Error('SceneScript object limit exceeded');
-    const candidate = Object.fromEntries(Object.entries(config).map(([key,value]) => [key,__plain(value,key)]));
     if (config.model !== undefined && typeof config.model !== 'string') {
         const id = __models.get(config.model);
         if (id === undefined) throw Error('Invalid model handle');
@@ -1691,8 +1814,9 @@ function __createLayer(config) {
     scene.objects[slot] = JSON.parse(JSON.stringify(candidate));
     const result = JSON.parse(__validateImage(JSON.stringify(scene), slot));
     if (Object.hasOwn(result, 'Err')) throw Error(result.Err);
+    if (keyframed) __setCreatedKeyframes(__adoptKeyframes(slot, JSON.stringify(stripped)));
     __freeSlots.delete(slot);
-    __rememberLayer(slot, scene.objects[slot]);
+    __rememberLayer(slot, keyframed || scripts.length ? {...authored, model:candidate.model, id:candidate.id} : scene.objects[slot]);
     Object.setPrototypeOf(candidate, __createdLayerPrototype);
     __layers[slot] = candidate;
     __changes.delete(__objectPrefix + slot);
@@ -1707,7 +1831,9 @@ function __createLayer(config) {
     __dynamicSlots.add(slot);
     if (result.Ok.length) __setSprite(slot, result.Ok);
     __installLayer(layer, slot);
+    if (position < __layerOrder.length - 1) __placeLayer(layer, position);
     __created.push([slot, scene.objects[slot]]);
+    for (const [path, source, properties] of scripts) __createdBindings.push([__objectPrefix + slot + path, source, properties]);
     return layer;
 }
 function __releaseLayers(json) {
@@ -1741,6 +1867,7 @@ function __releaseLayers(json) {
     return JSON.stringify(released);
 }
 function __drainCreated() { const result = JSON.stringify(__created); __created.length = 0; return result; }
+const IScene = Object.freeze({BEFORE:'before', AFTER:'after'});
 const thisScene = {
     on: __listen,
     off: __unlisten,
@@ -1764,19 +1891,7 @@ const thisScene = {
     sortLayer: (key, index) => {
         const layer = thisScene.getLayer(key);
         if (!layer || typeof index !== 'number') return false;
-        const from = __layerOrder.indexOf(layer);
-        if (from < 0) return false;
-        const to = Math.min(index >>> 0, __layerOrder.length - 1);
-        if (from !== to) {
-            __layerOrder.splice(from, 1);
-            __layerOrder.splice(to, 0, layer);
-            __layerLookup = undefined;
-            const members = new Set(__layerOrder);
-            let position = 0;
-            __nativeOrder = __nativeOrder.map(entry => members.has(entry) ? __layerOrder[position++] : entry);
-            __sortPending = true;
-        }
-        return true;
+        return __placeLayer(layer, index >>> 0);
     },
     getCameraTransforms: __getCameraTransforms,
     setCameraTransforms: __setCameraTransforms,
@@ -1834,11 +1949,11 @@ function __localPosition(layer,world) {
     }
     return new Vec3(p.x+(layer.size?.x||0)/2,(layer.size?.y||0)/2-p.y,p.z);
 }
-function __pointer(x,y,buttons,hits) {
+function __pointer(cursor,world,buttons,hits) {
+    const [x,y]=cursor;
     const moved=x!==__lastPointer[0] || y!==__lastPointer[1];
     if(!moved && buttons.every((v,i)=>v===__lastButtons[i])) return;
-    input.cursorWorldPosition=new Vec3(x*engine.canvasSize.x,(1-y)*engine.canvasSize.y,0);
-    input.cursorScreenPosition=new Vec2(x*engine.canvasSize.x,y*engine.canvasSize.y);
+    __cursor(cursor,world);
     input.cursorLeftDown=!!buttons[0];
     if (buttons[0] && !__lastButtons[0]) __shortcutUsed = false;
     const hovered=new Set(hits), accepted=new Set(), active=new Map();

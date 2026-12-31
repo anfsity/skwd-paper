@@ -1,9 +1,11 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
 layout(location = 0) in vec2 v_uv;
 layout(location = 0) out vec4 frag;
-layout(push_constant) uniform PC { vec2 uv_scale; vec2 uv_off; int fill; float blur; float dim; float background_blur; vec4 background; } pc;
+layout(push_constant) uniform PC { vec2 uv_scale; vec2 uv_off; int fill; float blur; float dim; float background_blur; vec4 background; vec4 texel; int picture; } pc;
 layout(binding = 0) uniform sampler2D luma;
 layout(binding = 1) uniform sampler2D chroma;
+#include "picture.glsl"
 vec4 filtered(sampler2D source, vec2 uv, float radius) {
     if (radius <= 0.0) return texture(source, uv);
     const vec2 offsets[48] = vec2[48](
@@ -43,16 +45,8 @@ void main() {
         radius = float(min(textureSize(luma, 0).x, textureSize(luma, 0).y)) * 0.035;
     }
     if (pc.fill == 2) uv = fract(uv);
+    uv = picture_uv(uv * pc.texel.xy + pc.texel.zw, pc.picture);
     float y = filtered(luma, uv, radius).r;
     vec2 c = filtered(chroma, uv, radius).rg;
-    // BT.709 limited range
-    float yf = (y - 16.0 / 255.0) * (255.0 / 219.0);
-    float u = (c.x - 128.0 / 255.0) * (255.0 / 224.0);
-    float v = (c.y - 128.0 / 255.0) * (255.0 / 224.0);
-    vec3 rgb = vec3(
-        yf + 1.5748 * v,
-        yf - 0.1873 * u - 0.4681 * v,
-        yf + 1.8556 * u
-    );
-    frag = vec4(clamp(rgb, 0.0, 1.0) * (1.0 - pc.dim), 1.0);
+    frag = vec4(picture_rgb(y, c, pc.picture) * (1.0 - pc.dim), 1.0);
 }

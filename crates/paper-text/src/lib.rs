@@ -82,6 +82,17 @@ impl Font {
         LineMetrics { ascent: metrics.ascent, descent: -metrics.descent, height: self.height }
     }
 
+    pub fn middle_baseline(&self) -> f32 {
+        let line = self.line_metrics();
+        let typo = read_fonts::FontRef::from_index(&self.bytes, 0)
+            .and_then(|font| font.os2())
+            .map(|os2| [f32::from(os2.s_typo_ascender()), -f32::from(os2.s_typo_descender())])
+            .ok()
+            .filter(|[ascent, descent]| ascent + descent > 0.0);
+        let [ascent, descent] = typo.unwrap_or([line.ascent, -line.descent]);
+        (ascent - descent) / (ascent + descent) * self.em / 2.0
+    }
+
     pub fn cache_key(&self) -> CacheKey {
         self.key
     }
@@ -101,14 +112,7 @@ impl Font {
                 visit(glyph);
             }
         };
-        let rtl = text
-            .chars()
-            .find_map(|ch| match ch.properties().bidi_class() {
-                BidiClass::R | BidiClass::AL => Some(true),
-                BidiClass::L => Some(false),
-                _ => None,
-            })
-            .unwrap_or(false);
+        let rtl = right_to_left(text);
         let direction = if rtl { Direction::RightToLeft } else { Direction::LeftToRight };
         let mut context = self.shape.borrow_mut();
         let mut clusters = Vec::new();
@@ -155,6 +159,10 @@ impl Font {
         self.metrics.borrow_mut().insert(id, metrics);
         Some((metrics, bitmap))
     }
+
+    pub fn rasterize_ring(&self, id: u16, radius: f32) -> Option<(Glyph, Vec<u8>)> {
+        self.raster.borrow_mut().rasterize_ring(id, radius)
+    }
 }
 
 pub fn place(cursor: f32, baseline: f32, shaped: &ShapedGlyph, glyph: Glyph) -> [i64; 2] {
@@ -162,6 +170,16 @@ pub fn place(cursor: f32, baseline: f32, shaped: &ShapedGlyph, glyph: Glyph) -> 
         (cursor + shaped.x.floor() + glyph.xmin as f32).round() as i64,
         (baseline - shaped.y.floor() - (glyph.ymin + glyph.height as i32) as f32).round() as i64,
     ]
+}
+
+pub fn right_to_left(text: &str) -> bool {
+    text.chars()
+        .find_map(|ch| match ch.properties().bidi_class() {
+            BidiClass::R | BidiClass::AL => Some(true),
+            BidiClass::L => Some(false),
+            _ => None,
+        })
+        .unwrap_or(false)
 }
 
 pub fn script_runs(text: &str) -> Vec<(Range<usize>, Script)> {

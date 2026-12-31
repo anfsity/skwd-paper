@@ -1,12 +1,10 @@
+use super::ik::{Entry, Group, Handle, Item, Set};
 use super::{cstring, read_f32, read_u16, read_u32, take};
-use anyhow::{Result, ensure};
+use anyhow::{Result, anyhow, ensure};
 
 const MATRIX_FLOATS: usize = 16;
 const MATRIX_BYTES: usize = MATRIX_FLOATS * size_of::<f32>();
-const ATTACHMENT_FIELDS: usize = 2 * size_of::<u32>();
-const WEIGHT_FIELDS: usize = 3 * size_of::<u32>();
 const WEIGHT_CURVE: u32 = 2;
-const TRACK_FIELDS: usize = 4 * size_of::<f32>();
 const EXTENDED_SKELETON: &str = "MDLS0004";
 const NONFINITE_REST: &str = "nonfinite puppet rest matrix";
 const DRAW_ORDER_SKELETONS: [&str; 2] = ["MDLS0003", EXTENDED_SKELETON];
@@ -22,37 +20,69 @@ pub(super) struct Tail {
     pub regions: Vec<Region>,
     pub rest: Vec<[f32; MATRIX_FLOATS]>,
     pub draw_order: Vec<i32>,
+    pub handles: Vec<Handle>,
+    pub items: Vec<Item>,
+    pub lengths: Vec<f32>,
+    pub sets: Vec<Set>,
 }
+
+type Directions = Vec<Vec<(usize, [f32; 3])>>;
 
 pub(super) fn parse(bytes: &[u8], bones: usize, version: &str) -> Result<Tail> {
     if bytes.is_empty() {
         return Ok(Tail::default());
     }
     let mut at = 0;
-    let attachments = usize::from(read_u16(bytes, &mut at)?);
-    for _ in 0..attachments {
-        cstring(bytes, &mut at)?;
-        take(bytes, &mut at, ATTACHMENT_FIELDS + MATRIX_BYTES)?;
-    }
+    let handles = (0..read_u16(bytes, &mut at)?)
+        .map(|_| {
+            cstring(bytes, &mut at)?;
+            let index = read_u32(bytes, &mut at)? as usize;
+            let kind = read_u32(bytes, &mut at)?;
+            Ok(Handle { bone: index, kind, matrix: matrix(bytes, &mut at)? })
+        })
+        .collect::<Result<Vec<_>>>()?;
     let mut rest = Vec::new();
     if take(bytes, &mut at, 1)?[0] != 0 {
         rest = (0..bones).map(|_| matrix(bytes, &mut at)).collect::<Result<_>>()?;
-        take(bytes, &mut at, attachments * MATRIX_BYTES)?;
+        take(bytes, &mut at, handles.len() * MATRIX_BYTES)?;
     }
-    let weights = read_u32(bytes, &mut at)?;
-    for _ in 0..weights {
-        take(bytes, &mut at, WEIGHT_FIELDS)?;
-        if version == EXTENDED_SKELETON && read_u32(bytes, &mut at)? & WEIGHT_CURVE != 0 {
-            take(bytes, &mut at, 2 * size_of::<f32>())?;
-        }
-    }
-    let tracks = usize::from(read_u16(bytes, &mut at)?);
-    take(bytes, &mut at, tracks * size_of::<u32>())?;
-    for _ in 0..tracks {
-        let count = usize::from(read_u16(bytes, &mut at)?);
-        take(bytes, &mut at, count * TRACK_FIELDS)?;
-    }
-    skip_chains(bytes, &mut at)?;
+    let items = (0..read_u32(bytes, &mut at)?)
+        .map(|_| {
+            let target = read_u32(bytes, &mut at)? as usize;
+            let slot = read_u32(bytes, &mut at)? as usize;
+            let source = read_u32(bytes, &mut at)? as usize;
+            let mut flags = 0;
+            if version == EXTENDED_SKELETON {
+                flags = read_u32(bytes, &mut at)?;
+                if flags & WEIGHT_CURVE != 0 {
+                    take(bytes, &mut at, 2 * size_of::<f32>())?;
+                }
+            }
+            Ok(Item { bone: target, slot, source, flags })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let count = usize::from(read_u16(bytes, &mut at)?);
+    let lengths = (0..count).map(|_| read_f32(bytes, &mut at)).collect::<Result<Vec<_>>>()?;
+    let directions = (0..count)
+        .map(|_| {
+            (0..read_u16(bytes, &mut at)?)
+                .map(|_| {
+                    let child = read_u32(bytes, &mut at)? as usize;
+                    Ok((
+                        child,
+                        [
+                            read_f32(bytes, &mut at)?,
+                            read_f32(bytes, &mut at)?,
+                            read_f32(bytes, &mut at)?,
+                        ],
+                    ))
+                })
+                .collect::<Result<Vec<_>>>()
+        })
+        .collect::<Result<Directions>>()?;
+    let sets = (0..read_u16(bytes, &mut at)?)
+        .map(|_| set(bytes, &mut at, &directions))
+        .collect::<Result<Vec<_>>>()?;
     let mut regions = Vec::new();
     if at != bytes.len() && take(bytes, &mut at, 1)?[0] != 0 {
         regions.reserve(bones);
@@ -70,7 +100,45 @@ pub(super) fn parse(bytes: &[u8], bones: usize, version: &str) -> Result<Tail> {
             draw_order.push(read_u32(bytes, &mut at)?.cast_signed());
         }
     }
-    Ok(Tail { regions, rest, draw_order })
+    Ok(Tail { regions, rest, draw_order, handles, items, lengths, sets })
+}
+
+fn set(bytes: &[u8], at: &mut usize, directions: &Directions) -> Result<Set> {
+    let root = read_u32(bytes, at)? as usize;
+    let links = (0..read_u32(bytes, at)?)
+        .map(|_| read_u32(bytes, at).map(|link| link as usize))
+        .collect::<Result<Vec<_>>>()?;
+    let groups = (0..read_u16(bytes, at)?)
+        .map(|_| {
+            let root = read_u32(bytes, at)? as usize;
+            let entries = (0..read_u16(bytes, at)?)
+                .map(|_| entry(bytes, at, directions))
+                .collect::<Result<Vec<_>>>()?;
+            Ok(Group { root, entries })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Set { root, links, groups })
+}
+
+fn entry(bytes: &[u8], at: &mut usize, directions: &Directions) -> Result<Entry> {
+    let effector = read_u32(bytes, at)? as usize;
+    let flags = read_u32(bytes, at)?;
+    let reach = read_f32(bytes, at)?;
+    let min_distance = read_f32(bytes, at)?;
+    let chain = (0..read_u16(bytes, at)?)
+        .map(|_| read_u32(bytes, at).map(|bone| bone as usize))
+        .collect::<Result<Vec<_>>>()?;
+    let rest = chain
+        .windows(2)
+        .map(|pair| {
+            directions
+                .get(pair[0])
+                .and_then(|links| links.iter().find(|(child, _)| *child == pair[1]))
+                .map(|(_, direction)| *direction)
+                .ok_or_else(|| anyhow!("puppet IK direction {} to {} missing", pair[0], pair[1]))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Entry { effector, flags, reach, min_distance, chain, rest })
 }
 
 fn flagged(bytes: &[u8], at: &mut usize) -> bool {
@@ -96,26 +164,6 @@ fn matrix(bytes: &[u8], at: &mut usize) -> Result<[f32; MATRIX_FLOATS]> {
         ensure!(value.is_finite(), NONFINITE_REST);
     }
     Ok(matrix)
-}
-
-fn skip_chains(bytes: &[u8], at: &mut usize) -> Result<()> {
-    let chains = read_u16(bytes, at)?;
-    for _ in 0..chains {
-        read_u32(bytes, at)?;
-        let links = read_u32(bytes, at)? as usize;
-        take(bytes, at, links * size_of::<u32>())?;
-        let tracks = read_u16(bytes, at)?;
-        for _ in 0..tracks {
-            read_u32(bytes, at)?;
-            let keys = read_u16(bytes, at)?;
-            for _ in 0..keys {
-                take(bytes, at, TRACK_FIELDS)?;
-                let values = usize::from(read_u16(bytes, at)?);
-                take(bytes, at, values * size_of::<f32>())?;
-            }
-        }
-    }
-    Ok(())
 }
 
 #[expect(clippy::min_ident_chars, reason = "affine region coefficients")]

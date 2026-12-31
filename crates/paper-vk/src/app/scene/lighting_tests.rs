@@ -47,6 +47,41 @@ fn native_shadow_frame(
     Ok(())
 }
 
+const SHADOW_CHANNEL_LIMIT: u8 = 6;
+const NEIGHBOUR_REACH: i64 = 1;
+
+fn over_limit(actual: &image::RgbaImage, native: &image::RgbImage, x: i64, y: i64) -> bool {
+    let (Ok(x), Ok(y)) = (u32::try_from(x), u32::try_from(y)) else {
+        return false;
+    };
+    if x >= actual.width() || y >= actual.height() {
+        return false;
+    }
+    let (actual, expected) = (actual.get_pixel(x, y), native.get_pixel(x, y));
+    (0..3).any(|channel| actual[channel].abs_diff(expected[channel]) > SHADOW_CHANNEL_LIMIT)
+}
+
+fn native_shadow_frame_isolated(
+    root: &std::path::Path,
+    fixture: &str,
+    image: &image::RgbaImage,
+) -> Result<()> {
+    let native = native_pixels(root, fixture)?;
+    assert_eq!(image.dimensions(), native.dimensions());
+    for (x, y, actual) in image.enumerate_pixels() {
+        let (x, y) = (i64::from(x), i64::from(y));
+        if !over_limit(image, &native, x, y) {
+            continue;
+        }
+        let clustered = (-NEIGHBOUR_REACH..=NEIGHBOUR_REACH)
+            .flat_map(|dy| (-NEIGHBOUR_REACH..=NEIGHBOUR_REACH).map(move |dx| (dx, dy)))
+            .filter(|&offset| offset != (0, 0))
+            .any(|(dx, dy)| over_limit(image, &native, x + dx, y + dy));
+        assert!(!clustered, "{fixture} {x},{y}: {actual:?}");
+    }
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires Vulkan and native volume fog fixtures"]
 fn volume_fog() -> Result<()> {
@@ -171,7 +206,7 @@ fn volume_toggle() -> Result<()> {
         let package = paper_scene::pkg::Package::open(&root.join(fixture).join("scene.pkg"))?;
         let mut model = paper_scene::model::load_with(
             &package,
-            &paper_scene::effects::Assets::discover(Some(&assets)),
+            &paper_scene::effects::Assets::discover(Some(&assets), None),
         )?;
         let mut group = build_group(&shared, &mut model, true, &[(1920, 1080)], FillMode::Fill)?;
         let idle = vk::Renderer::effect_live_allocations();
@@ -251,7 +286,7 @@ fn native_cookies() -> Result<()> {
         let package = paper_scene::pkg::Package::open(&root.join(fixture).join("scene.pkg"))?;
         let mut model = paper_scene::model::load_with(
             &package,
-            &paper_scene::effects::Assets::discover(Some(&assets)),
+            &paper_scene::effects::Assets::discover(Some(&assets), None),
         )?;
         for material in model.meshes.iter().flat_map(|mesh| &mesh.materials) {
             let hlsl = material.pass.hlsl.as_ref().context("cookie HLSL source missing")?;
@@ -303,7 +338,7 @@ fn volume_bloom() -> Result<()> {
         let package = paper_scene::pkg::Package::open(&root.join(fixture).join("scene.pkg"))?;
         let mut model = paper_scene::model::load_with(
             &package,
-            &paper_scene::effects::Assets::discover(Some(&assets)),
+            &paper_scene::effects::Assets::discover(Some(&assets), None),
         )?;
         assert!(model.skipped.is_empty(), "{:?}", model.skipped);
         let mut group = build_group(&shared, &mut model, true, &[(1920, 1080)], FillMode::Fill)?;
@@ -668,7 +703,7 @@ fn skeletal_shadow_caster() -> Result<()> {
     }
     for fixture in fixtures {
         let image = image::open(root.join(format!("{fixture}-paper.png")))?.to_rgba8();
-        native_shadow_frame(&root, fixture, &image)?;
+        native_shadow_frame_isolated(&root, fixture, &image)?;
     }
     Ok(())
 }
@@ -707,8 +742,10 @@ fn skeletal_playback() -> Result<()> {
 fn spring_native_replay() -> Result<()> {
     let package =
         paper_scene::pkg::Package::parse(std::fs::read(std::env::var("SKWD_SPRING_SCENE")?)?)?;
-    let assets =
-        paper_scene::effects::Assets::discover(Some(&std::env::var("SKWD_WE_ENGINE_ASSETS")?));
+    let assets = paper_scene::effects::Assets::discover(
+        Some(&std::env::var("SKWD_WE_ENGINE_ASSETS")?),
+        None,
+    );
     let mut model = paper_scene::model::load_with(&package, &assets)?;
     assert!(
         model

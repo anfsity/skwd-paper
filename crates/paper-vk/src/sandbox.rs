@@ -26,6 +26,7 @@ pub fn arm_reexec() {
         let args: Vec<std::ffi::CString> = args;
         let mut ptrs: Vec<*const libc::c_char> = args.iter().map(|arg| arg.as_ptr()).collect();
         ptrs.push(std::ptr::null());
+        paper_log::flush();
         unsafe {
             libc::execv(c"/proc/self/exe".as_ptr(), ptrs.as_ptr());
         }
@@ -82,7 +83,7 @@ const BLOCKED: &[libc::c_long] = &[
 ];
 
 #[cfg(all(test, target_os = "linux"))]
-mod tests;
+pub(crate) mod tests;
 
 #[cfg(all(target_os = "linux", feature = "shared-device"))]
 pub(crate) mod broker;

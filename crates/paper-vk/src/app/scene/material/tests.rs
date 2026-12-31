@@ -20,6 +20,7 @@ fn image_depth_pipeline() -> anyhow::Result<()> {
     let source = BaseSource {
         name: "depth image",
         resolution: [4.0; 4],
+        levels: 1.0,
         slot: 0,
         skinned: false,
         prelit: false,
@@ -53,6 +54,7 @@ fn image_depth_pipeline() -> anyhow::Result<()> {
         values: BTreeMap::new(),
         target: None,
         binds: Vec::new(),
+        writes_alpha: false,
     };
     let spec = source.pipeline(&renderer, &pass);
     assert!(spec.depth_attachment);
@@ -146,6 +148,7 @@ fn matrix_meta(source: &str) -> PassMeta {
         values: BTreeMap::new(),
         target: None,
         binds: Vec::new(),
+        writes_alpha: false,
     };
     PassMeta::of(&pass)
 }
@@ -169,7 +172,7 @@ fn camera_inverse_uniform_bytes() {
         let (view, ..) = authored_perspective(camera, (1280.0, 720.0), d3d_clip);
         let projection = mat4_mul(&view, &model);
         let mut values = BTreeMap::from([(FX_PROJECTION_INVERSE.into(), vec![42.0; 16])]);
-        camera_uniforms(&meta, &mut values, &view, &projection, None).unwrap();
+        camera_uniforms(&meta, &mut values, &view, &projection).unwrap();
         values.insert(FX_MODEL_PROJECTION.into(), projection.to_vec());
         let clock = FrameClock { time: 0.0, dt: 0.0, daytime: 0.5 };
         let bytes =
@@ -226,7 +229,11 @@ fn puppet_matrix_uniforms() {
             scene_view_projection((3840.0, 2160.0)).to_vec(),
         );
         values.insert(FX_MODEL_PROJECTION.into(), projection.to_vec());
-        camera_uniforms(&meta, &mut values, &view, &projection, Some(eye)).unwrap();
+        camera_uniforms(&meta, &mut values, &view, &projection).unwrap();
+        values.insert(
+            super::super::mesh::EYE_POSITION.into(),
+            layer_eye(None, true, (3840.0, 2160.0)).to_vec(),
+        );
         let bytes = meta.uniform_bytes_with(
             FrameClock::default(),
             None,
@@ -300,7 +307,7 @@ fn authored_puppet_clock() {
         morph: None,
         channels: Vec::new(),
         alpha: None,
-        uniform: "g_Bones[1]".into(),
+        uniform: Some("g_Bones[1]".into()),
     };
     assert!(puppet.sample_authored(FrameClock::now(0.0, 0.0), &mut palette).unwrap());
     assert_eq!(palette.bones, initial.bones);
@@ -351,7 +358,7 @@ fn authored_order_rewrites() {
         morph: None,
         channels: Vec::new(),
         alpha: None,
-        uniform: "g_Bones[1]".into(),
+        uniform: Some("g_Bones[1]".into()),
     };
     assert!(puppet.sample_authored(FrameClock::now(0.0, 0.0), &mut palette).unwrap());
     let expected: Vec<u8> = [1_u16, 2, 0].iter().flat_map(|index| index.to_ne_bytes()).collect();
@@ -393,7 +400,7 @@ fn puppet_clock_lifecycle() {
         morph: None,
         channels: Vec::new(),
         alpha: None,
-        uniform: "g_Bones[1]".into(),
+        uniform: Some("g_Bones[1]".into()),
     };
     let mut puppet = Puppet {
         id: "182".into(),
@@ -496,7 +503,7 @@ fn layered_puppet_palette() {
         morph: None,
         channels: Vec::new(),
         alpha: None,
-        uniform: "g_Bones[1]".into(),
+        uniform: Some("g_Bones[1]".into()),
     };
     let mut puppet = Puppet {
         id: "182".into(),
@@ -594,7 +601,7 @@ fn scripted_bone_palette() {
         morph: None,
         channels: Vec::new(),
         alpha: None,
-        uniform: "g_Bones[1]".into(),
+        uniform: Some("g_Bones[1]".into()),
     };
     let mut puppet = Puppet {
         id: "182".into(),
@@ -700,6 +707,82 @@ fn history_mips_are_private() -> anyhow::Result<()> {
     assert_eq!((width, height), (16, 16));
     let center = ((height / 2 * width + width / 2) * 4) as usize;
     assert_eq!(&rgba[center..center + 4], &[255, 64, 0, 255]);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a Vulkan device"]
+fn material_mipinfo_live() -> anyhow::Result<()> {
+    let mut model = crate::app::scene::tests::mesh_sampler_model(
+        br#"{"general":{"orthogonalprojection":{"width":64,"height":64}},"objects":[{"id":1,"image":"models/sample.json","origin":"32 32 0","size":"64 64"}]}"#,
+        br#"{"passes":[{"shader":"sample","textures":["_rt_MipMappedFrameBuffer"],"blending":"normal"}]}"#,
+        b"uniform sampler2D g_Texture0;\nuniform float g_Texture0MipMapInfo;\nvoid main(){gl_FragColor=vec4(0.25*g_Texture0MipMapInfo,0.0,0.0,1.0)+0.0*texSample2D(g_Texture0,vec2(0.5));}",
+    );
+    let shared = crate::shared::test_device();
+    let mut group = crate::app::scene::build_group(
+        &shared,
+        &mut model,
+        true,
+        &[(64, 64)],
+        paper_geom::FillMode::Fill,
+    )?;
+    group.compose(0.0, 0.016)?;
+    let captured = group.read_canvas();
+    group.destroy();
+    let (width, height, rgba) = captured?;
+    let center = ((height / 2 * width + width / 2) * 4) as usize;
+    assert!(rgba[center].abs_diff(191) <= 1, "{:?}", &rgba[center..center + 4]);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a Vulkan device"]
+fn texture_mipinfo_live() -> anyhow::Result<()> {
+    let mut model = crate::app::scene::tests::mesh_sampler_model(
+        br#"{"general":{"orthogonalprojection":{"width":64,"height":64}},"objects":[{"id":1,"image":"models/sample.json","origin":"32 32 0","size":"64 64"}]}"#,
+        br#"{"passes":[{"shader":"sample","textures":["textures/mips"],"blending":"normal"}]}"#,
+        b"uniform sampler2D g_Texture0;\nuniform float g_Texture0MipMapInfo;\nuniform float g_Texture1MipMapInfo;\nvoid main(){gl_FragColor=vec4(0.25*g_Texture0MipMapInfo,0.25*g_Texture1MipMapInfo,0.0,1.0)+0.0*texSample2D(g_Texture0,vec2(0.5));}",
+    );
+    let shared = crate::shared::test_device();
+    let mut group = crate::app::scene::build_group(
+        &shared,
+        &mut model,
+        true,
+        &[(64, 64)],
+        paper_geom::FillMode::Fill,
+    )?;
+    group.compose(0.0, 0.016)?;
+    let captured = group.read_canvas();
+    group.destroy();
+    let (width, height, rgba) = captured?;
+    let center = ((height / 2 * width + width / 2) * 4) as usize;
+    let pixel = &rgba[center..center + 2];
+    assert!(pixel[0].abs_diff(191) <= 1 && pixel[1].abs_diff(64) <= 1, "{pixel:?}");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a Vulkan device"]
+fn material_script_tints() -> anyhow::Result<()> {
+    let mut model = crate::app::scene::tests::mesh_sampler_model(
+        br#"{"general":{"orthogonalprojection":{"width":16,"height":16}},"objects":[{"id":1,"image":"models/sample.json","origin":"8 8 0","size":"16 16"}]}"#,
+        br#"{"passes":[{"shader":"sample","textures":["textures/white"],"constantshadervalues":{"tint":{"value":"1 0 0","script":"export function update(){return new Vec3(0,1,0);}"}}}]}"#,
+        b"uniform sampler2D g_Texture0;\nuniform vec3 g_Tint; // {\"material\":\"tint\"}\nvoid main(){gl_FragColor=vec4(g_Tint,1.0)+0.0*texSample2D(g_Texture0,vec2(0.5));}",
+    );
+    let shared = crate::shared::test_device();
+    let mut group = crate::app::scene::build_group(
+        &shared,
+        &mut model,
+        true,
+        &[(16, 16)],
+        paper_geom::FillMode::Fill,
+    )?;
+    group.compose(0.0, 0.016)?;
+    let captured = group.read_canvas();
+    group.destroy();
+    let (width, height, rgba) = captured?;
+    let center = ((height / 2 * width + width / 2) * 4) as usize;
+    assert_eq!(&rgba[center..center + 4], &[0, 255, 0, 255]);
     Ok(())
 }
 
@@ -1147,6 +1230,7 @@ fn authored_spring_clock() {
             friction: 2.0,
             inertia: 0.5,
             maximum: 0.0,
+            locked: [false; 3],
         }),
         rotation: None,
         gravity: None,
@@ -1185,14 +1269,15 @@ fn authored_spring_clock() {
         morph: None,
         channels: Vec::new(),
         alpha: None,
-        uniform: "g_Bones[1]".into(),
+        uniform: Some("g_Bones[1]".into()),
     };
     assert!(puppet.sample_authored(FrameClock::now(0.0, 0.125), &mut palette).unwrap());
     let origin = palette.bones[0].unwrap().point([0.0; 3]);
     let storage = puppet.clock.as_ref().unwrap().world.as_ptr();
     puppet.model.as_mut().unwrap().world[12] = 8.0;
     assert!(puppet.sample_authored(FrameClock::now(1.0, 0.125), &mut palette).unwrap());
-    assert_eq!(palette.bones[0].unwrap().point([0.0; 3])[0] - origin[0], -3.5);
+    let moved = palette.bones[0].unwrap().point([0.0; 3])[0] - origin[0];
+    assert!((moved + 3.929_515).abs() < 1e-4, "{moved}");
     assert_eq!(puppet.clock.as_ref().unwrap().world.as_ptr(), storage);
     assert!(puppet.sampled.is_empty());
 }
@@ -1242,7 +1327,7 @@ fn clipless_puppet_host() {
         morph: None,
         channels: Vec::new(),
         alpha: None,
-        uniform: "g_Bones[1]".into(),
+        uniform: Some("g_Bones[1]".into()),
     };
     for time in [0.0, 1.0] {
         host.tick(time, 0.0, [0.5; 2]).unwrap();
@@ -1265,4 +1350,54 @@ fn prelit_rebakes_live_inputs() {
     for input in [Input::ShadowAtlas, Input::LightCookie, Input::Reflection, Input::History] {
         assert!(prelit::stale(Some(&bytes), &bytes, false, &[Input::Texture(0), input]));
     }
+}
+
+#[test]
+#[ignore = "requires a Vulkan device"]
+fn unprojected_base_draws() -> anyhow::Result<()> {
+    let white =
+        crate::app::scene::effect_lifetime_tests::texture_levels(&[paper_scene::tex::MipLevel {
+            width: 1,
+            height: 1,
+            data: vec![u8::MAX; 4],
+        }]);
+    let mut model = crate::app::scene::effect_lifetime_tests::model_files(&[
+        ("scene.json", br#"{"general":{"orthogonalprojection":{"width":16,"height":16},"clearcolor":"0 0 1"},"objects":[{"id":1,"image":"models/screen.json","origin":"2 2 0","size":"4 4"}]}"#),
+        ("materials/textures/white.tex", &white),
+        ("models/screen.json", br#"{"material":"materials/screen.json"}"#),
+        ("materials/screen.json", br#"{"passes":[{"shader":"screen","textures":["textures/white"],"blending":"normal"}]}"#),
+        ("shaders/screen.vert", b"attribute vec3 a_Position;\nattribute vec2 a_TexCoord;\nvoid main(){gl_Position=vec4(a_TexCoord.x*2.0-1.0,1.0-a_TexCoord.y*2.0,0.0,1.0);}"),
+        ("shaders/screen.frag", b"uniform sampler2D g_Texture0;\nvoid main(){gl_FragColor=vec4(1.0,0.0,0.0,1.0)*texSample2D(g_Texture0,vec2(0.5));}"),
+    ]);
+    let shared = crate::shared::test_device();
+    let mut group = crate::app::scene::build_group(
+        &shared,
+        &mut model,
+        true,
+        &[(16, 16)],
+        paper_geom::FillMode::Fill,
+    )?;
+    group.compose(0.0, 0.016)?;
+    let captured = group.read_canvas();
+    group.destroy();
+    let (width, _, rgba) = captured?;
+    let far = ((12 * width + 12) * 4) as usize;
+    assert_eq!(&rgba[far..far + 3], [255, 0, 0]);
+    Ok(())
+}
+
+#[test]
+fn layer_eye_follows_camera() {
+    let camera = paper_scene::model::Camera {
+        eye: [1.0, 2.0, -5.0],
+        center: [0.0; 3],
+        up: [0.0, 1.0, 0.0],
+        fov: 60.0,
+        near: 0.1,
+        far: 100.0,
+    };
+    let flat = super::super::orthographic_eye((1280.0, 720.0));
+    assert_eq!(layer_eye(Some(camera), false, (1280.0, 720.0)), camera.eye);
+    assert_eq!(layer_eye(Some(camera), true, (1280.0, 720.0)), flat);
+    assert_eq!(layer_eye(None, false, (1280.0, 720.0)), [640.0, 360.0, 2000.0]);
 }

@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
+use std::path::{Path, PathBuf};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -8,9 +9,15 @@ use serde::{Deserialize, Serialize};
 pub use paper_geom::FillMode;
 
 pub const PROTOCOL_NAME: &str = "skwd-paper";
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
+pub const TRANSITION_UNAVAILABLE: &str = "transition_unavailable";
 const MISSING_AUDIO_CHANGE: &str = "audio update requires mute, volume, duck or spectrum source";
 pub const ALL_OUTPUT: &str = "*";
+pub const NAMESPACE_ENV: &str = "SKWD_PAPER_NAMESPACE";
+pub const DECODE_ENV: &str = "SKWD_VK_DECODE";
+pub const SOFTWARE_DECODE: &str = "sw";
+pub const HARDWARE_DECODE_REJECTED: &str = "hardware_decode_rejected";
+pub const SCENE_PROPERTIES_ARG: &str = "--scene-properties";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -53,6 +60,12 @@ pub struct TransitionPolicy {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drawing: Option<crate::DrawingTransition>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub analysis: Option<crate::TransitionAnalysis>,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub titles: crate::TransitionTitles,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub references: crate::TransitionReferences,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fps: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<String>,
@@ -60,9 +73,42 @@ pub struct TransitionPolicy {
     pub effect: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_before_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub colours: Option<crate::transitions::TransitionColours>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub shown: BTreeMap<String, PathBuf>,
 }
 
 impl TransitionPolicy {
+    pub fn noticed_start(&self, now_ms: u64) -> Option<u64> {
+        let earliest = now_ms.saturating_add(self.notice_ms?);
+        Some(self.not_before_ms.unwrap_or_default().max(earliest))
+    }
+
+    pub fn takes_photos(&self) -> bool {
+        self.drawing.is_some() || self.analysis.is_some()
+    }
+
+    pub fn start_from(&mut self, frame: &Path, outgoing: impl FnOnce() -> Option<PathBuf>) {
+        if let Some(analysis) = self.analysis.as_mut()
+            && analysis.from_source.is_none()
+        {
+            analysis.from_source = self.from.as_ref().map(Into::into).or_else(outgoing);
+        }
+        self.from = Some(frame.display().to_string());
+    }
+
+    pub fn analysis_take(&self) -> Option<crate::AnalysisTake> {
+        let analysis = self.analysis.clone()?;
+        Some(crate::AnalysisTake { analysis, titles: self.titles.captions() })
+    }
+
     pub fn effect(&self) -> &str {
         self.effect.as_deref().unwrap_or(crate::transitions::DEFAULT_EFFECT)
     }
@@ -77,8 +123,21 @@ impl TransitionPolicy {
             .as_ref()
             .is_some_and(|source| !source.is_absolute() || self.drawing.is_none())
             || self.drawing.is_some() != (self.effect() == crate::DRAWING_EFFECT)
+            || self.analysis.as_ref().is_some_and(|analysis| {
+                !analysis.absolute()
+                    || (analysis.from.is_none()
+                        && crate::transitions::leaving(self.effect()).reads_media())
+            })
+            || !self.references.absolute()
+            || (crate::transitions::needs_analysis(self.effect()) && self.analysis.is_none())
         {
-            return Err(ValidationError::InvalidTransitionEffect(self.effect().into()));
+            return Err(ValidationError::InvalidTakeInputs(self.effect().into()));
+        }
+        if !self.shown.values().all(|frame| frame.is_absolute()) {
+            return Err(ValidationError::RelativeShownFrame);
+        }
+        if let Some(look) = &self.references.from_look {
+            check_properties(&look.properties)?;
         }
         if let Some(from) = &self.from {
             if from.trim().is_empty() {
@@ -204,6 +263,8 @@ pub struct RendererPolicy {
     pub scene: Option<ScenePolicy>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub output_fps: BTreeMap<String, u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub software_decode: Option<bool>,
 }
 
 impl SurfacePolicy {
@@ -319,16 +380,24 @@ impl Source {
             if self.kind != SourceKind::WallpaperEngine {
                 return Err(ValidationError::PropertiesNotAllowed(self.kind));
             }
-            if properties.len() > MAX_SCENE_PROPERTIES {
-                return Err(ValidationError::TooManySceneProperties(properties.len()));
-            }
-            for name in properties.keys() {
-                if name.trim().is_empty() || name.len() > MAX_SCENE_PROPERTY_NAME {
-                    return Err(ValidationError::InvalidScenePropertyName(name.clone()));
-                }
-            }
+            check_properties(properties)?;
         }
         Ok(())
+    }
+}
+
+fn check_properties(
+    properties: &serde_json::Map<String, serde_json::Value>,
+) -> Result<(), ValidationError> {
+    if properties.len() > MAX_SCENE_PROPERTIES {
+        return Err(ValidationError::TooManySceneProperties(properties.len()));
+    }
+    match properties
+        .keys()
+        .find(|name| name.trim().is_empty() || name.len() > MAX_SCENE_PROPERTY_NAME)
+    {
+        Some(name) => Err(ValidationError::InvalidScenePropertyName(name.clone())),
+        None => Ok(()),
     }
 }
 
@@ -350,6 +419,10 @@ pub struct Assignment {
     pub layer: Layer,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transition: Option<TransitionPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor_ms: Option<u64>,
 }
 
 impl Assignment {
@@ -364,13 +437,73 @@ impl Assignment {
             system_audio: None,
             layer: Layer::default(),
             transition: None,
+            start_ms: None,
+            anchor_ms: None,
         }
+    }
+
+    pub fn held_take(&self) -> bool {
+        self.transition.as_ref().is_some_and(|transition| {
+            transition.drawing.is_some()
+                || (self.source.kind != SourceKind::Static && transition.start_ms.is_some())
+                || transition.analysis.as_ref().is_some_and(|analysis| {
+                    self.source.kind != SourceKind::Static || analysis.from_source.is_some()
+                })
+        })
+    }
+
+    pub fn check_transition(&self, transition: &TransitionPolicy) -> Result<(), ValidationError> {
+        transition.validate()?;
+        if self.source.kind == SourceKind::Static
+            && transition.start_ms.is_some()
+            && !transition.takes_photos()
+        {
+            return Err(ValidationError::InvalidTakeInputs(transition.effect().into()));
+        }
+        Ok(())
+    }
+
+    pub fn shares_view(&self, other: &Self) -> bool {
+        self.source == other.source
+            && self.fill_mode == other.fill_mode
+            && (!matches!(self.fill_mode, FillMode::Fit | FillMode::Center)
+                || self.background == other.background)
+            && self.system_audio.unwrap_or(true) == other.system_audio.unwrap_or(true)
+            && self.volume == other.volume
+            && self.layer == other.layer
     }
 
     #[must_use]
     pub fn normalized(mut self) -> Self {
         self.volume = self.volume.min(100);
         self
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlasmaAssignment {
+    #[serde(flatten)]
+    pub assignment: Assignment,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scene: Option<ScenePolicy>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub transitions: BTreeMap<String, TransitionPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_gpu: Option<String>,
+}
+
+impl PlasmaAssignment {
+    pub fn new(assignment: Assignment, scene: Option<ScenePolicy>) -> Self {
+        Self { assignment, scene, transitions: BTreeMap::new(), pinned_gpu: None }
+    }
+
+    #[must_use]
+    pub fn on_output(&self, output: Option<&str>) -> Assignment {
+        let mut assignment = self.assignment.clone();
+        if let Some(transition) = output.and_then(|output| self.transitions.get(output)) {
+            assignment.transition = Some(transition.clone());
+        }
+        assignment
     }
 }
 
@@ -404,11 +537,13 @@ impl ApplyRequest {
                 return Err(ValidationError::LayerNotAllowed(assignment.layer));
             }
             if let Some(transition) = &assignment.transition {
-                transition.validate()?;
-                if transition.drawing.is_some()
-                    && assignment.source.kind != SourceKind::Static
-                    && transition.drawing_source.is_none()
-                {
+                assignment.check_transition(transition)?;
+                let unnamed = (transition.drawing.is_some() && transition.drawing_source.is_none())
+                    || transition
+                        .analysis
+                        .as_ref()
+                        .is_some_and(|analysis| analysis.to_source.is_none());
+                if assignment.source.kind != SourceKind::Static && unnamed {
                     return Err(ValidationError::TransitionNotAllowed(assignment.source.kind));
                 }
             }
@@ -552,6 +687,19 @@ impl AudioSetRequest {
 pub struct RendererReady {
     pub pid: u32,
     pub generation: u64,
+    #[serde(default = "default_mirror", skip_serializing_if = "is_assignment_default")]
+    pub mirror: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RendererStarted {
+    pub pid: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RendererPrimed {
+    pub output: String,
+    pub not_before_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -560,6 +708,13 @@ pub struct RendererFailed {
     pub generation: u64,
     pub code: String,
     pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RendererShortcut {
+    pub pid: u32,
+    pub directory: String,
+    pub name: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -591,8 +746,12 @@ impl Request {
             }
             RequestParams::Status(_)
             | RequestParams::Capabilities(_)
+            | RequestParams::Started(_)
+            | RequestParams::Primed(_)
             | RequestParams::Ready(_)
-            | RequestParams::Failed(_) => Ok(()),
+            | RequestParams::Mapped(_)
+            | RequestParams::Failed(_)
+            | RequestParams::Shortcut(_) => Ok(()),
         }
     }
 }
@@ -624,10 +783,18 @@ pub enum RequestParams {
     Status(StatusRequest),
     #[serde(rename = "paper.capabilities")]
     Capabilities(CapabilitiesRequest),
+    #[serde(rename = "paper.started")]
+    Started(RendererStarted),
+    #[serde(rename = "paper.primed")]
+    Primed(RendererPrimed),
     #[serde(rename = "paper.ready")]
     Ready(RendererReady),
+    #[serde(rename = "paper.mapped")]
+    Mapped(RendererReady),
     #[serde(rename = "paper.failed")]
     Failed(RendererFailed),
+    #[serde(rename = "paper.shortcut")]
+    Shortcut(RendererShortcut),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -735,6 +902,8 @@ pub struct TransitionCapabilities {
     pub drawing: bool,
     #[serde(default)]
     pub drawing_max_duration_ms: u64,
+    #[serde(default)]
+    pub analysis_media: bool,
     pub startup_source_kinds: Vec<SourceKind>,
     pub static_overlay: bool,
     pub default_effect: String,
@@ -753,6 +922,8 @@ pub struct RendererPolicyCapabilities {
     pub sand: bool,
     pub scene: bool,
     pub output_fps: bool,
+    #[serde(default)]
+    pub software_decode: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -871,6 +1042,7 @@ impl CapabilitiesResult {
             transitions: TransitionCapabilities {
                 drawing: true,
                 drawing_max_duration_ms: crate::DRAWING_DURATION_MAX,
+                analysis_media: true,
                 startup_source_kinds: vec![SourceKind::Video, SourceKind::WallpaperEngine],
                 static_overlay: true,
                 default_effect: crate::transitions::DEFAULT_EFFECT.to_string(),
@@ -885,6 +1057,7 @@ impl CapabilitiesResult {
                 sand: true,
                 scene: true,
                 output_fps: true,
+                software_decode: true,
             },
             wallpaper_engine: WallpaperEngineCapabilities {
                 project_types: vec!["scene".into(), "video".into()],
@@ -972,6 +1145,12 @@ pub struct ResponseError {
     pub message: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartNotice {
+    pub id: u64,
+    pub starting_at_ms: u64,
+}
+
 pub type ApplyResponse = Response<ApplyResult>;
 pub type StopResponse = Response<StopResult>;
 pub type PauseResponse = Response<PauseResult>;
@@ -994,6 +1173,7 @@ pub enum ValidationError {
     EmptyTransitionFrom,
     TransitionFromStartsWithDash,
     InvalidTransitionEffect(String),
+    InvalidTakeInputs(String),
     TransitionDurationOutOfRange(u64),
     TransitionFpsOutOfRange(u32),
     TransitionsDisabled,
@@ -1020,6 +1200,7 @@ pub enum ValidationError {
     InvalidWidgetPin,
     InvalidWidgetHeight,
     RelativeWidgetPath,
+    RelativeShownFrame,
 }
 
 impl Display for ValidationError {
@@ -1034,6 +1215,7 @@ impl Display for ValidationError {
             Self::RelativeWidgetPath => {
                 formatter.write_str("widget font and outline paths must be absolute")
             }
+            Self::RelativeShownFrame => write!(formatter, "shown frame paths must be absolute"),
             Self::InvalidMirrorTarget => {
                 write!(formatter, "mirror requires one output and an absolute socket path")
             }
@@ -1063,6 +1245,9 @@ impl Display for ValidationError {
             }
             Self::InvalidTransitionEffect(effect) => {
                 write!(formatter, "transition effect {effect} is not a safe token")
+            }
+            Self::InvalidTakeInputs(effect) => {
+                write!(formatter, "transition {effect} has missing or invalid take inputs")
             }
             Self::TransitionFpsOutOfRange(fps) => write!(formatter, "invalid transition FPS {fps}"),
             Self::TransitionDurationOutOfRange(duration_ms) => {
@@ -1185,7 +1370,7 @@ pub fn decode_ndjson<T: DeserializeOwned>(line: &str) -> Result<T, NdjsonError> 
     serde_json::from_str(record).map_err(NdjsonError::Json)
 }
 
-fn is_default<T: Default + PartialEq>(value: &T) -> bool {
+pub(crate) fn is_default<T: Default + PartialEq>(value: &T) -> bool {
     value == &T::default()
 }
 
@@ -1227,6 +1412,10 @@ const fn default_mute() -> bool {
 
 const fn default_volume() -> u32 {
     80
+}
+
+const fn default_mirror() -> bool {
+    true
 }
 
 #[cfg(test)]

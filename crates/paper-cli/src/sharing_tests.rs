@@ -64,5 +64,5 @@ fn staged_member_prepares_group() {
         &Control::default(),
     );
     assert_eq!(groups.len(), 1);
-    assert!(static_transition(&groups[0].0));
+    assert!(overlay_transition(&groups[0].0));
 }

@@ -85,7 +85,7 @@ fn user_bound_volume() {
     assert!((baked[0].volume - 0.5).abs() < f32::EPSILON);
 
     let mut properties = Properties::new();
-    properties.insert("music_volume".into(), vec![0.1]);
+    properties.insert("music_volume".into(), vec![0.1].into());
     let mut all: Vec<(&str, &[u8])> = vec![("scene.json", scene)];
     all.extend_from_slice(files);
     let tuned = scene_sounds(&package(&all), &properties).unwrap();

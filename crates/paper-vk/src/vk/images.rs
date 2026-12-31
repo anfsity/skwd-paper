@@ -100,7 +100,13 @@ pub(super) fn color_layers(level: u32) -> vk::ImageSubresourceLayers {
 }
 
 impl Renderer {
-    pub(super) fn record_mips(&self, image: vk::Image, extent: vk::Extent2D, levels: u32) {
+    pub(super) fn record_mips(
+        &self,
+        cmd: vk::CommandBuffer,
+        image: vk::Image,
+        extent: vk::Extent2D,
+        levels: u32,
+    ) {
         let ready = |base, count, layout, access| {
             vk::ImageMemoryBarrier::default()
                 .image(image)
@@ -116,7 +122,7 @@ impl Renderer {
         unsafe {
             for level in 1..levels {
                 self.device.cmd_pipeline_barrier(
-                    self.cmd,
+                    cmd,
                     vk::PipelineStageFlags::TRANSFER,
                     vk::PipelineStageFlags::TRANSFER,
                     vk::DependencyFlags::empty(),
@@ -145,7 +151,7 @@ impl Renderer {
                         vk::Offset3D { x: next_width, y: next_height, z: 1 },
                     ]);
                 self.device.cmd_blit_image(
-                    self.cmd,
+                    cmd,
                     image,
                     vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                     image,
@@ -170,7 +176,7 @@ impl Renderer {
                 ),
             ];
             self.device.cmd_pipeline_barrier(
-                self.cmd,
+                cmd,
                 vk::PipelineStageFlags::TRANSFER,
                 vk::PipelineStageFlags::ALL_GRAPHICS,
                 vk::DependencyFlags::empty(),

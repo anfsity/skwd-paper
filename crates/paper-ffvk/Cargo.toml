@@ -1,0 +1,24 @@
+[package]
+name = "paper-ffvk"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish = false
+description = "FFmpeg Vulkan device and frame glue for skwd-paper renderers and their clients"
+links = "paper_ffvk"
+
+[dependencies]
+ash = { version = "0.38", default-features = false }
+ffmpeg-the-third = { version = "6", default-features = false, features = ["codec", "format"] }
+
+[build-dependencies]
+cc = "1"
+pkg-config = "0.3"
+
+[lints]
+workspace = true
+
+[package.metadata.cargo-machete]
+ignored = ["cc", "pkg-config"]

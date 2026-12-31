@@ -5,8 +5,10 @@ use super::shm_pixels::{choose_shm_format, pack_pixels};
 use super::slide::{compose_tall, ease_out_cubic, slide_source_y};
 use crate::fill_mode::{FillMode, apply_fill_mode};
 use anyhow::{Result, anyhow};
+use paper_control::{STILL_IMAGE_REFUSAL, STILL_SWAP_REFUSAL, SwapAck};
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
+use wayland_client::Proxy;
 
 impl App {
     pub(super) fn current_dims(&self) -> (u32, u32) {
@@ -119,6 +121,7 @@ impl App {
             surf.surface.damage_buffer(0, 0, w as i32, h as i32);
             surf.surface.commit();
             surf.show(&ready.buffer, super::mirror::full(w, h));
+            self.startup_readiness.committed(surf.output.id().protocol_id());
         }
         (self.raw_w, self.raw_h) = ready.image;
         self.retire_current();
@@ -127,10 +130,16 @@ impl App {
         true
     }
 
-    pub(super) fn start_slide(&mut self, path: &str, dir: &str, duration_ms: u64) -> bool {
+    pub(super) fn start_slide(
+        &mut self,
+        path: &str,
+        dir: &str,
+        duration_ms: u64,
+        deadline: Instant,
+    ) -> Result<bool> {
         if self.fill_mode == FillMode::Span {
             tracing::info!("slide: span mode, falling back to instant swap");
-            return false;
+            return Ok(false);
         }
         if self.slide.is_some() {
             self.finish_slide();
@@ -152,15 +161,16 @@ impl App {
         });
         let Some((ow, oh, old_bytes)) = old else {
             tracing::info!("slide: current image unavailable, instant swap");
-            return false;
+            return Ok(false);
         };
         if let Err(err) = self.ensure_cached(path) {
             tracing::warn!(error = %err, path = %path, "slide: building target failed");
-            return false;
+            return Ok(false);
         }
+        within_budget(deadline)?;
         let Some((w, h, new_bytes)) = self.cached_bytes(path) else {
             tracing::warn!("slide: target buffer canvas unavailable, instant swap");
-            return false;
+            return Ok(false);
         };
         if w != ow || h != oh {
             tracing::info!(
@@ -170,7 +180,7 @@ impl App {
                 cur_h = oh,
                 "slide: buffer dims differ (fill mode keeps aspect), instant swap"
             );
-            return false;
+            return Ok(false);
         }
         let dir_up = dir != "down";
         let buffer =
@@ -180,7 +190,7 @@ impl App {
                 Ok(buffer) => buffer,
                 Err(err) => {
                     tracing::warn!(error = %err, "slide: tall pool failed");
-                    return false;
+                    return Ok(false);
                 }
             };
         let y0 = slide_source_y(dir_up, h, 0.0);
@@ -199,6 +209,7 @@ impl App {
             }
             surf.surface.commit();
             surf.show(&buffer, [0, y0 as u32, w, h]);
+            self.startup_readiness.committed(surf.output.id().protocol_id());
         }
         tracing::info!(
             path = %path, dir = %dir, duration_ms,
@@ -214,7 +225,7 @@ impl App {
             duration: Duration::from_millis(duration_ms.clamp(50, 2000)),
             target: path.to_string(),
         });
-        true
+        Ok(true)
     }
 
     pub(super) fn slide_tick(&mut self) {
@@ -271,13 +282,13 @@ impl App {
         if !self.persist {
             return;
         }
-        let commands = std::mem::take(&mut *self.pending_cmd.lock().unwrap());
-        for cmd in commands {
-            self.consume_command(&cmd);
+        let commands = self.startup_readiness.take_commands(&self.pending_cmd);
+        for (received, cmd) in commands {
+            self.consume_command(&cmd, received);
         }
     }
 
-    fn consume_command(&mut self, cmd: &paper_control::StillCommand) {
+    fn consume_command(&mut self, cmd: &paper_control::StillCommand, received: Instant) {
         if let Some(target) = &cmd.mirror {
             self.set_mirror(target);
             return;
@@ -300,6 +311,11 @@ impl App {
         if cmd.reveal {
             self.reveal_prepared();
         }
+        if cmd.blank {
+            self.blank();
+            return;
+        }
+        let previous_fill = self.fill_mode;
         let refill = cmd
             .fill
             .as_deref()
@@ -316,10 +332,43 @@ impl App {
             }
             return;
         }
+        let shown = self
+            .surfaces
+            .iter()
+            .filter(|surf| surf.width > 0 && surf.height > 0)
+            .map(|surf| surf.output.id().protocol_id())
+            .collect::<Vec<_>>();
+        let budget = cmd.ack.map_or(paper_control::STILL_DECODE_BUDGET, SwapAck::budget);
+        self.swap_token = cmd.ack.map(|ack| ack.token);
+        let swapped = if shown.is_empty() {
+            Err(anyhow!("no configured output to show it on"))
+        } else {
+            self.startup_readiness.arm(shown.into_iter());
+            self.swap(cmd, refill, received + budget)
+        };
+        let failure = swapped.and_then(|()| {
+            anyhow::ensure!(self.startup_readiness.all_committed(), "an output kept the old image");
+            Ok(())
+        });
+        if let Err(error) = failure {
+            self.startup_readiness.cancel();
+            self.fill_mode = previous_fill;
+            tracing::error!(error = %format!("{error:#}"), path = %cmd.path, "image persist: swap failed");
+            let (code, reason) = failure_reason(&cmd.path, &error);
+            crate::ipc::signal_failed(self.swap_token.take(), code, &reason);
+        }
+    }
+
+    fn swap(
+        &mut self,
+        cmd: &paper_control::StillCommand,
+        refill: bool,
+        deadline: Instant,
+    ) -> Result<()> {
         if let Some(dir) = cmd.slide.as_deref()
-            && self.start_slide(&cmd.path, dir, cmd.duration_ms.unwrap_or(300))
+            && self.start_slide(&cmd.path, dir, cmd.duration_ms.unwrap_or(300), deadline)?
         {
-            return;
+            return Ok(());
         }
         if self.slide.is_some() {
             self.finish_slide();
@@ -330,15 +379,10 @@ impl App {
                 libc::malloc_trim(0)
             };
             tracing::info!(path = %cmd.path, "image persist: swapped (preloaded)");
-            return;
+            return Ok(());
         }
-        let (new_w, new_h, new_bytes) = match decode_image(&cmd.path, self.blur, self.dim) {
-            Ok(img) => img,
-            Err(err) => {
-                tracing::error!(error = %err, path = %cmd.path, "image persist: decode failed");
-                return;
-            }
-        };
+        let (new_w, new_h, new_bytes) = decode_image(&cmd.path, self.blur, self.dim)?;
+        within_budget(deadline)?;
         self.raw_w = new_w;
         self.raw_h = new_h;
         self.raw_pixels = new_bytes;
@@ -350,7 +394,7 @@ impl App {
                 libc::malloc_trim(0)
             };
             tracing::info!(path = %cmd.path, w = new_w, h = new_h, "image persist: swapped (span)");
-            return;
+            return Ok(());
         }
         self.retire_current();
         for idx in 0..self.surfaces.len() {
@@ -361,5 +405,53 @@ impl App {
             libc::malloc_trim(0)
         };
         tracing::info!(path = %cmd.path, w = new_w, h = new_h, "image persist: swapped");
+        Ok(())
     }
 }
+
+const LATE_DECODE: &str = "decoding ran past the swap budget";
+
+#[derive(Debug)]
+struct LateDecode;
+
+impl std::fmt::Display for LateDecode {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(LATE_DECODE)
+    }
+}
+
+impl std::error::Error for LateDecode {}
+
+fn within_budget(deadline: Instant) -> Result<()> {
+    if Instant::now() > deadline {
+        return Err(LateDecode.into());
+    }
+    Ok(())
+}
+
+fn failure_reason(path: &str, error: &anyhow::Error) -> (&'static str, String) {
+    let name = std::path::Path::new(path)
+        .file_name()
+        .map_or_else(|| path.to_string(), |name| name.to_string_lossy().into_owned());
+    if error.is::<LateDecode>() {
+        return (STILL_IMAGE_REFUSAL, format!("{name} took too long to decode"));
+    }
+    match error.chain().find_map(|cause| cause.downcast_ref::<image::ImageError>()) {
+        Some(image::ImageError::Limits(_)) => {
+            (STILL_IMAGE_REFUSAL, format!("{name} is too large to decode"))
+        }
+        Some(_) => (STILL_IMAGE_REFUSAL, format!("{name} is not a readable image")),
+        None if error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<std::io::Error>())
+            .is_some() =>
+        {
+            (STILL_IMAGE_REFUSAL, format!("{name} could not be read"))
+        }
+        None => (STILL_SWAP_REFUSAL, format!("{name} could not be shown")),
+    }
+}
+
+#[cfg(test)]
+#[path = "commands_tests.rs"]
+mod tests;

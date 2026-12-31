@@ -3,8 +3,6 @@ use paper_control::{
     AudioSetRequest, FillMode, Layer, RendererPolicy, SandPolicy, SandQuality, SandScope,
     ScenePolicy, Source, SourceKind, TransitionPolicy,
 };
-use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 fn block_on<T>(future: impl std::future::Future<Output = T>) -> T {
@@ -13,15 +11,16 @@ fn block_on<T>(future: impl std::future::Future<Output = T>) -> T {
 
 fn fake_worker(directory: &Path) -> PathBuf {
     let path = directory.join("worker");
-    let mut file = std::fs::File::create(&path).unwrap();
-    file.write_all(
+    paper_runtime::testing::write_executable(
+        &path,
         concat!(
             "#!/bin/sh\n",
             "umask 077\n",
             "base=$(dirname \"$0\")\n",
             "printf '%s\\n' \"$@\" > \"$base/args-$$.part\"\n",
             "mv \"$base/args-$$.part\" \"$base/args-$$\"\n",
-            "env | sort > \"$base/env-$$\"\n",
+            "env | sort > \"$base/env-$$.part\"\n",
+            "mv \"$base/env-$$.part\" \"$base/env-$$\"\n",
             "trap 'exit 0' TERM\n",
             "while IFS= read -r line; do\n",
             "  printf '%s\\n' \"$line\" >> \"$base/stdin-$$\"\n",
@@ -30,21 +29,15 @@ fn fake_worker(directory: &Path) -> PathBuf {
             "  esac\n",
             "done\n",
             "printf 'eof' > \"$base/eof-$$\"\n",
-        )
-        .as_bytes(),
-    )
-    .unwrap();
-    file.sync_all().unwrap();
-    drop(file);
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(25));
+        ),
+    );
     path
 }
 
 fn freeze_error_worker(directory: &Path) -> PathBuf {
     let path = directory.join("error-worker");
-    let mut file = std::fs::File::create(&path).unwrap();
-    file.write_all(
+    paper_runtime::testing::write_executable(
+        &path,
         concat!(
             "#!/bin/sh\n",
             "umask 077\n",
@@ -58,14 +51,8 @@ fn freeze_error_worker(directory: &Path) -> PathBuf {
             "    *'\"freeze\":\"'*|*'\"snapshot\":{'*) path=${line#*'\"freeze\":\"'}; case \"$line\" in *'\"snapshot\":{'*) path=${line#*'\"path\":\"'};; esac; path=${path%%'\"'*}; printf 'capture failed' > \"$path.error.part\"; ln \"$path.error.part\" \"$path.error\"; rm \"$path.error.part\";;\n",
             "  esac\n",
             "done\n",
-        )
-        .as_bytes(),
-    )
-    .unwrap();
-    file.sync_all().unwrap();
-    drop(file);
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(25));
+        ),
+    );
     path
 }
 
@@ -90,6 +77,22 @@ fn apply(assignments: Vec<Assignment>, replace_all: bool) -> ApplyRequest {
     ApplyRequest { assignments, replace_all, policy: None }
 }
 
+async fn finish_overlays(manager: &mut Manager) {
+    let finished: Vec<RendererReady> = manager
+        .overlays
+        .iter()
+        .map(|overlay| RendererReady {
+            pid: overlay.pid(),
+            generation: overlay.generation,
+            mirror: true,
+        })
+        .collect();
+    for ready in &finished {
+        manager.note_ready(ready);
+    }
+    manager.settle().await;
+}
+
 async fn ready(transaction: &mut ApplyTransaction) {
     loop {
         for readiness in transaction.candidate_readiness() {
@@ -103,19 +106,19 @@ async fn ready(transaction: &mut ApplyTransaction) {
 }
 
 struct Fixture {
-    directory: tempfile::TempDir,
     manager: Manager,
+    directory: tempfile::TempDir,
     socket: PathBuf,
 }
 
 impl Fixture {
     fn new() -> Self {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = paper_runtime::testing::socket_tempdir();
         let worker = fake_worker(directory.path());
         let backends = BackendPaths::from_executables(worker.clone(), worker);
         let socket = directory.path().join("paper.sock");
         let manager = Manager::with_backends(backends, directory.path().to_path_buf());
-        Self { directory, manager, socket }
+        Self { manager, directory, socket }
     }
 
     async fn commit(&mut self, request: &ApplyRequest) -> Vec<WorkerStatus> {
@@ -290,7 +293,7 @@ fn shared_transition_origins() {
             let status = fixture.commit(&request).await;
             assert_eq!(status[0].pid, status[1].pid);
             assert!(fixture.manager.overlays.is_empty());
-            assert!(fixture.manager.workers[0].drawing_hold.is_none());
+            assert!(fixture.manager.workers[0].take_hold.is_none());
             assert_eq!(
                 transition_origins(&fixture, status[0].pid),
                 [
@@ -406,16 +409,15 @@ fn shared_pause_and_stop() {
         let commands = wait_log(fixture.directory.path(), "stdin", pid, "\"pause\":true");
         assert!(!commands.contains("freeze"));
         let stop = StopRequest { outputs: vec!["DP-2".into()] };
-        let (mut transaction, count) =
-            fixture.manager.begin_stop(&stop, &fixture.socket).await.unwrap().unwrap();
-        assert_eq!(count, 1);
-        ready(&mut transaction).await;
-        let status = fixture.manager.commit(transaction).await.unwrap();
+        assert!(fixture.manager.begin_stop(&stop, &fixture.socket).await.unwrap().is_none());
+        assert_eq!(fixture.manager.stop(&stop).await.unwrap(), 1);
+        let status = fixture.manager.status();
         assert_eq!(
             status.iter().map(|worker| worker.assignment.outputs[0].as_str()).collect::<Vec<_>>(),
             ["DP-1", "DP-3"]
         );
-        assert_eq!(status[0].pid, status[1].pid);
+        assert!(status.iter().all(|worker| worker.pid == pid));
+        wait_log(fixture.directory.path(), "stdin", pid, "\"outputs\":[\"DP-1\",\"DP-3\"]");
         fixture.manager.stop(&StopRequest::default()).await.unwrap();
     });
 }
@@ -636,7 +638,7 @@ fn rollback_keeps_prior() {
 #[test]
 fn spawn_failure_keeps_incumbents() {
     block_on(async {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = paper_runtime::testing::socket_tempdir();
         let worker = fake_worker(temp.path());
         let missing = temp.path().join("missing-worker");
         let backends = BackendPaths::from_executables(missing, worker);
@@ -667,7 +669,7 @@ fn spawn_failure_keeps_incumbents() {
 #[test]
 fn missing_still_replacement_keeps_video_incumbent() {
     block_on(async {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = paper_runtime::testing::socket_tempdir();
         let worker = fake_worker(temp.path());
         let missing = temp.path().join("missing-still-worker");
         let backends = BackendPaths::from_executables(worker, missing);
@@ -712,6 +714,65 @@ fn stop_one_or_all() {
         assert_eq!(fixture.manager.status()[0].assignment.outputs, ["DP-2"]);
         assert_eq!(fixture.manager.stop(&StopRequest::default()).await.unwrap(), 1);
         assert!(fixture.manager.is_empty());
+    });
+}
+
+const PLAYHEAD: paper_control::Playhead = paper_control::Playhead {
+    position_ms: 0,
+    at_ms: 0,
+    duration_ms: 6_000,
+    paused: false,
+    rate_permille: paper_control::UNIT_RATE_PERMILLE,
+};
+
+fn leave_playheads(dir: &Path, pid: u32) {
+    paper_control::write_playhead(dir, pid, None, PLAYHEAD).unwrap();
+    paper_control::write_playhead(dir, pid, Some("DP-1"), PLAYHEAD).unwrap();
+}
+
+async fn playing_video() -> (Fixture, u32) {
+    let mut fixture = Fixture::new();
+    let video = assignment("DP-1", Source::video("/wall/one.mp4"));
+    fixture.commit(&apply(vec![video], false)).await;
+    let pid = fixture.manager.status()[0].pid;
+    leave_playheads(fixture.directory.path(), pid);
+    (fixture, pid)
+}
+
+fn playheads_gone(dir: &Path, pid: u32) -> bool {
+    paper_control::read_playhead(dir, pid, None).is_none()
+        && paper_control::read_playhead(dir, pid, Some("DP-1")).is_none()
+}
+
+#[test]
+fn stop_drops_playheads() {
+    block_on(async {
+        let (mut fixture, pid) = playing_video().await;
+        assert_eq!(fixture.manager.stop(&StopRequest::default()).await.unwrap(), 1);
+        assert!(playheads_gone(fixture.directory.path(), pid));
+    });
+}
+
+#[test]
+fn pause_drops_playheads() {
+    block_on(async {
+        let (mut fixture, pid) = playing_video().await;
+        let mut pause = fixture.manager.begin_pause(&fixture.socket).await.unwrap().unwrap();
+        ready(&mut pause).await;
+        let paused = fixture.manager.commit_pause(pause).await.unwrap();
+        assert_ne!(paused[0].pid, pid);
+        assert!(playheads_gone(fixture.directory.path(), pid));
+    });
+}
+
+#[test]
+fn exited_worker_drops_playheads() {
+    block_on(async {
+        let (mut fixture, pid) = playing_video().await;
+        fixture.manager.workers[0].child.kill().await.unwrap();
+        fixture.manager.refresh().unwrap();
+        assert!(fixture.manager.status().iter().all(|worker| worker.pid != pid));
+        assert!(playheads_gone(fixture.directory.path(), pid));
     });
 }
 
@@ -760,7 +821,7 @@ fn pause_freeze_resume() {
 #[test]
 fn freeze_failure_unpauses() {
     block_on(async {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = paper_runtime::testing::socket_tempdir();
         let worker = freeze_error_worker(directory.path());
         let backends = BackendPaths::from_executables(worker.clone(), worker);
         let mut manager = Manager::with_backends(backends, directory.path().to_path_buf());
@@ -838,6 +899,7 @@ fn policy_inheritance() {
             }),
             scene: Some(ScenePolicy { fps: Some(60), strict: Some(true), ..Default::default() }),
             output_fps: [("DP-1".into(), 60)].into(),
+            software_decode: Some(true),
         };
         let mut initial = apply(vec![assignment("DP-1", Source::video("/wall/one.mp4"))], false);
         initial.policy = Some(policy.clone());
@@ -851,6 +913,7 @@ fn policy_inheritance() {
         assert!(environment.contains("SKWD_PAPER_WE_FPS=60"));
         assert!(environment.contains("SKWD_VK_SCENE_STRICT=1"));
         assert!(environment.contains("SKWD_PAPER_OUTPUT_FPS=DP-1=60"));
+        assert!(environment.contains("SKWD_VK_DECODE=sw"));
         assert_eq!(fixture.manager.policy(), Some(policy.clone()));
 
         let mut changed = apply(vec![assignment("DP-2", Source::video("/wall/two.mp4"))], false);
@@ -871,10 +934,18 @@ fn sand_primary_scope() {
         let transition = Some(TransitionPolicy {
             drawing_source: None,
             drawing: None,
+            analysis: None,
             fps: None,
             from: Some("/wall/old.png".into()),
             effect: Some("sand-donut".into()),
             duration_ms: Some(800),
+            start_ms: None,
+            colours: None,
+            titles: paper_control::TransitionTitles::default(),
+            references: paper_control::TransitionReferences::default(),
+            not_before_ms: None,
+            notice_ms: None,
+            shown: std::collections::BTreeMap::new(),
         });
         let mut first = assignment("DP-1", Source::video("/wall/new.mp4"));
         first.transition.clone_from(&transition);
@@ -957,10 +1028,18 @@ fn transition_from_incumbent() {
         next.transition = Some(TransitionPolicy {
             drawing_source: None,
             drawing: None,
+            analysis: None,
             fps: None,
             from: None,
             effect: Some("fade".into()),
             duration_ms: Some(800),
+            start_ms: None,
+            colours: None,
+            titles: paper_control::TransitionTitles::default(),
+            references: paper_control::TransitionReferences::default(),
+            not_before_ms: None,
+            notice_ms: None,
+            shown: std::collections::BTreeMap::new(),
         });
         let mut transaction =
             fixture.manager.begin_apply(&apply(vec![next], false), &fixture.socket).await.unwrap();
@@ -974,7 +1053,7 @@ fn transition_from_incumbent() {
 }
 
 #[test]
-fn static_transition_prepares_below_overlay_and_waits_for_reveal() {
+fn reveal_follows_overlay() {
     block_on(async {
         let mut fixture = Fixture::new();
         let initial = fixture
@@ -988,37 +1067,267 @@ fn static_transition_prepares_below_overlay_and_waits_for_reveal() {
         let args = wait_log(fixture.directory.path(), "args", steady, "--persist");
         assert!(args.contains("/wall/two.png"));
         assert!(args.contains("--layer\nbackground"));
-        wait_log(fixture.directory.path(), "env", steady, "SKWD_PAPER_PREPARE_HIDDEN=1");
+        let env = wait_log(fixture.directory.path(), "env", steady, "SKWD_PAPER_SIGNAL_MAPPED=1");
+        assert!(env.contains("SKWD_PAPER_PREPARE_HIDDEN=1"));
         assert!(transaction.overlays.is_empty());
+        assert!(!transaction.can_advance());
         assert_eq!(fixture.manager.status()[0].pid, initial[0].pid);
-        for notification in transaction.candidate_readiness() {
-            transaction.note_ready(&notification);
-        }
+        let still = transaction.candidate_readiness();
+        assert!(transaction.note_mapped(&still[0]));
+        assert!(transaction.can_advance());
         assert!(transaction.prepare_next().await.unwrap());
         let overlay = transaction.candidates[0].pid();
         let args = wait_log(fixture.directory.path(), "args", overlay, "--transition-hold");
         assert!(args.contains("--transition-from\n/wall/one.png"));
         assert!(args.contains("--layer\nbackground"));
         assert!(!args.contains("--persist"));
-        assert!(!transaction.all_ready());
-        assert!(!fixture.directory.path().join(format!("stdin-{steady}")).exists());
+        assert!(!transaction.can_advance());
         for notification in transaction.candidate_readiness() {
             transaction.note_ready(&notification);
         }
-        assert!(transaction.prepare_next().await.unwrap());
+        assert!(!transaction.can_advance());
+        assert!(transaction.note_ready(&still[0]));
+        assert!(transaction.can_advance());
+        assert!(!transaction.prepare_next().await.unwrap());
         assert_eq!(transaction.candidates[0].pid(), steady);
         assert_eq!(transaction.overlays[0].pid(), overlay);
-        wait_log(fixture.directory.path(), "stdin", steady, "\"reveal\":true");
-        assert!(!transaction.all_ready());
-        assert!(!fixture.directory.path().join(format!("stdin-{overlay}")).exists());
-        ready(&mut transaction).await;
+        assert!(transaction.all_ready());
         let status = fixture.manager.commit(transaction).await.unwrap();
         assert_eq!(status[0].pid, steady);
         assert!(status[0].assignment.transition.is_none());
         wait_log(fixture.directory.path(), "stdin", overlay, "\"pause\":false");
-        assert_eq!(fixture.manager.overlays.len(), 1);
-        fixture.manager.stop(&StopRequest::default()).await.unwrap();
-        assert!(fixture.manager.is_empty());
+        assert!(!fixture.directory.path().join(format!("stdin-{steady}")).exists());
+        assert!(alive(initial[0].pid));
+        finish_overlays(&mut fixture.manager).await;
+        wait_log(fixture.directory.path(), "stdin", steady, "\"reveal\":true");
+        assert!(alive(initial[0].pid) && alive(overlay));
+        let revealed =
+            RendererReady { pid: steady, generation: status[0].generation, mirror: true };
+        fixture.manager.note_ready(&revealed);
+        fixture.manager.settle().await;
+        wait_log(fixture.directory.path(), "stdin", initial[0].pid, "\"blank\":true");
+        assert!(alive(initial[0].pid) && alive(overlay));
+        fixture.manager.note_ready(&RendererReady {
+            pid: initial[0].pid,
+            generation: initial[0].generation,
+            mirror: true,
+        });
+        fixture.manager.settle().await;
+        assert!(!alive(initial[0].pid) && !alive(overlay));
+        assert!(fixture.manager.overlays.is_empty());
+        assert_eq!(fixture.manager.status()[0].pid, steady);
+    });
+}
+
+struct Revealing {
+    initial: WorkerStatus,
+    steady: u32,
+    overlay: u32,
+}
+
+async fn revealing(fixture: &mut Fixture) -> Revealing {
+    let initial = fixture
+        .commit(&apply(vec![assignment("DP-1", Source::static_file("/wall/one.png"))], false))
+        .await
+        .remove(0);
+    let mut next = assignment("DP-1", Source::static_file("/wall/two.png"));
+    next.transition = Some(TransitionPolicy::default());
+    let steady = fixture.commit(&apply(vec![next], false)).await[0].pid;
+    let overlay = fixture.manager.overlays[0].pid();
+    finish_overlays(&mut fixture.manager).await;
+    wait_log(fixture.directory.path(), "stdin", steady, "\"reveal\":true");
+    Revealing { initial, steady, overlay }
+}
+
+fn alive(pid: u32) -> bool {
+    Path::new(&format!("/proc/{pid}")).exists()
+}
+
+#[test]
+fn reveal_failure_restores() {
+    block_on(async {
+        let mut fixture = Fixture::new();
+        let Revealing { initial, steady, overlay } = revealing(&mut fixture).await;
+        let kill = std::process::Command::new("kill").args(["-KILL", &steady.to_string()]).status();
+        assert!(kill.unwrap().success());
+        while fixture.manager.workers.iter_mut().all(|worker| worker.exited().unwrap().is_none()) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        fixture.manager.refresh().unwrap();
+        fixture.manager.settle().await;
+        let status = fixture.manager.status();
+        assert_eq!(status.len(), 1);
+        assert_eq!(status[0].pid, initial.pid);
+        assert_eq!(status[0].assignment.source.path, "/wall/one.png");
+        assert!(alive(initial.pid) && !alive(overlay));
+        assert!(fixture.manager.overlays.is_empty());
+        let commands = std::fs::read_to_string(
+            fixture.directory.path().join(format!("stdin-{}", initial.pid)),
+        )
+        .unwrap_or_default();
+        assert!(!commands.contains("blank"));
+    });
+}
+
+#[test]
+fn hung_reveal_restores() {
+    block_on(async {
+        let mut fixture = Fixture::new();
+        let Revealing { initial, steady, overlay } = revealing(&mut fixture).await;
+        let started = std::time::Instant::now();
+        let stop = std::process::Command::new("kill").args(["-STOP", &steady.to_string()]).status();
+        assert!(stop.unwrap().success());
+        tokio::time::sleep(paper_control::REVEAL_FLOOR).await;
+        fixture.manager.settle().await;
+        assert!(started.elapsed() < paper_control::REVEAL_FLOOR + crate::backend::EXIT_GRACE);
+        let status = fixture.manager.status();
+        assert_eq!(status[0].pid, initial.pid, "hung still kept");
+        assert_eq!(status[0].assignment.source.path, "/wall/one.png");
+        assert!(alive(initial.pid) && !alive(steady) && !alive(overlay));
+    });
+}
+
+const LATE: std::time::Duration = std::time::Duration::from_millis(200);
+
+async fn reveal_late(
+    fixture: &mut Fixture,
+    next: &ApplyRequest,
+    decode: std::time::Duration,
+) -> u32 {
+    fixture
+        .commit(&apply(vec![assignment("DP-1", Source::static_file("/wall/one.png"))], false))
+        .await;
+    let mut transaction = fixture.manager.begin_apply(next, &fixture.socket).await.unwrap();
+    tokio::time::sleep(decode).await;
+    ready(&mut transaction).await;
+    let steady = fixture.manager.commit(transaction).await.unwrap().remove(0);
+    finish_overlays(&mut fixture.manager).await;
+    wait_log(fixture.directory.path(), "stdin", steady.pid, "\"reveal\":true");
+    tokio::time::sleep(paper_control::REVEAL_FLOOR + LATE).await;
+    fixture.manager.settle().await;
+    let revealed = RendererReady { pid: steady.pid, generation: steady.generation, mirror: true };
+    fixture.manager.note_ready(&revealed);
+    fixture.manager.settle().await;
+    steady.pid
+}
+
+#[test]
+fn slow_reveal_keeps_still() {
+    block_on(async {
+        let mut fixture = Fixture::new();
+        let mut next = assignment("DP-1", Source::static_file("/wall/two.png"));
+        next.transition = Some(TransitionPolicy::default());
+        let decode = paper_control::REVEAL_FLOOR / 2 + LATE;
+        let steady = reveal_late(&mut fixture, &apply(vec![next], false), decode).await;
+        assert_eq!(fixture.manager.status()[0].pid, steady, "slow still rolled back");
+    });
+}
+
+#[test]
+fn dynamic_reveal_keeps_worker() {
+    block_on(async {
+        let mut fixture = Fixture::new();
+        let root = fixture.directory.path().to_owned();
+        let next = handoff::media_take(&root, Source::video("/wall/new.mp4"), "old", "new");
+        let request = apply(vec![next], true);
+        let steady = reveal_late(&mut fixture, &request, std::time::Duration::ZERO).await;
+        assert_eq!(fixture.manager.status()[0].pid, steady, "dynamic worker rolled back");
+    });
+}
+
+#[test]
+fn unready_overlay_killed_promptly() {
+    block_on(async {
+        let directory = tempfile::tempdir().unwrap();
+        let stubborn = directory.path().join("stubborn");
+        paper_runtime::testing::write_executable(
+            &stubborn,
+            "#!/bin/sh\ntrap '' TERM\nexec sleep 30\n",
+        );
+        let backends = BackendPaths::from_executables(stubborn, fake_worker(directory.path()));
+        let mut manager = Manager::with_backends(backends, directory.path().to_path_buf());
+        let socket = directory.path().join("paper.sock");
+        let first = apply(vec![assignment("DP-1", Source::static_file("/wall/one.png"))], false);
+        let mut transaction = manager.begin_apply(&first, &socket).await.unwrap();
+        ready(&mut transaction).await;
+        let initial = manager.commit(transaction).await.unwrap();
+        let mut next = assignment("DP-1", Source::static_file("/wall/two.png"));
+        next.transition = Some(TransitionPolicy::default());
+        let mut transaction =
+            manager.begin_apply(&apply(vec![next], false), &socket).await.unwrap();
+        let still = transaction.candidate_readiness();
+        assert!(transaction.note_mapped(&still[0]));
+        assert!(transaction.prepare_next().await.unwrap());
+        let overlay = transaction.candidates[0].pid();
+        let started = std::time::Instant::now();
+        transaction.rollback().await;
+        assert!(started.elapsed() < crate::backend::EXIT_GRACE);
+        for pid in [still[0].pid, overlay] {
+            assert!(!Path::new(&format!("/proc/{pid}")).exists());
+        }
+        assert_eq!(manager.status()[0].pid, initial[0].pid);
+    });
+}
+
+#[test]
+fn ready_counts_as_mapped() {
+    block_on(async {
+        let mut fixture = Fixture::new();
+        fixture
+            .commit(&apply(vec![assignment("DP-1", Source::static_file("/wall/one.png"))], false))
+            .await;
+        let mut next = assignment("DP-1", Source::static_file("/wall/two.png"));
+        next.transition = Some(TransitionPolicy::default());
+        let mut transaction =
+            fixture.manager.begin_apply(&apply(vec![next], false), &fixture.socket).await.unwrap();
+        let still = transaction.candidate_readiness();
+        assert!(transaction.note_ready(&still[0]));
+        assert!(transaction.can_advance());
+        assert!(transaction.prepare_next().await.unwrap());
+        assert_eq!(transaction.overlays[0].pid(), still[0].pid);
+        for notification in transaction.candidate_readiness() {
+            transaction.note_ready(&notification);
+        }
+        assert!(transaction.can_advance());
+        assert!(!transaction.prepare_next().await.unwrap());
+        assert_eq!(transaction.candidates[0].pid(), still[0].pid);
+    });
+}
+
+#[test]
+fn still_exit_rolls_back() {
+    block_on(async {
+        let mut fixture = Fixture::new();
+        let initial = fixture
+            .commit(&apply(vec![assignment("DP-1", Source::video("/wall/one.mp4"))], false))
+            .await;
+        let mut next = assignment("DP-1", Source::static_file("/wall/two.png"));
+        next.transition = Some(TransitionPolicy::default());
+        let mut transaction =
+            fixture.manager.begin_apply(&apply(vec![next], false), &fixture.socket).await.unwrap();
+        let still = transaction.candidate_readiness();
+        assert!(transaction.note_mapped(&still[0]));
+        assert!(transaction.prepare_next().await.unwrap());
+        let overlay = transaction.candidates[0].pid();
+        let failed = RendererFailed {
+            pid: still[0].pid,
+            generation: still[0].generation,
+            code: paper_control::RENDERER_STARTUP.into(),
+            message: "decode".into(),
+        };
+        assert!(transaction.note_failed(&failed));
+        assert!(transaction.failed().unwrap().is_some());
+        let kill =
+            std::process::Command::new("kill").args(["-KILL", &still[0].pid.to_string()]).status();
+        assert!(kill.unwrap().success());
+        transaction.candidate_exit().await;
+        assert!(transaction.failed().unwrap().is_some());
+        transaction.rollback().await;
+        assert_eq!(fixture.manager.status()[0].pid, initial[0].pid);
+        assert!(fixture.manager.overlays.is_empty());
+        for pid in [still[0].pid, overlay] {
+            assert!(!Path::new(&format!("/proc/{pid}")).exists());
+        }
     });
 }
 
@@ -1125,11 +1434,11 @@ fn static_transition_rollback_preserves_incumbents_at_each_stage() {
                 .begin_apply(&apply(vec![next], false), &fixture.socket)
                 .await
                 .unwrap();
-            for _ in 0..stage {
+            for round in 0..stage {
                 for notification in transaction.candidate_readiness() {
                     transaction.note_ready(&notification);
                 }
-                assert!(transaction.prepare_next().await.unwrap());
+                assert_eq!(transaction.prepare_next().await.unwrap(), round == 0);
             }
             let owned: Vec<_> = transaction
                 .candidates
@@ -1150,7 +1459,7 @@ fn static_transition_rollback_preserves_incumbents_at_each_stage() {
 }
 
 #[test]
-fn mixed_transition_waits_for_reveal_on_every_static_output() {
+fn mixed_reveals_after_overlays() {
     block_on(async {
         let mut fixture = Fixture::new();
         fixture
@@ -1176,19 +1485,20 @@ fn mixed_transition_waits_for_reveal_on_every_static_output() {
         for notification in transaction.candidate_readiness() {
             transaction.note_ready(&notification);
         }
-        assert!(transaction.prepare_next().await.unwrap());
+        assert!(!transaction.prepare_next().await.unwrap());
         assert_eq!(
             transaction.candidates.iter().map(Worker::pid).collect::<Vec<_>>(),
             initial_pids
         );
-        assert!(!transaction.all_ready());
-        let notifications = transaction.candidate_readiness();
-        transaction.note_ready(&notifications[0]);
-        assert!(!transaction.all_ready());
-        transaction.note_ready(&notifications[1]);
         assert!(transaction.all_ready());
-        assert!(!transaction.prepare_next().await.unwrap());
         assert_eq!(fixture.manager.commit(transaction).await.unwrap().len(), 3);
+        for pid in &initial_pids[..2] {
+            assert!(!fixture.directory.path().join(format!("stdin-{pid}")).exists());
+        }
+        finish_overlays(&mut fixture.manager).await;
+        for pid in &initial_pids[..2] {
+            wait_log(fixture.directory.path(), "stdin", *pid, "\"reveal\":true");
+        }
     });
 }
 
@@ -1261,7 +1571,7 @@ fn video_transitions_preserve_all_requested_layers_without_hidden_preparation() 
 #[test]
 fn commit_rejects_each_unfinished_static_transition_stage() {
     block_on(async {
-        for stage in 0..3 {
+        for stage in 0..2 {
             let mut fixture = Fixture::new();
             let initial = fixture
                 .commit(&apply(
@@ -1354,6 +1664,7 @@ fn mirror_routes_output() {
             let target = paper_control::MirrorTarget {
                 output: "DP-1".into(),
                 socket: "/run/lock.sock".into(),
+                shm: false,
             };
             fixture.manager.mirror(&target).await.unwrap();
             let pid =
@@ -1373,12 +1684,42 @@ fn mirror_routes_output() {
                     .manager
                     .mirror(&paper_control::MirrorTarget {
                         output: "missing".into(),
-                        socket: target.socket
+                        socket: target.socket,
+                        shm: false,
                     })
                     .await
                     .is_err()
             );
         }
+    });
+}
+
+#[test]
+fn mirrorless_worker_refuses() {
+    block_on(async {
+        let mut fixture = Fixture::new();
+        let request = apply(vec![assignment("DP-1", Source::video("/wall/a.mp4"))], false);
+        let mut transaction = fixture.manager.begin_apply(&request, &fixture.socket).await.unwrap();
+        for mut readiness in transaction.candidate_readiness() {
+            readiness.mirror = false;
+            assert!(transaction.note_ready(&readiness));
+        }
+        let status = fixture.manager.commit(transaction).await.unwrap();
+        let mut target = paper_control::MirrorTarget {
+            output: "DP-1".into(),
+            socket: "/run/lock.sock".into(),
+            shm: false,
+        };
+        let error = fixture.manager.mirror(&target).await.unwrap_err();
+        assert!(error.to_string().contains("cannot mirror"), "{error}");
+        assert!(fixture.manager.mirrors.is_empty());
+        assert!(!fixture.directory.path().join(format!("stdin-{}", status[0].pid)).exists());
+        target.shm = true;
+        fixture.manager.mirror(&target).await.unwrap();
+        let sent = wait_log(fixture.directory.path(), "stdin", status[0].pid, "mirror");
+        assert!(sent.contains("\"shm\":true"));
+        target.socket.clear();
+        fixture.manager.mirror(&target).await.unwrap();
     });
 }
 
@@ -1392,6 +1733,7 @@ fn mirrors_follow_replacement() {
         let target = paper_control::MirrorTarget {
             output: "DP-1".into(),
             socket: socket.display().to_string(),
+            shm: true,
         };
         fixture.manager.mirror(&target).await.unwrap();
         let mut pause = fixture.manager.begin_pause(&fixture.socket).await.unwrap().unwrap();
@@ -1405,10 +1747,9 @@ fn mirrors_follow_replacement() {
         ready(&mut resume).await;
         let resumed = fixture.manager.commit_resume(resume).await.unwrap();
         assert_ne!(paused[0].pid, resumed[0].pid);
-        assert!(
-            wait_log(fixture.directory.path(), "stdin", resumed[0].pid, "mirror")
-                .contains(&target.socket)
-        );
+        let replayed = wait_log(fixture.directory.path(), "stdin", resumed[0].pid, "mirror");
+        assert!(replayed.contains(&target.socket));
+        assert!(replayed.contains("\"shm\":true"));
         let replaced = fixture
             .commit(&apply(vec![assignment("DP-1", Source::static_file("/wall/b.png"))], false))
             .await;
@@ -1431,8 +1772,11 @@ fn disable_removes_registration() {
     block_on(async {
         let mut fixture = Fixture::new();
         fixture.commit(&apply(vec![assignment("DP-1", Source::video("/wall/a.mp4"))], false)).await;
-        let mut target =
-            paper_control::MirrorTarget { output: "DP-1".into(), socket: "/run/lock.sock".into() };
+        let mut target = paper_control::MirrorTarget {
+            output: "DP-1".into(),
+            socket: "/run/lock.sock".into(),
+            shm: false,
+        };
         fixture.manager.mirror(&target).await.unwrap();
         assert_eq!(fixture.manager.mirrors.len(), 1);
         target.socket.clear();
@@ -1462,6 +1806,7 @@ fn span_mirror_survives_stop() {
                 .mirror(&paper_control::MirrorTarget {
                     output: output.into(),
                     socket: socket.display().to_string(),
+                    shm: false,
                 })
                 .await
                 .unwrap();
@@ -1493,3 +1838,393 @@ mod playback_tests;
 
 #[path = "surface_tests.rs"]
 mod surface_tests;
+
+#[test]
+fn unanswered_blank_stops() {
+    block_on(async {
+        let mut fixture = Fixture::new();
+        let Revealing { initial, steady, overlay } = revealing(&mut fixture).await;
+        let generation = fixture.manager.status()[0].generation;
+        fixture.manager.note_ready(&RendererReady { pid: steady, generation, mirror: true });
+        fixture.manager.settle().await;
+        wait_log(fixture.directory.path(), "stdin", initial.pid, "\"blank\":true");
+        assert!(alive(initial.pid) && alive(overlay));
+        tokio::time::sleep(paper_control::BLANK_BUDGET).await;
+        fixture.manager.settle().await;
+        assert!(!alive(initial.pid) && !alive(overlay));
+        assert_eq!(fixture.manager.status()[0].pid, steady);
+    });
+}
+
+fn shared_scene(fixture: &Fixture) -> (Source, ApplyRequest) {
+    let source = shared_source(fixture, "scene");
+    let mut request =
+        apply(["DP-1", "DP-3"].map(|output| assignment(output, source.clone())).to_vec(), true);
+    request.policy = Some(RendererPolicy { shared_outputs: Some(true), ..Default::default() });
+    (source, request)
+}
+
+fn caught_up(output: &str, source: &Source) -> Assignment {
+    let mut item = assignment(output, source.clone());
+    item.transition = Some(TransitionPolicy {
+        from: Some(format!("/cache/{output}.ppm")),
+        start_ms: Some(2040),
+        ..Default::default()
+    });
+    item
+}
+
+#[test]
+fn take_joins_renderer() {
+    block_on(async {
+        let mut fixture = Fixture::new();
+        let (source, mut request) = shared_scene(&fixture);
+        request.assignments = ["DP-1", "DP-3"].map(|output| caught_up(output, &source)).to_vec();
+        let status = fixture.commit(&request).await;
+        assert_eq!(status.len(), 2);
+        assert_eq!(status[0].pid, status[1].pid);
+        assert_eq!(fixture.manager.overlays.len(), 2);
+        let args = wait_log(fixture.directory.path(), "args", status[0].pid, "DP-1,DP-3");
+        assert!(args.contains("--start-ms\n2040"));
+        let env = wait_log(fixture.directory.path(), "env", status[0].pid, "PREPARE_HIDDEN");
+        assert!(env.contains("SKWD_PAPER_PREPARE_HIDDEN=1"));
+        fixture.manager.stop(&StopRequest::default()).await.unwrap();
+    });
+}
+
+#[test]
+fn change_keeps_neighbour() {
+    block_on(async {
+        let mut fixture = Fixture::new();
+        let (_, request) = shared_scene(&fixture);
+        let shared = fixture.commit(&request).await[0].pid;
+        let still = assignment("DP-3", Source::static_file("/wall/two.png"));
+        let status = fixture.commit(&apply(vec![still], false)).await;
+        let kept = status.iter().find(|worker| worker.assignment.outputs == ["DP-1"]).unwrap();
+        assert_eq!(kept.pid, shared);
+        let commands =
+            wait_log(fixture.directory.path(), "stdin", shared, "\"outputs\":[\"DP-1\"]");
+        assert!(!commands.contains("\"pause\":true"));
+        assert_eq!(fixture.manager.workers.len(), 2);
+        fixture.manager.stop(&StopRequest::default()).await.unwrap();
+    });
+}
+
+#[test]
+fn take_trims_after_reveal() {
+    block_on(async {
+        let mut fixture = Fixture::new();
+        let (_, request) = shared_scene(&fixture);
+        let shared = fixture.commit(&request).await[0].pid;
+        let mut still = assignment("DP-3", Source::static_file("/wall/two.png"));
+        still.transition = Some(TransitionPolicy::default());
+        let status = fixture.commit(&apply(vec![still], false)).await;
+        let kept = status.iter().find(|worker| worker.pid == shared).unwrap();
+        assert_eq!(kept.assignment.outputs, ["DP-1"]);
+        let commands =
+            std::fs::read_to_string(fixture.directory.path().join(format!("stdin-{shared}")))
+                .unwrap_or_default();
+        assert!(!commands.contains("\"outputs\":[\"DP-1\"]"));
+        assert!(!commands.contains("\"pause\":true"));
+        let steady = status.iter().find(|worker| worker.pid != shared).unwrap();
+        finish_overlays(&mut fixture.manager).await;
+        wait_log(fixture.directory.path(), "stdin", steady.pid, "\"reveal\":true");
+        let revealed =
+            RendererReady { pid: steady.pid, generation: steady.generation, mirror: true };
+        fixture.manager.note_ready(&revealed);
+        fixture.manager.settle().await;
+        wait_log(fixture.directory.path(), "stdin", shared, "\"outputs\":[\"DP-1\"]");
+        assert!(alive(shared));
+        fixture.manager.stop(&StopRequest::default()).await.unwrap();
+    });
+}
+
+#[test]
+fn failed_reveal_rewidens() {
+    block_on(async {
+        let mut fixture = Fixture::new();
+        let (_, request) = shared_scene(&fixture);
+        let shared = fixture.commit(&request).await[0].pid;
+        let mut still = assignment("DP-3", Source::static_file("/wall/two.png"));
+        still.transition = Some(TransitionPolicy::default());
+        let status = fixture.commit(&apply(vec![still], false)).await;
+        let steady = status.iter().find(|worker| worker.pid != shared).unwrap().pid;
+        finish_overlays(&mut fixture.manager).await;
+        wait_log(fixture.directory.path(), "stdin", steady, "\"reveal\":true");
+        let kill = std::process::Command::new("kill").args(["-KILL", &steady.to_string()]).status();
+        assert!(kill.unwrap().success());
+        while fixture.manager.workers.iter_mut().all(|worker| worker.exited().unwrap().is_none()) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        fixture.manager.refresh().unwrap();
+        fixture.manager.settle().await;
+        let status = fixture.manager.status();
+        assert!(status.iter().all(|worker| worker.pid == shared));
+        assert_eq!(
+            status.iter().map(|worker| worker.assignment.outputs[0].as_str()).collect::<Vec<_>>(),
+            ["DP-1", "DP-3"]
+        );
+        fixture.manager.stop(&StopRequest::default()).await.unwrap();
+    });
+}
+
+async fn crash(fixture: &mut Fixture, pid: u32) {
+    let kill = std::process::Command::new("kill").args(["-KILL", &pid.to_string()]).status();
+    assert!(kill.unwrap().success());
+    while alive(pid)
+        && fixture.manager.workers.iter_mut().all(|worker| worker.exited().unwrap().is_none())
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    fixture.manager.refresh().unwrap();
+}
+
+fn drawn(fixture: &Fixture) -> Vec<String> {
+    let mut outputs: Vec<String> = fixture
+        .manager
+        .status()
+        .into_iter()
+        .filter(|worker| alive(worker.pid))
+        .flat_map(|worker| worker.assignment.outputs)
+        .collect();
+    outputs.sort();
+    outputs
+}
+
+#[test]
+fn held_crash_restores() {
+    block_on(async {
+        let mut fixture = Fixture::new();
+        let (source, mut request) = shared_scene(&fixture);
+        let still = assignment("DP-3", Source::static_file("/wall/two.png"));
+        request.assignments = vec![assignment("DP-1", source.clone()), still];
+        let before: Vec<u32> =
+            fixture.commit(&request).await.iter().map(|worker| worker.pid).collect();
+        request.assignments = ["DP-1", "DP-3"].map(|output| caught_up(output, &source)).to_vec();
+        let held = fixture.commit(&request).await[0].pid;
+        crash(&mut fixture, held).await;
+        finish_overlays(&mut fixture.manager).await;
+        fixture.manager.settle().await;
+        assert_eq!(drawn(&fixture), ["DP-1", "DP-3"]);
+        assert!(fixture.manager.status().iter().all(|worker| before.contains(&worker.pid)));
+        fixture.manager.stop(&StopRequest::default()).await.unwrap();
+    });
+}
+
+#[test]
+fn trimmed_crash_rewidens() {
+    block_on(async {
+        let mut fixture = Fixture::new();
+        let (_, request) = shared_scene(&fixture);
+        let shared = fixture.commit(&request).await[0].pid;
+        let mut still = assignment("DP-3", Source::static_file("/wall/two.png"));
+        still.transition = Some(TransitionPolicy::default());
+        let status = fixture.commit(&apply(vec![still], false)).await;
+        let steady = status.iter().find(|worker| worker.pid != shared).unwrap().pid;
+        crash(&mut fixture, shared).await;
+        finish_overlays(&mut fixture.manager).await;
+        wait_log(fixture.directory.path(), "stdin", steady, "\"reveal\":true");
+        crash(&mut fixture, steady).await;
+        fixture.manager.settle().await;
+        assert_eq!(drawn(&fixture), ["DP-1", "DP-3"]);
+        fixture.manager.stop(&StopRequest::default()).await.unwrap();
+    });
+}
+
+#[test]
+fn trimmed_crash_narrows() {
+    block_on(async {
+        let mut fixture = Fixture::new();
+        let (_, request) = shared_scene(&fixture);
+        let shared = fixture.commit(&request).await[0].pid;
+        let mut still = assignment("DP-3", Source::static_file("/wall/two.png"));
+        still.transition = Some(TransitionPolicy::default());
+        let status = fixture.commit(&apply(vec![still], false)).await;
+        let steady = status.iter().find(|worker| worker.pid != shared).unwrap();
+        crash(&mut fixture, shared).await;
+        let respawned =
+            fixture.manager.status().iter().find(|worker| worker.pid != steady.pid).unwrap().pid;
+        wait_log(fixture.directory.path(), "args", respawned, "DP-1,DP-3");
+        finish_overlays(&mut fixture.manager).await;
+        wait_log(fixture.directory.path(), "stdin", steady.pid, "\"reveal\":true");
+        fixture.manager.note_ready(&RendererReady {
+            pid: steady.pid,
+            generation: steady.generation,
+            mirror: true,
+        });
+        fixture.manager.settle().await;
+        wait_log(fixture.directory.path(), "stdin", respawned, "\"outputs\":[\"DP-1\"]");
+        assert_eq!(drawn(&fixture), ["DP-1", "DP-3"]);
+        fixture.manager.stop(&StopRequest::default()).await.unwrap();
+    });
+}
+
+#[test]
+fn crashed_worker_respawns() {
+    block_on(async {
+        let mut fixture = Fixture::new();
+        let (_, request) = shared_scene(&fixture);
+        let mut pid = fixture.commit(&request).await[0].pid;
+        for _ in 0..3 {
+            let kill =
+                std::process::Command::new("kill").args(["-KILL", &pid.to_string()]).status();
+            assert!(kill.unwrap().success());
+            while fixture
+                .manager
+                .workers
+                .iter_mut()
+                .all(|worker| worker.exited().unwrap().is_none())
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            fixture.manager.refresh().unwrap();
+            let status = fixture.manager.status();
+            assert_eq!(status.len(), 2);
+            assert!(status.iter().all(|worker| worker.pid == status[0].pid && worker.pid != pid));
+            pid = status[0].pid;
+            wait_log(fixture.directory.path(), "args", pid, "DP-1,DP-3");
+        }
+        let kill = std::process::Command::new("kill").args(["-KILL", &pid.to_string()]).status();
+        assert!(kill.unwrap().success());
+        while fixture.manager.workers.iter_mut().all(|worker| worker.exited().unwrap().is_none()) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        fixture.manager.refresh().unwrap();
+        assert!(fixture.manager.status().is_empty());
+    });
+}
+
+async fn transition_to(fixture: &mut Fixture, path: &str) -> Vec<WorkerStatus> {
+    let mut next = assignment("DP-1", Source::static_file(path));
+    next.transition = Some(TransitionPolicy::default());
+    fixture.commit(&apply(vec![next], false)).await
+}
+
+#[test]
+fn replaced_overlays_bounded() {
+    block_on(async {
+        let mut fixture = Fixture::new();
+        fixture
+            .commit(&apply(vec![assignment("DP-1", Source::static_file("/wall/one.png"))], false))
+            .await;
+        let mut overlays = Vec::new();
+        for path in ["/wall/two.png", "/wall/three.png", "/wall/four.png"] {
+            transition_to(&mut fixture, path).await;
+            overlays.push(fixture.manager.overlays[0].pid());
+        }
+        wait_log(fixture.directory.path(), "stdin", overlays[0], "\"blank\":true");
+        fixture.manager.note_ready(&RendererReady {
+            pid: overlays[0],
+            generation: 1,
+            mirror: true,
+        });
+        fixture.manager.settle().await;
+        assert!(!alive(overlays[0]));
+        assert!(alive(overlays[1]) && alive(overlays[2]));
+    });
+}
+
+#[test]
+fn replaced_overlay_lingers() {
+    block_on(async {
+        let mut fixture = Fixture::new();
+        fixture
+            .commit(&apply(vec![assignment("DP-1", Source::static_file("/wall/one.png"))], false))
+            .await;
+        transition_to(&mut fixture, "/wall/two.png").await;
+        let overlay = fixture.manager.overlays[0].pid();
+        let status = transition_to(&mut fixture, "/wall/three.png").await;
+        assert!(alive(overlay));
+        wait_log(fixture.directory.path(), "stdin", overlay, "\"pause\":true");
+        finish_overlays(&mut fixture.manager).await;
+        fixture.manager.note_ready(&RendererReady {
+            pid: status[0].pid,
+            generation: status[0].generation,
+            mirror: true,
+        });
+        fixture.manager.settle().await;
+        wait_log(fixture.directory.path(), "stdin", overlay, "\"blank\":true");
+        fixture.manager.stop(&StopRequest::default()).await.unwrap();
+        assert!(!alive(overlay));
+    });
+}
+
+#[test]
+fn timed_transitions_wait() {
+    block_on(async {
+        let mut fixture = Fixture::new();
+        fixture
+            .commit(&apply(
+                vec![
+                    assignment("DP-1", Source::static_file("/wall/one.png")),
+                    assignment("DP-2", Source::static_file("/wall/one.png")),
+                ],
+                false,
+            ))
+            .await;
+        let at_ms = paper_control::monotonic_ms() + 4_000;
+        let next = [
+            assignment("DP-1", Source::video("/wall/two.mp4")),
+            assignment("DP-2", Source::static_file("/wall/two.png")),
+        ]
+        .map(|mut next| {
+            next.transition =
+                Some(TransitionPolicy { not_before_ms: Some(at_ms), ..Default::default() });
+            next
+        });
+        let mut transaction =
+            fixture.manager.begin_apply(&apply(next.into(), false), &fixture.socket).await.unwrap();
+        ready(&mut transaction).await;
+        let start = format!("--transition-not-before-ms\n{at_ms}");
+        let playing = transaction.candidates.iter().find(|worker| worker.dynamic()).unwrap().pid();
+        let overlay = transaction.overlays[0].pid();
+        for pid in [playing, overlay] {
+            let args = wait_log(fixture.directory.path(), "args", pid, &start);
+            assert!(args.contains("--transition-hold"), "{args}");
+        }
+        fixture.manager.commit(transaction).await.unwrap();
+        for pid in [playing, overlay] {
+            wait_log(fixture.directory.path(), "stdin", pid, "\"pause\":false");
+        }
+        let deadline = fixture.manager.reveal_deadline().unwrap();
+        let left = deadline.saturating_duration_since(Instant::now());
+        assert!(left > paper_control::STILL_DECODE_BUDGET + Duration::from_secs(4), "{left:?}");
+    });
+}
+
+#[test]
+fn noticed_start_leads() {
+    const NOTICE_MS: u64 = 2_000;
+    block_on(async {
+        let mut fixture = Fixture::new();
+        let shown =
+            ["DP-1", "DP-2"].map(|output| assignment(output, Source::static_file("/wall/one.png")));
+        fixture.commit(&apply(shown.into(), false)).await;
+        let late = paper_control::monotonic_ms();
+        let next = [
+            assignment("DP-1", Source::video("/wall/two.mp4")),
+            assignment("DP-2", Source::static_file("/wall/two.png")),
+        ]
+        .map(|mut next| {
+            next.transition = Some(TransitionPolicy {
+                not_before_ms: Some(late),
+                notice_ms: Some(NOTICE_MS),
+                ..Default::default()
+            });
+            next
+        });
+        let mut transaction =
+            fixture.manager.begin_apply(&apply(next.into(), false), &fixture.socket).await.unwrap();
+        ready(&mut transaction).await;
+        let loaded = paper_control::monotonic_ms();
+        let start = transaction.settle_start().unwrap();
+        assert!(start >= loaded + NOTICE_MS, "{start} after {loaded}");
+        let playing = transaction.candidates.iter().find(|worker| worker.dynamic()).unwrap().pid();
+        let overlay = transaction.overlays[0].pid();
+        fixture.manager.commit(transaction).await.unwrap();
+        let release = format!("\"pause\":false,\"not_before_ms\":{start}");
+        for pid in [playing, overlay] {
+            wait_log(fixture.directory.path(), "stdin", pid, &release);
+        }
+    });
+}

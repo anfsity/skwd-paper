@@ -14,7 +14,8 @@ const PS_INPUT_BEGIN: &str = "};\nstruct PS_INPUT {\n    vec4 position;\n";
 const EMITTER_BEGIN: &str =
     "};\nVS_OUTPUT IN[1];\nvoid skwd_emit(PS_INPUT value) {\n    gl_Position = value.position;\n";
 const EMITTER_END: &str = "    EmitVertex();\n}\n";
-const GEOMETRY_MAIN: &str = "void main() {";
+const ENTRY_TYPE: &str = "void";
+const ENTRY_TOKENS: [&str; 4] = ["main", "(", ")", "{"];
 const INPUT_BEGIN: &str = "void main() {\n    IN[0].position = gl_in[0].gl_Position;\n";
 const SOURCE_POSITION_MEMBER: &str = ".gl_Position";
 const OUTPUT_POSITION_MEMBER: &str = ".position";
@@ -230,9 +231,21 @@ pub fn translate_geometry(
             body = body.replace(wide, narrow);
         }
     }
-    let body = loop_scopes(&explicit_products(&body, &output)).replacen(GEOMETRY_MAIN, &init, 1);
-    if !body.contains(&init) {
-        return Err(anyhow!("geometry entry missing"));
-    }
+    let mut body = loop_scopes(&explicit_products(&body, &output));
+    let entry = entry(&body).ok_or_else(|| anyhow!("geometry entry missing"))?;
+    body.replace_range(entry, &init);
     Ok(translate(&(header + &body), Stage::Geometry, combos))
+}
+
+fn entry(body: &str) -> Option<std::ops::Range<usize>> {
+    body.match_indices(ENTRY_TYPE).find_map(|(start, word)| {
+        let mut rest = &body[start + word.len()..];
+        if !rest.starts_with(char::is_whitespace) {
+            return None;
+        }
+        for token in ENTRY_TOKENS {
+            rest = rest.trim_start().strip_prefix(token)?;
+        }
+        Some(start..body.len() - rest.len())
+    })
 }

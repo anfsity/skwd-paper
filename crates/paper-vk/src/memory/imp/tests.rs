@@ -25,3 +25,17 @@ Anonymous:             4 kB\n\
 Anonymous:             0 kB\n";
     assert!(clean_nvidia_compiler_mappings(smaps).is_empty());
 }
+
+#[test]
+fn every_compiler_library() {
+    let smaps = "\
+7f100000-7f200000 r-xp 0 00:01 42 /usr/lib/libnvidia-rtcore.so.610\n\
+Anonymous:             0 kB\n\
+7f200000-7f300000 r-xp 0 00:01 43 /usr/lib/libnvidia-glvkspirv.so.610\n\
+Private_Dirty:         0 kB\n\
+7f300000-7f400000 r--p 0 00:01 43 /usr/lib/libnvidia-glvkspirv.so.610\n\
+Private_Dirty:         8 kB\n";
+    let lens: Vec<usize> =
+        clean_nvidia_compiler_mappings(smaps).into_iter().map(|(_, len)| len).collect();
+    assert_eq!(lens, [0x10_0000, 0x10_0000]);
+}

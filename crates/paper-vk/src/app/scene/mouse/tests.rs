@@ -12,6 +12,7 @@ fn mouse() -> SceneMouse {
         shake_offset: [0.0; 2],
         layers: Vec::new(),
         position: [0.5; 2],
+        screen: [0.5; 2],
         inside: true,
         previous: [0.5; 2],
         buttons: [false; 3],
@@ -23,6 +24,7 @@ fn mouse() -> SceneMouse {
         canvas: [1920.0, 1080.0],
         fov: 50.0,
         shadows: Vec::new(),
+        placement: paper_scene::settings::Placement::default(),
     }
 }
 
@@ -233,6 +235,7 @@ fn pointer_shader_survives_baking_and_receives_position_and_button() {
             values: Default::default(),
             target: None,
             binds: Vec::new(),
+            writes_alpha: false,
         }],
     }];
     let sd = crate::shared::test_device();
@@ -524,4 +527,20 @@ fn shake_ignores_pointer() {
     };
     assert_eq!(mouse(r#""camerashake":true"#), (true, false));
     assert_eq!(mouse(r#""cameraparallax":true,"cameraparallaxamount":1"#), (true, true));
+}
+
+#[test]
+fn pointer_follows_placement() {
+    let mut mouse = mouse();
+    mouse.placement.flip = true;
+    mouse.update(1, [0.25, 0.5], [true, false, false], (1920, 1080), paper_geom::FillMode::Fill);
+    assert_eq!(mouse.position, [0.75, 0.5]);
+    mouse.placement = paper_scene::settings::Placement {
+        alignment: paper_control::we_builtin::Alignment::Center,
+        ..paper_scene::settings::Placement::default()
+    };
+    mouse.update(2, [0.5, 0.5], [false; 3], (960, 540), paper_geom::FillMode::Fill);
+    assert_eq!(mouse.position, [0.5, 0.5]);
+    mouse.update(3, [0.0, 0.0], [false; 3], (960, 540), paper_geom::FillMode::Fill);
+    assert_eq!(mouse.position, [0.25, 0.25]);
 }

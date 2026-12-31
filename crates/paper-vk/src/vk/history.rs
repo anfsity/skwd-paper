@@ -2,7 +2,15 @@ use super::{Renderer, SceneTarget, images};
 use anyhow::{Result, ensure};
 use ash::vk;
 
-const MIN_MIP_EXTENT: u32 = 16;
+const SKIPPED_MIPS: u32 = 2;
+
+#[derive(Clone, Copy)]
+pub struct HistoryBinding {
+    pub view: vk::ImageView,
+    pub sampler: vk::Sampler,
+    pub extent: vk::Extent2D,
+    pub levels: u32,
+}
 
 #[cfg(test)]
 mod tests;
@@ -22,20 +30,22 @@ pub struct SceneHistory {
 }
 
 impl SceneHistory {
-    pub const MIP_INFO: f32 = 1.0;
-
     pub fn level_count(extent: vk::Extent2D) -> u32 {
-        let mut minor = extent.width.min(extent.height);
-        let mut levels = 1;
-        while minor > MIN_MIP_EXTENT {
-            minor /= 2;
-            levels += 1;
-        }
-        levels
+        let half_pot = |size: u32| size.next_power_of_two().ilog2().saturating_sub(1);
+        half_pot(extent.width).min(half_pot(extent.height)).saturating_sub(SKIPPED_MIPS).max(1)
     }
 
     pub fn sample(&self) -> (vk::ImageView, vk::Sampler, vk::Extent2D) {
         (self.storage().view, self.sampler, self.extent)
+    }
+
+    pub fn binding(&self) -> HistoryBinding {
+        HistoryBinding {
+            view: self.storage().view,
+            sampler: self.sampler,
+            extent: self.extent,
+            levels: self.levels,
+        }
     }
 
     pub fn allocation_bytes(&self) -> u64 {
@@ -125,7 +135,7 @@ impl Renderer {
                 &[images::color_range(0, 1)],
             );
         }
-        self.record_mips(history.storage().image, history.extent, history.levels);
+        self.record_mips(self.cmd, history.storage().image, history.extent, history.levels);
         self.submit_scene_batch()
     }
 
@@ -203,7 +213,7 @@ impl Renderer {
                     .subresource_range(images::color_range(0, 1))],
             );
         }
-        self.record_mips(history.storage().image, history.extent, history.levels);
+        self.record_mips(self.cmd, history.storage().image, history.extent, history.levels);
         Ok(())
     }
 }

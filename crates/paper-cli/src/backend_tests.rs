@@ -1,13 +1,7 @@
 use super::*;
+use paper_runtime::testing::write_executable as executable;
 use std::fs;
 use std::os::fd::AsRawFd;
-
-fn executable(path: &Path, body: &str) {
-    fs::write(path, body).unwrap();
-    let mut permissions = fs::metadata(path).unwrap().permissions();
-    permissions.set_mode(0o755);
-    fs::set_permissions(path, permissions).unwrap();
-}
 
 const TEST_DRAWING_ENV: &str = "SKWD_PAPER_TEST_DRAWING";
 
@@ -249,10 +243,16 @@ fn plasma_transition_is_a_one_shot_paper_prelude() {
     assignment.transition = Some(paper_control::TransitionPolicy {
         drawing_source: None,
         drawing: None,
+        analysis: None,
         fps: None,
         from: Some("/wall/a.png".into()),
         effect: Some("inkwell-drop".into()),
         duration_ms: Some(700),
+        start_ms: None,
+        colours: Some(paper_control::transitions::TransitionColours(
+            [("ink-splash".to_owned(), vec![[1, 2, 3]])].into(),
+        )),
+        ..Default::default()
     });
     let transition =
         super::plasma_transition_command(&backends, &assignment, "1920x1080", 60).unwrap().unwrap();
@@ -263,6 +263,9 @@ fn plasma_transition_is_a_one_shot_paper_prelude() {
     assert!(arguments.windows(2).any(|pair| pair == ["--shader", "inkwell-drop"]));
     assert!(arguments.contains(&"--preview-once".to_string()));
     assert!(arguments.contains(&"--stream-no-header".to_string()));
+    let env: std::collections::BTreeMap<_, _> = transition.get_envs().collect();
+    let colours = env[std::ffi::OsStr::new(paper_control::transitions::TRANSITION_COLOURS_ENV)];
+    assert_eq!(colours, Some(std::ffi::OsStr::new(r#"{"ink-splash":[[1,2,3]]}"#)));
 
     let steady =
         super::plasma_command(&backends, &assignment, &[stream(3, "1920x1080", 60, false)], false)
@@ -270,6 +273,333 @@ fn plasma_transition_is_a_one_shot_paper_prelude() {
     let (_, arguments) = command_parts(&steady);
     assert!(arguments.contains(&"--stream-no-header".to_string()));
     assert!(!arguments.contains(&"--transition-from".to_string()));
+}
+
+#[test]
+fn prelude_carries_analysis() {
+    let temp = tempfile::tempdir().unwrap();
+    let vk = temp.path().join("skwd-wall-vk");
+    executable(&vk, "#!/bin/sh\nexit 0\n");
+    let backends = BackendPaths::from_executables(vk.clone(), vk);
+    let mut assignment = Assignment::new(vec!["DP-1".into()], Source::static_file("/wall/b.png"));
+    let analysis = paper_control::TransitionAnalysis {
+        from: Some("/a/analysis.json".into()),
+        to: "/b/analysis.json".into(),
+        from_source: None,
+        to_source: None,
+    };
+    assignment.transition = Some(paper_control::TransitionPolicy {
+        from: Some("/wall/a.png".into()),
+        analysis: Some(analysis),
+        ..Default::default()
+    });
+    let prelude =
+        plasma_transition_command(&backends, &assignment, "1920x1080", 60).unwrap().unwrap();
+    let env: std::collections::BTreeMap<_, _> = prelude.get_envs().collect();
+    assert_eq!(
+        env[std::ffi::OsStr::new(paper_control::ANALYSIS_ENV)],
+        Some(std::ffi::OsStr::new(r#"{"from":"/a/analysis.json","to":"/b/analysis.json"}"#))
+    );
+}
+
+#[test]
+fn prelude_carries_titles() {
+    let temp = tempfile::tempdir().unwrap();
+    let vk = temp.path().join("skwd-wall-vk");
+    executable(&vk, "#!/bin/sh\nexit 0\n");
+    let backends = BackendPaths::from_executables(vk.clone(), vk);
+    let mut assignment = plasma_take(Source::video("/wall/b.mp4"));
+    let mut wire = serde_json::to_value(assignment.transition.take()).unwrap();
+    wire["titles"] = serde_json::json!({"to": format!("Midnight\train {}", "x".repeat(4096))});
+    assignment.transition = serde_json::from_value(wire).unwrap();
+    let prelude =
+        plasma_transition_command(&backends, &assignment, "1920x1080", 60).unwrap().unwrap();
+    let env: std::collections::BTreeMap<_, _> = prelude.get_envs().collect();
+    let sent: serde_json::Value = serde_json::from_str(
+        env[std::ffi::OsStr::new(paper_control::ANALYSIS_ENV)].unwrap().to_str().unwrap(),
+    )
+    .unwrap();
+    let expected = format!("Midnightrain {}", "x".repeat(99));
+    assert_eq!(sent["titles"], serde_json::json!({"to": expected}));
+}
+
+#[test]
+fn prelude_names_media() {
+    let temp = tempfile::tempdir().unwrap();
+    let vk = temp.path().join("skwd-wall-vk");
+    executable(&vk, "#!/bin/sh\nexit 0\n");
+    let backends = BackendPaths::from_executables(vk.clone(), vk);
+    let scene = temp.path().join("scene");
+    fs::create_dir(&scene).unwrap();
+    fs::write(scene.join("project.json"), r#"{"type":"scene","file":"scene.pkg"}"#).unwrap();
+    fs::write(scene.join("scene.pkg"), b"scene").unwrap();
+    let scene = scene.to_str().unwrap();
+    let unreadable = temp.path().join("unreadable");
+    fs::create_dir(&unreadable).unwrap();
+    let unreadable = unreadable.to_str().unwrap();
+    for (from, source, outgoing, incoming) in [
+        (unreadable, Source::static_file("/wall/b.png"), None, None),
+        ("/cache/frozen.ppm", Source::video("/wall/b.mp4"), None, Some("/wall/b.mp4")),
+        ("/wall/a.mp4", Source::wallpaper_engine(scene), Some("/wall/a.mp4"), Some(scene)),
+        (scene, Source::static_file("/wall/b.png"), Some(scene), None),
+    ] {
+        let mut assignment = plasma_take(source);
+        assignment.transition.as_mut().unwrap().from = Some(from.into());
+        let prelude =
+            plasma_transition_command(&backends, &assignment, "1920x1080", 60).unwrap().unwrap();
+        let (_, arguments) = command_parts(&prelude);
+        for (flag, media) in
+            [("--transition-from-media", outgoing), ("--transition-to-media", incoming)]
+        {
+            let sent = arguments.windows(2).find(|pair| pair[0] == flag).map(|pair| &*pair[1]);
+            assert_eq!(sent, media, "{from} {flag}");
+        }
+    }
+}
+
+#[test]
+fn previews_keep_their_size() {
+    let temp = tempfile::tempdir().unwrap();
+    let vk = temp.path().join("skwd-wall-vk");
+    executable(&vk, "#!/bin/sh\nexit 0\n");
+    let backends = BackendPaths::from_executables(vk.clone(), vk);
+    let scene = temp.path().join("scene");
+    fs::create_dir(&scene).unwrap();
+    fs::write(scene.join("project.json"), r#"{"type":"scene","file":"scene.pkg"}"#).unwrap();
+    fs::write(scene.join("scene.pkg"), b"scene").unwrap();
+    fs::write(scene.join("preview.jpg"), b"preview").unwrap();
+    let scene = scene.to_str().unwrap();
+    let mut leaving = plasma_take(Source::static_file("/wall/b.png"));
+    let mut arriving = plasma_take(Source::wallpaper_engine(scene));
+    let transition = leaving.transition.as_mut().unwrap();
+    transition.from = Some(scene.into());
+    transition.analysis = None;
+    transition.drawing = Some(paper_control::DrawingTransition {
+        artifact: "/cache/b/manifest.json".into(),
+        colours: paper_control::DrawingColours::default(),
+        ink: paper_control::DrawingInk::Plain,
+    });
+    let analysis = arriving.transition.as_mut().unwrap().analysis.as_mut().unwrap();
+    analysis.to_source = None;
+    for assignment in [leaving, arriving] {
+        let prelude =
+            plasma_transition_command(&backends, &assignment, "1920x1080", 60).unwrap().unwrap();
+        let (_, arguments) = command_parts(&prelude);
+        let sized = arguments.iter().find(|flag| flag.ends_with("-media"));
+        assert_eq!(sized, None, "{arguments:?}");
+    }
+}
+
+fn prepared_item(directory: &Path, name: &str) -> PathBuf {
+    let reference = directory.join(format!("{name}.webp"));
+    fs::write(&reference, name).unwrap();
+    let metadata = fs::metadata(&reference).unwrap();
+    let modified = metadata.modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap();
+    let manifest = serde_json::json!({
+        "version": paper_control::ANALYSIS_VERSION,
+        "source": {
+            "path": reference, "size": metadata.len(), "mtime_ns": modified.as_nanos(),
+            "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        },
+    });
+    let artifact = directory.join(format!("{name}.json"));
+    fs::write(&artifact, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    artifact
+}
+
+#[test]
+fn prepared_scenes_show_references() {
+    let temp = tempfile::tempdir().unwrap();
+    let vk = temp.path().join("skwd-wall-vk");
+    executable(&vk, "#!/bin/sh\nexit 0\n");
+    let backends = BackendPaths::from_executables(vk.clone(), vk);
+    let scene = temp.path().join("scene");
+    fs::create_dir(&scene).unwrap();
+    fs::write(scene.join("project.json"), r#"{"type":"scene","file":"scene.pkg"}"#).unwrap();
+    fs::write(scene.join("scene.pkg"), b"scene").unwrap();
+    fs::write(scene.join("preview.jpg"), b"preview").unwrap();
+    let (scene, preview) = (scene.to_str().unwrap(), scene.join("preview.jpg"));
+    let (preview, prepared) = (preview.to_str().unwrap(), prepared_item(temp.path(), "reference"));
+    let reference = temp.path().join("reference.webp");
+    let reference = reference.to_str().unwrap();
+    let stale = prepared_item(temp.path(), "stale");
+    fs::write(temp.path().join("stale.webp"), b"changed").unwrap();
+    let ordinary = |source: Source, from: &str, references: paper_control::TransitionReferences| {
+        let mut assignment = Assignment::new(vec!["DP-1".into()], source);
+        assignment.transition = Some(paper_control::TransitionPolicy {
+            from: Some(from.into()),
+            references,
+            ..Default::default()
+        });
+        assignment
+    };
+    let refer = |side: &Path| Some(side.to_path_buf());
+    let leaving = |from| paper_control::TransitionReferences {
+        from,
+        ..paper_control::TransitionReferences::default()
+    };
+    let arriving = |to| paper_control::TransitionReferences {
+        to,
+        ..paper_control::TransitionReferences::default()
+    };
+    let leaves = |references| ordinary(Source::static_file("/wall/b.png"), scene, references);
+    let arrives = |references| ordinary(Source::wallpaper_engine(scene), "/wall/a.png", references);
+    for (assignment, from, to, media) in [
+        (
+            leaves(leaving(refer(&prepared))),
+            reference,
+            "/wall/b.png",
+            ("--transition-from-media", Some(scene)),
+        ),
+        (
+            arrives(arriving(refer(&prepared))),
+            "/wall/a.png",
+            reference,
+            ("--transition-to-media", Some(scene)),
+        ),
+        (leaves(leaving(None)), preview, "/wall/b.png", ("--transition-from-media", None)),
+        (arrives(arriving(refer(&stale))), "/wall/a.png", preview, ("--transition-to-media", None)),
+    ] {
+        let prelude =
+            plasma_transition_command(&backends, &assignment, "1920x1080", 60).unwrap().unwrap();
+        let (_, arguments) = command_parts(&prelude);
+        let sent = |flag: &str| {
+            arguments.windows(2).find(|pair| pair[0] == flag).map(|pair| pair[1].clone())
+        };
+        assert_eq!(sent("--transition-from").as_deref(), Some(from), "{arguments:?}");
+        assert_eq!(sent("--preview-stream").as_deref(), Some(to), "{arguments:?}");
+        assert_eq!(sent(media.0).as_deref(), media.1, "{arguments:?}");
+    }
+}
+
+#[test]
+fn prelude_sends_scene_looks() {
+    let temp = tempfile::tempdir().unwrap();
+    let vk = temp.path().join("skwd-wall-vk");
+    executable(&vk, "#!/bin/sh\nexit 0\n");
+    let backends = BackendPaths::from_executables(vk.clone(), vk);
+    let scene = temp.path().join("scene");
+    fs::create_dir(&scene).unwrap();
+    fs::write(scene.join("project.json"), r#"{"type":"scene","file":"scene.pkg"}"#).unwrap();
+    fs::write(scene.join("scene.pkg"), b"scene").unwrap();
+    fs::write(scene.join("preview.jpg"), b"preview").unwrap();
+    let frame = temp.path().join("frame.png");
+    fs::write(&frame, b"frame").unwrap();
+    let preview = scene.join("preview.jpg");
+    let scene = scene.to_str().unwrap();
+    let flipped = serde_json::json!({"alignmentfliph": true}).as_object().unwrap().clone();
+    let leaving =
+        paper_control::transitions::SceneLook { scene: scene.into(), properties: flipped.clone() };
+    let looks = |source: Source, from: &Path, from_look| {
+        let mut assignment = Assignment::new(vec!["DP-1".into()], source);
+        assignment.transition = Some(paper_control::TransitionPolicy {
+            from: Some(from.to_str().unwrap().into()),
+            references: paper_control::TransitionReferences {
+                from_look,
+                ..paper_control::TransitionReferences::default()
+            },
+            ..Default::default()
+        });
+        let prelude =
+            plasma_transition_command(&backends, &assignment, "1920x1080", 60).unwrap().unwrap();
+        let (_, arguments) = command_parts(&prelude);
+        arguments
+            .windows(2)
+            .find(|pair| pair[0] == paper_control::transitions::LOOKS_ARG)
+            .map(|pair| serde_json::from_str::<serde_json::Value>(&pair[1]).unwrap())
+    };
+    let arriving = Source::wallpaper_engine(scene).with_properties(flipped.clone());
+    let wire = serde_json::json!({"scene": scene, "properties": {"alignmentfliph": true}});
+    assert_eq!(looks(arriving, &frame, None), Some(serde_json::json!({"to": wire})));
+    let still = || Source::static_file("/wall/b.png");
+    assert_eq!(
+        looks(still(), &preview, Some(leaving.clone())),
+        Some(serde_json::json!({"from": wire}))
+    );
+    assert_eq!(looks(still(), &frame, Some(leaving)), None, "live frame skipped");
+    assert_eq!(looks(Source::wallpaper_engine(scene), &frame, None), None);
+}
+
+#[test]
+fn prelude_reveal_clock() {
+    use paper_control::transitions::{
+        CEL_LAYERS, COLOURING_BOOK, DEFAULT_EFFECT, HANDOFF_EFFECT_ENV, PHOTO_CUTOUT, POP_OUT,
+        PUNCH_IN, TAKES, TAPE, VECTOR_PATH,
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let vk = temp.path().join("vk");
+    executable(&vk, "#!/bin/sh\nexit 0\n");
+    let backends = BackendPaths::from_executables(vk.clone(), vk);
+    let mut assignment = plasma_take(Source::video("/b.mp4"));
+    for shader in TAKES.iter().map(|take| take.id).chain([DEFAULT_EFFECT, PHOTO_CUTOUT, "random"]) {
+        let take = assignment.transition.as_mut().unwrap();
+        take.effect = Some(shader.into());
+        if !paper_control::transitions::needs_analysis(shader) {
+            take.analysis = None;
+        }
+        let cmd =
+            plasma_transition_command(&backends, &assignment, "1920x1080", 60).unwrap().unwrap();
+        let full =
+            [VECTOR_PATH, PUNCH_IN, POP_OUT, COLOURING_BOOK, TAPE, CEL_LAYERS].contains(&shader);
+        assert_eq!(
+            cmd.get_envs().find(|(key, _)| *key == HANDOFF_EFFECT_ENV).unwrap().1,
+            (!full).then_some(shader.as_ref()),
+            "{shader}"
+        );
+    }
+    assignment.source = Source::static_file("/b.png");
+    let cmd = plasma_transition_command(&backends, &assignment, "1920x1080", 60).unwrap().unwrap();
+    assert_eq!(cmd.get_envs().find(|(key, _)| *key == HANDOFF_EFFECT_ENV).unwrap().1, None);
+}
+
+#[test]
+fn overlay_reveal_marker() {
+    let temp = tempfile::tempdir().unwrap();
+    let vk = temp.path().join("skwd-wall-vk");
+    let marker = vk.with_extension("marker");
+    executable(
+        &vk,
+        "#!/bin/sh\nprintf '%s' \"${SKWD_PAPER_HANDOFF_EFFECT-unset}\" > \"$0.marker\"\n",
+    );
+    let backends = BackendPaths::from_executables(vk.clone(), vk);
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    for (effect, expected) in [("production", "production"), ("drawing", "unset")] {
+        let mut assignment = plasma_take(Source::video("/wall/b.mp4"));
+        assignment.transition.as_mut().unwrap().effect = Some(effect.into());
+        runtime.block_on(async {
+            let mut worker = backends
+                .spawn_overlay(
+                    OverlaySpec { assignment, snapshot: Some(temp.path().join("frozen.ppm")) },
+                    "DP-1".into(),
+                    &temp.path().join("paper.sock"),
+                    1,
+                    None,
+                )
+                .unwrap();
+            assert!(worker.child.wait().await.unwrap().success());
+        });
+        assert_eq!(fs::read_to_string(&marker).unwrap(), expected);
+    }
+}
+
+#[test]
+fn prelude_drops_policy_env() {
+    let temp = tempfile::tempdir().unwrap();
+    let vk = temp.path().join("skwd-wall-vk");
+    executable(&vk, "#!/bin/sh\nexit 0\n");
+    let backends = BackendPaths::from_executables(vk.clone(), vk);
+    let mut assignment = Assignment::new(vec!["DP-1".into()], Source::static_file("/wall/b.png"));
+    assignment.transition = Some(paper_control::TransitionPolicy {
+        from: Some("/wall/a.png".into()),
+        ..Default::default()
+    });
+    let prelude =
+        plasma_transition_command(&backends, &assignment, "1920x1080", 60).unwrap().unwrap();
+    let env: std::collections::BTreeMap<_, _> = prelude.get_envs().collect();
+    for key in super::POLICY_ENV {
+        assert_eq!(env[std::ffi::OsStr::new(key)], None, "{key}");
+    }
 }
 
 #[test]
@@ -305,6 +635,7 @@ fn plasma_drawing_prelude() {
         assert!(arguments.windows(2).any(|pair| pair == ["--preview-stream", expected]));
         assert!(arguments.windows(2).any(|pair| pair == ["--shader", "drawing"]));
         let env: std::collections::BTreeMap<_, _> = prelude.get_envs().collect();
+        assert_eq!(env[std::ffi::OsStr::new(paper_control::transitions::HANDOFF_EFFECT_ENV)], None);
         let sent: paper_control::DrawingTransition = serde_json::from_str(
             env[std::ffi::OsStr::new(paper_control::DRAWING_ENV)].unwrap().to_str().unwrap(),
         )
@@ -315,6 +646,155 @@ fn plasma_drawing_prelude() {
             Some(std::ffi::OsStr::new(expected))
         );
     }
+}
+
+#[test]
+fn plasma_video_start() {
+    let temp = tempfile::tempdir().unwrap();
+    let vk = temp.path().join("skwd-wall-vk");
+    executable(&vk, "#!/bin/sh\nexit 0\n");
+    let backends = BackendPaths::from_executables(vk.clone(), vk);
+    let mut assignment = Assignment::new(vec!["DP-1".into()], Source::video("/wall/b.mp4"));
+    assignment.start_ms = Some(4250);
+    let streams = [stream(3, "1920x1080", 60, false)];
+    let (_, arguments) =
+        command_parts(&plasma_command(&backends, &assignment, &streams, true).unwrap());
+    assert!(arguments.windows(2).any(|pair| pair == [paper_control::START_MS_ARG, "4250"]));
+}
+
+#[test]
+fn plasma_video_anchor() {
+    let temp = tempfile::tempdir().unwrap();
+    let vk = temp.path().join("skwd-wall-vk");
+    executable(&vk, "#!/bin/sh\nexit 0\n");
+    let backends = BackendPaths::from_executables(vk.clone(), vk);
+    let streams = [stream(3, "1920x1080", 60, false)];
+    for (start, anchor, expected) in [
+        (Some(6120), Some(81_000), vec!["6120", "81000"]),
+        (Some(0), Some(81_000), vec!["0", "81000"]),
+        (Some(0), None, vec![]),
+        (None, Some(81_000), vec![]),
+    ] {
+        let mut assignment = Assignment::new(vec!["DP-1".into()], Source::video("/wall/b.mp4"));
+        assignment.start_ms = start;
+        assignment.anchor_ms = anchor;
+        let (_, arguments) =
+            command_parts(&plasma_command(&backends, &assignment, &streams, true).unwrap());
+        let found: Vec<&str> = arguments
+            .windows(2)
+            .filter(|pair| {
+                [paper_control::START_MS_ARG, paper_control::ANCHOR_MS_ARG]
+                    .contains(&pair[0].as_str())
+            })
+            .map(|pair| pair[1].as_str())
+            .collect();
+        assert_eq!(found, expected, "{start:?} {anchor:?}");
+    }
+}
+
+#[test]
+fn plasma_drawing_start() {
+    let temp = tempfile::tempdir().unwrap();
+    let vk = temp.path().join("skwd-wall-vk");
+    executable(&vk, "#!/bin/sh\nexit 0\n");
+    let item = temp.path().join("item");
+    fs::create_dir(&item).unwrap();
+    fs::write(item.join("project.json"), r#"{"type":"video","file":"clip.mp4"}"#).unwrap();
+    fs::write(item.join("clip.mp4"), b"fixture").unwrap();
+    let backends = BackendPaths::from_executables(vk.clone(), vk);
+    let start = [paper_control::START_MS_ARG, "2040"];
+    for source in [Source::video("/wall/b.mp4"), Source::wallpaper_engine(item.to_str().unwrap())] {
+        let mut assignment = Assignment::new(vec!["DP-1".into()], source);
+        assignment.transition = Some(paper_control::TransitionPolicy {
+            drawing_source: Some("/cache/reference.webp".into()),
+            drawing: Some(paper_control::DrawingTransition {
+                artifact: "/cache/drawing.json".into(),
+                colours: paper_control::DrawingColours::default(),
+                ink: paper_control::DrawingInk::Plain,
+            }),
+            from: Some("/wall/a.png".into()),
+            effect: Some(paper_control::DRAWING_EFFECT.into()),
+            start_ms: Some(2040),
+            ..Default::default()
+        });
+        let streams = [stream(3, "1920x1080", 60, false)];
+        let (_, arguments) =
+            command_parts(&plasma_command(&backends, &assignment, &streams, true).unwrap());
+        assert!(arguments.windows(2).any(|pair| pair == start), "{arguments:?}");
+        let prelude =
+            plasma_transition_command(&backends, &assignment, "1920x1080", 60).unwrap().unwrap();
+        assert!(!command_parts(&prelude).1.iter().any(|arg| arg == start[0]));
+        for unset in [None, Some(0)] {
+            assignment.transition.as_mut().unwrap().start_ms = unset;
+            let (_, arguments) =
+                command_parts(&plasma_command(&backends, &assignment, &streams, true).unwrap());
+            assert!(!arguments.iter().any(|arg| arg == start[0]), "{unset:?}");
+        }
+    }
+}
+
+fn plasma_take(source: Source) -> Assignment {
+    let mut assignment = Assignment::new(vec!["DP-1".into()], source);
+    assignment.transition = Some(
+        serde_json::from_value(serde_json::json!({
+            "effect": paper_control::transitions::TOPO_LINES,
+            "from": "/cache/frozen.ppm",
+            "start_ms": 2467,
+            "analysis": {
+                "from": "/cache/a/analysis.json",
+                "to": "/cache/b/analysis.json",
+                "from_source": "/cache/a.webp",
+                "to_source": "/cache/b.webp",
+            },
+        }))
+        .unwrap(),
+    );
+    assignment
+}
+
+#[test]
+fn plasma_take_sources() {
+    let temp = tempfile::tempdir().unwrap();
+    let vk = temp.path().join("skwd-wall-vk");
+    executable(&vk, "#!/bin/sh\nexit 0\n");
+    let backends = BackendPaths::from_executables(vk.clone(), vk);
+    let scene = temp.path().join("scene");
+    fs::create_dir(&scene).unwrap();
+    fs::write(scene.join("project.json"), r#"{"type":"scene","file":"scene.pkg"}"#).unwrap();
+    fs::write(scene.join("scene.pkg"), b"scene").unwrap();
+    for source in [Source::video("/wall/b.mp4"), Source::wallpaper_engine(scene.to_str().unwrap())]
+    {
+        let assignment = plasma_take(source);
+        let prelude =
+            plasma_transition_command(&backends, &assignment, "1920x1080", 60).unwrap().unwrap();
+        let (_, arguments) = command_parts(&prelude);
+        assert!(arguments.windows(2).any(|pair| pair == ["--preview-stream", "/cache/b.webp"]));
+        assert!(
+            arguments.windows(2).any(|pair| pair == ["--transition-from", "/cache/frozen.ppm"])
+        );
+        let env: std::collections::BTreeMap<_, _> = prelude.get_envs().collect();
+        let sent: serde_json::Value = serde_json::from_str(
+            env[std::ffi::OsStr::new(paper_control::ANALYSIS_ENV)].unwrap().to_str().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(sent["from_source"], "/cache/a.webp");
+        let streams = [stream(3, "1920x1080", 60, false)];
+        let (_, arguments) =
+            command_parts(&plasma_command(&backends, &assignment, &streams, true).unwrap());
+        let start = [paper_control::START_MS_ARG, "2467"];
+        assert!(arguments.windows(2).any(|pair| pair == start), "{arguments:?}");
+    }
+}
+
+#[test]
+fn plasma_span_skips_take() {
+    let mut assignment = plasma_take(Source::video("/wall/b.mp4"));
+    assert!(!super::refuses_span(&assignment, 2));
+    assignment.fill_mode = paper_control::FillMode::Span;
+    assert!(!super::refuses_span(&assignment, 1));
+    assert!(super::refuses_span(&assignment, 2));
+    assignment.outputs.push("DP-2".into());
+    assert!(super::refuses_span(&assignment, 1));
 }
 
 #[test]
@@ -346,6 +826,77 @@ fn still_package_works_without_vk_package() {
             .unwrap();
         worker.stop().await;
     });
+}
+
+fn holding_worker(temp: &Path) -> BackendPaths {
+    let worker = temp.join("worker");
+    executable(
+        &worker,
+        "#!/bin/sh\necho \"$SKWD_PAPER_ORPHAN_HOLD\" > \"$0.hold\"\nwhile IFS= read -r line; do :; done\nexec sleep 30\n",
+    );
+    BackendPaths::from_executables(worker.clone(), worker)
+}
+
+fn run_worker(temp: &Path, source: Source) -> Duration {
+    let backends = holding_worker(temp);
+    let assignment = Assignment::new(vec!["DP-1".into()], source);
+    tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+        let worker =
+            backends.spawn(assignment, "DP-1".into(), &temp.join("paper.sock"), 97, None).unwrap();
+        let hold = temp.join("worker.hold");
+        let launched = async {
+            while fs::read_to_string(&hold).unwrap_or_default().is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), launched).await.expect("worker started");
+        let started = Instant::now();
+        worker.stop().await;
+        started.elapsed()
+    })
+}
+
+#[test]
+fn stills_hold_orphaned() {
+    for (source, held) in [
+        (Source::static_file("/wall/a.png"), paper_control::ENV_ENABLED),
+        (Source::video("/wall/loop.mp4"), ""),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        run_worker(temp.path(), source);
+        let hold = fs::read_to_string(temp.path().join("worker.hold")).unwrap();
+        assert_eq!(hold.trim(), held);
+    }
+}
+
+fn running(pid: u32) -> bool {
+    fs::read_to_string(format!("/proc/{pid}/stat"))
+        .is_ok_and(|stat| stat.rsplit(") ").next().is_some_and(|rest| !rest.starts_with('Z')))
+}
+
+#[test]
+fn dropped_worker_exits() {
+    let temp = tempfile::tempdir().unwrap();
+    let backends = holding_worker(temp.path());
+    let assignment = Assignment::new(vec!["DP-1".into()], Source::video("/wall/loop.mp4"));
+    tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+        let worker = backends
+            .spawn(assignment, "DP-1".into(), &temp.path().join("paper.sock"), 98, None)
+            .unwrap();
+        let pid = worker.pid();
+        drop(worker);
+        let deadline = Instant::now() + EXIT_GRACE;
+        while running(pid) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(!running(pid));
+    });
+}
+
+#[test]
+fn still_stop_skips_hold() {
+    let temp = tempfile::tempdir().unwrap();
+    assert!(run_worker(temp.path(), Source::static_file("/wall/a.png")) < EXIT_GRACE);
 }
 
 #[test]
@@ -458,7 +1009,7 @@ fn missing_runtime_dependency_rejects_the_media_capability() {
 
 #[test]
 fn wayland_display_requires_a_reachable_socket() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = paper_runtime::testing::socket_tempdir();
     let display = OsString::from("wayland-test");
     let socket = temp.path().join(&display);
     let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
@@ -508,6 +1059,29 @@ fn scene_properties_populated() {
         .as_deref(),
         Some(r#"{"tint":"1 0 0"}"#)
     );
+}
+
+#[test]
+fn colours_env_cleared() {
+    let mut command = std::process::Command::new("renderer");
+    command.env(paper_control::transitions::TRANSITION_COLOURS_ENV, "stale");
+    super::transition_colours_env(&mut command, Some(&paper_control::TransitionPolicy::default()))
+        .unwrap();
+    let env: std::collections::BTreeMap<_, _> = command.get_envs().collect();
+    assert_eq!(env[std::ffi::OsStr::new(paper_control::transitions::TRANSITION_COLOURS_ENV)], None);
+}
+
+#[test]
+fn empty_colours_sent() {
+    let mut command = std::process::Command::new("renderer");
+    let policy = paper_control::TransitionPolicy {
+        colours: Some(paper_control::transitions::TransitionColours::default()),
+        ..Default::default()
+    };
+    super::transition_colours_env(&mut command, Some(&policy)).unwrap();
+    let env: std::collections::BTreeMap<_, _> = command.get_envs().collect();
+    let colours = env[std::ffi::OsStr::new(paper_control::transitions::TRANSITION_COLOURS_ENV)];
+    assert_eq!(colours, Some(std::ffi::OsStr::new("{}")));
 }
 
 #[test]
@@ -623,7 +1197,7 @@ fn check_plasma_prelude_routing(test_name: &str, routing: &Routing) {
             duration_ms: Some(100),
             ..Default::default()
         });
-        super::present_plasma(&assignment, &streams).unwrap();
+        super::present_plasma(&PlasmaAssignment::new(assignment, None), &streams).unwrap();
         unreachable!();
     }
 
@@ -632,7 +1206,7 @@ fn check_plasma_prelude_routing(test_name: &str, routing: &Routing) {
     executable(
         &renderer,
         &format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$SKWD_PAPER_TEST_TRACE/args-$$\"\nprintf 'epoch=%s\\n' \"$SKWD_PAPER_STREAM_EPOCH\" >> \"$SKWD_PAPER_TEST_TRACE/args-$$\"\n{}",
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$SKWD_PAPER_TEST_TRACE/args-$$\"\nprintf 'epoch=%s\\npreludes=%s\\n' \"$SKWD_PAPER_STREAM_EPOCH\" \"$SKWD_PAPER_PRELUDES\" >> \"$SKWD_PAPER_TEST_TRACE/args-$$\"\nfor pid in $(echo \"$SKWD_PAPER_PRELUDES\" | tr , ' '); do\n  while [ -e /proc/$pid ] && [ \"$(sed 's/.*) //' /proc/$pid/stat | cut -c1)\" != Z ]; do sleep 0.01; done\ndone\n{}",
             if failing { "if [ \"$1\" = --preview-stream ]; then exit 3; fi\n" } else { "" }
         ),
     );
@@ -681,6 +1255,7 @@ fn check_plasma_prelude_routing(test_name: &str, routing: &Routing) {
         .env("SKWD_PAPER_STILL_BIN", &renderer)
         .env("SKWD_PAPER_PLASMA_GPU_STREAM", if gpu { "1" } else { "0" })
         .env_remove("SKWD_PAPER_STREAM_EPOCH")
+        .env_remove(paper_runtime::plasma::PRELUDES_ENV)
         .env_remove(TEST_DRAWING_ENV)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -714,12 +1289,14 @@ fn check_plasma_prelude_routing(test_name: &str, routing: &Routing) {
     assert_eq!(traces.len(), expected_preludes + 1);
     let presenter = traces.iter().find(|trace| !trace.starts_with("--preview-stream\n")).unwrap();
     assert_eq!(presenter.contains("--stream-no-header"), !gpu);
+    let takes_over = gpu && !still && expected_preludes > 0;
+    assert_eq!(!presenter.contains("preludes=\n"), takes_over, "{presenter}");
     for (index, (peer, mut frames)) in peers.into_iter().zip(frame_files).enumerate() {
         let mut epochs = Vec::new();
         if gpu && !paused[index] {
             epochs.push(1);
         }
-        if gpu && (!still || expected_preludes > 0) {
+        if gpu && (!still || expected_preludes > 0) && !takes_over {
             epochs.push(2);
         }
         assert_eq!(peer.join().unwrap(), epochs, "stream {index}");
@@ -813,9 +1390,9 @@ fn drawing_replays_current_source() {
         effect: Some(paper_control::DRAWING_EFFECT.into()),
         ..Default::default()
     });
-    assert!(static_transition(&assignment));
+    assert!(overlay_transition(&assignment));
     assignment.transition.as_mut().unwrap().drawing = None;
-    assert!(!static_transition(&assignment));
+    assert!(!overlay_transition(&assignment));
 }
 
 #[test]
@@ -887,7 +1464,8 @@ fn present_with_prelude() -> ! {
         duration_ms: Some(100),
         ..Default::default()
     });
-    super::present_plasma(&assignment, &[stream(-1, "16x16", 30, false)]).unwrap();
+    let plasma = PlasmaAssignment::new(assignment, None);
+    super::present_plasma(&plasma, &[stream(-1, "16x16", 30, false)]).unwrap();
     unreachable!()
 }
 
@@ -933,5 +1511,436 @@ fn prelude_dies_with_parent() {
             panic!("prelude outlived its parent");
         }
         std::thread::sleep(PRELUDE_POLL);
+    }
+}
+
+const SHOWN_TRACE_ENV: &str = "SKWD_PAPER_TEST_SHOWN_TRACE";
+const SHOWN_CONNECTOR_ENV: &str = "SKWD_PAPER_TEST_SHOWN_CONNECTOR";
+
+#[test]
+fn prelude_starts_shown() {
+    if std::env::var_os(SHOWN_TRACE_ENV).is_some() {
+        let mut assignment =
+            Assignment::new(vec!["DP-1".into(), "DP-2".into()], Source::static_file("/wall/b.png"));
+        assignment.transition = Some(paper_control::TransitionPolicy {
+            from: Some("/wall/a.mp4".into()),
+            effect: Some(paper_control::transitions::PAPERCUT.into()),
+            analysis: Some(paper_control::TransitionAnalysis {
+                from: Some("/a/analysis.json".into()),
+                to: "/b/analysis.json".into(),
+                from_source: None,
+                to_source: None,
+            }),
+            shown: [("DP-1".to_owned(), "/run/shown-1.ppm".into())].into(),
+            not_before_ms: Some(812_460),
+            ..Default::default()
+        });
+        let mut target = stream(-1, "16x16", 30, false);
+        target.connector = std::env::var(SHOWN_CONNECTOR_ENV).ok();
+        super::present_plasma(&PlasmaAssignment::new(assignment, None), &[target]).unwrap();
+        unreachable!();
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let vk = temp.path().join("vk");
+    executable(
+        &vk,
+        &format!(
+            "#!/bin/sh\n[ \"$1\" = --preview-stream ] || exit 0\nprintf '%s\\n' \"$@\" > \"$SKWD_PAPER_TEST_SHOWN_TRACE/args\"\nprintf '%s' \"${}\" > \"$SKWD_PAPER_TEST_SHOWN_TRACE/analysis\"\n",
+            paper_control::ANALYSIS_ENV
+        ),
+    );
+    for (connector, from, outgoing) in [
+        (Some("DP-1"), "/run/shown-1.ppm", Some("/wall/a.mp4")),
+        (Some("DP-2"), "/wall/a.mp4", None),
+        (None, "/wall/a.mp4", None),
+    ] {
+        let trace = tempfile::tempdir().unwrap();
+        let mut child = StdCommand::new(std::env::current_exe().unwrap());
+        child
+            .args(["--exact", "backend::tests::prelude_starts_shown", "--nocapture"])
+            .env(SHOWN_TRACE_ENV, trace.path())
+            .env("SKWD_PAPER_VK_BIN", &vk)
+            .env("SKWD_PAPER_STILL_BIN", &vk)
+            .env("SKWD_PAPER_PLASMA_GPU_STREAM", "0")
+            .env_remove(SHOWN_CONNECTOR_ENV)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if let Some(connector) = connector {
+            child.env(SHOWN_CONNECTOR_ENV, connector);
+        }
+        assert!(child.status().unwrap().success(), "{connector:?}");
+        let arguments = fs::read_to_string(trace.path().join("args")).unwrap();
+        let arguments: Vec<&str> = arguments.lines().collect();
+        assert!(
+            arguments.windows(2).any(|pair| pair == ["--transition-from", from]),
+            "{connector:?}"
+        );
+        assert!(!arguments.contains(&paper_control::transitions::FROM_MEDIA_ARG), "{connector:?}");
+        let start = [paper_control::transitions::NOT_BEFORE_ARG, "812460"];
+        assert!(arguments.windows(start.len()).any(|pair| pair == start), "{arguments:?}");
+        let take: paper_control::AnalysisTake =
+            serde_json::from_str(&fs::read_to_string(trace.path().join("analysis")).unwrap())
+                .unwrap();
+        assert_eq!(take.analysis.from_source.as_deref(), outgoing.map(Path::new), "{connector:?}");
+    }
+}
+
+const OUTPUT_TRACE_ENV: &str = "SKWD_PAPER_TEST_OUTPUT_TRACE";
+const OUTPUT_CONNECTOR_ENV: &str = "SKWD_PAPER_TEST_OUTPUT_CONNECTOR";
+
+#[test]
+fn prelude_per_output() {
+    if std::env::var_os(OUTPUT_TRACE_ENV).is_some() {
+        let mut assignment =
+            Assignment::new(vec!["DP-1".into(), "DP-2".into()], Source::static_file("/wall/b.png"));
+        assignment.transition = Some(paper_control::TransitionPolicy {
+            from: Some("/wall/a.png".into()),
+            effect: Some(paper_control::transitions::SLAT_TURN.into()),
+            ..Default::default()
+        });
+        let mut plasma = PlasmaAssignment::new(assignment, None);
+        plasma.transitions.insert(
+            "DP-2".into(),
+            paper_control::TransitionPolicy {
+                from: Some("/wall/c.png".into()),
+                ..Default::default()
+            },
+        );
+        let mut target = stream(-1, "16x16", 30, false);
+        target.connector = std::env::var(OUTPUT_CONNECTOR_ENV).ok();
+        super::present_plasma(&plasma, &[target]).unwrap();
+        unreachable!();
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let vk = temp.path().join("vk");
+    executable(
+        &vk,
+        "#!/bin/sh\n[ \"$1\" = --preview-stream ] || exit 0\nprintf '%s\\n' \"$@\" > \"$SKWD_PAPER_TEST_OUTPUT_TRACE/args\"\n",
+    );
+    for (connector, from, effect) in [
+        ("DP-1", "/wall/a.png", paper_control::transitions::SLAT_TURN),
+        ("DP-2", "/wall/c.png", paper_control::transitions::DEFAULT_EFFECT),
+    ] {
+        let trace = tempfile::tempdir().unwrap();
+        let status = StdCommand::new(std::env::current_exe().unwrap())
+            .args(["--exact", "backend::tests::prelude_per_output", "--nocapture"])
+            .env(OUTPUT_TRACE_ENV, trace.path())
+            .env(OUTPUT_CONNECTOR_ENV, connector)
+            .env("SKWD_PAPER_VK_BIN", &vk)
+            .env("SKWD_PAPER_STILL_BIN", &vk)
+            .env("SKWD_PAPER_PLASMA_GPU_STREAM", "0")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "{connector}");
+        let arguments = fs::read_to_string(trace.path().join("args")).unwrap();
+        let arguments: Vec<&str> = arguments.lines().collect();
+        assert!(
+            arguments.windows(2).any(|pair| pair == ["--transition-from", from]),
+            "{connector}"
+        );
+        assert!(arguments.windows(2).any(|pair| pair == ["--shader", effect]), "{connector}");
+    }
+}
+
+const WIDGET_TRACE_ENV: &str = "SKWD_PAPER_TEST_WIDGET_TRACE";
+const WIDGET_STILL_ENV: &str = "SKWD_PAPER_TEST_WIDGET_STILL";
+
+#[test]
+fn renderers_get_widgets() {
+    if std::env::var_os(WIDGET_TRACE_ENV).is_some() {
+        let source = if std::env::var_os(WIDGET_STILL_ENV).is_some() {
+            Source::static_file("/wall/b.png")
+        } else {
+            Source::video("/wall/b.mp4")
+        };
+        let mut assignment = Assignment::new(vec!["DP-1".into()], source);
+        assignment.transition = Some(paper_control::TransitionPolicy {
+            from: Some("/wall/a.png".into()),
+            duration_ms: Some(100),
+            ..Default::default()
+        });
+        let mut target = shared(-1, -1, "1920x1080", 30, "stream-7", false);
+        target.connector = Some("DP-1".into());
+        target.logical = Some("2560x1440".into());
+        super::present_plasma(&PlasmaAssignment::new(assignment, None), &[target]).unwrap();
+        unreachable!();
+    }
+
+    let small = r#"{"widgets":[]}"#.to_owned();
+    let oversized = small.clone() + &" ".repeat(paper_control::stream::WIDGETS_LIMIT);
+    let [from_ground, to_ground] = paper_control::stream::WIDGET_GROUNDS;
+    let placed =
+        [[paper_control::stream::CONNECTOR, "DP-1"], [paper_control::stream::LOGICAL, "2560x1440"]];
+    for (still, scene, grounds) in [
+        (false, &small, vec![[from_ground, "/wall/a.png"]]),
+        (true, &small, vec![[from_ground, "/wall/a.png"], [to_ground, "/wall/b.png"]]),
+        (false, &oversized, vec![]),
+    ] {
+        let shown = scene.len() <= paper_control::stream::WIDGETS_LIMIT;
+        let temp = tempfile::tempdir().unwrap();
+        let vk = temp.path().join("vk");
+        executable(
+            &vk,
+            "#!/bin/sh\nrole=presenter\n[ \"$1\" = --preview-stream ] && role=prelude\nprintf '%s\\n' \"$@\" > \"$SKWD_PAPER_TEST_WIDGET_TRACE/$role\"\n",
+        );
+        let mut child = StdCommand::new(std::env::current_exe().unwrap());
+        child
+            .args(["--exact", "backend::tests::renderers_get_widgets", "--nocapture"])
+            .env(WIDGET_TRACE_ENV, temp.path())
+            .env(paper_control::stream::WIDGETS_ENV, scene)
+            .env("SKWD_PAPER_VK_BIN", &vk)
+            .env("SKWD_PAPER_STILL_BIN", &vk)
+            .env("SKWD_PAPER_PLASMA_GPU_STREAM", "0")
+            .env_remove(WIDGET_STILL_ENV)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if still {
+            child.env(WIDGET_STILL_ENV, "1");
+        }
+        assert!(child.status().unwrap().success());
+        let read = |role: &str| {
+            let arguments = fs::read_to_string(temp.path().join(role)).unwrap();
+            arguments.lines().map(str::to_owned).collect::<Vec<_>>()
+        };
+        let has = |arguments: &[String], [flag, value]: [&str; 2]| {
+            arguments.windows(2).any(|pair| pair[0] == flag && pair[1] == value)
+        };
+        let prelude = read("prelude");
+        let named = [paper_control::stream::WIDGETS, scene.as_str()];
+        for pair in placed.iter().chain(&grounds).chain(shown.then_some(&named)) {
+            assert!(has(&prelude, *pair), "{still} prelude: {prelude:?}");
+        }
+        let flags = [paper_control::stream::WIDGETS, from_ground, to_ground];
+        let unpicked = prelude.iter().filter(|arg| flags.contains(&arg.as_str()));
+        assert_eq!(unpicked.count(), grounds.len() + usize::from(shown), "{still} {shown}");
+        let presenter = read("presenter");
+        assert_eq!(has(&presenter, named), shown, "{still} presenter: {presenter:?}");
+    }
+}
+
+const SCENE_TRACE_ENV: &str = "SKWD_PAPER_TEST_SCENE_TRACE";
+
+#[test]
+fn plasma_scene_assets() {
+    if let Some(trace) = std::env::var_os(SCENE_TRACE_ENV) {
+        let trace = Path::new(&trace);
+        let item = trace.join("item");
+        fs::create_dir(&item).unwrap();
+        fs::write(item.join("project.json"), r#"{"type":"video","file":"clip.mp4"}"#).unwrap();
+        fs::write(item.join("clip.mp4"), b"fixture").unwrap();
+        let plasma = PlasmaAssignment::new(
+            Assignment::new(vec!["DP-1".into()], Source::wallpaper_engine(item.to_str().unwrap())),
+            Some(ScenePolicy {
+                assets_dir: Some(trace.join("assets").display().to_string()),
+                ..ScenePolicy::default()
+            }),
+        );
+        super::present_plasma(&plasma, &[stream(-1, "16x16", 30, false)]).unwrap();
+        unreachable!();
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let vk = temp.path().join("vk");
+    executable(
+        &vk,
+        "#!/bin/sh\nprintf '%s' \"$SKWD_WE_ASSETS\" > \"$SKWD_PAPER_TEST_SCENE_TRACE/assets\"\nprintf '%s' \"${SKWD_VK_SCENE_MAX-unset}\" > \"$SKWD_PAPER_TEST_SCENE_TRACE/max\"\n",
+    );
+    let status = StdCommand::new(std::env::current_exe().unwrap())
+        .args(["--exact", "backend::tests::plasma_scene_assets", "--nocapture"])
+        .env(SCENE_TRACE_ENV, temp.path())
+        .env("SKWD_PAPER_VK_BIN", &vk)
+        .env("SKWD_PAPER_STILL_BIN", &vk)
+        .env("SKWD_PAPER_PLASMA_GPU_STREAM", "0")
+        .env("SKWD_WE_ASSETS", "/plasmashell/assets")
+        .env("SKWD_VK_SCENE_MAX", "512")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let seen = fs::read_to_string(temp.path().join("assets")).unwrap();
+    assert_eq!(Path::new(&seen), temp.path().join("assets"));
+    assert_eq!(fs::read_to_string(temp.path().join("max")).unwrap(), "unset");
+}
+
+#[test]
+fn scene_start_args() {
+    let start = paper_control::START_MS_ARG;
+    let anchor = paper_control::ANCHOR_MS_ARG;
+    for (moment, resumes, expected) in [
+        (Some(2040), false, vec![start, "2040"]),
+        (Some(2040), true, vec![start, "2040"]),
+        (Some(0), false, vec![]),
+        (None, false, vec![]),
+        (None, true, vec![start, "4250", anchor, "81000"]),
+    ] {
+        let mut assignment = Assignment::new(vec!["DP-1".into()], Source::video("/wall/b.mp4"));
+        assignment.start_ms = Some(4250);
+        assignment.anchor_ms = Some(81_000);
+        assignment.transition =
+            Some(paper_control::TransitionPolicy { start_ms: moment, ..Default::default() });
+        assert_eq!(start_args(&assignment, resumes), expected, "{moment:?} {resumes}");
+    }
+}
+
+#[test]
+fn plasma_cpu_scene() {
+    const CHILD: &str = "SKWD_TEST_CPU_SCENE_COMMAND";
+    if std::env::var_os(CHILD).is_none() {
+        let result = StdCommand::new(std::env::current_exe().unwrap())
+            .args(["--exact", "backend::tests::plasma_cpu_scene", "--nocapture"])
+            .env(CHILD, "1")
+            .env("SKWD_PAPER_PLASMA_GPU_STREAM", "0")
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let vk = temp.path().join("skwd-wall-vk");
+    executable(&vk, "#!/bin/sh\nexit 0\n");
+    fs::write(temp.path().join("project.json"), r#"{"type":"scene","file":"scene.pkg"}"#).unwrap();
+    fs::write(temp.path().join("scene.pkg"), b"scene").unwrap();
+    let backends = BackendPaths::from_executables(vk.clone(), vk);
+    let assignment = Assignment::new(
+        vec!["DP-1".into()],
+        Source::wallpaper_engine(temp.path().to_str().unwrap()),
+    );
+    let (_, args) = command_parts(
+        &plasma_command(&backends, &assignment, &[stream(3, "320x180", 30, true)], true).unwrap(),
+    );
+    assert!(args.iter().any(|arg| arg == "--scene"));
+    assert!(args.iter().any(|arg| arg == "--paused"));
+    assert!(!args.iter().any(|arg| arg == "--stream-fd"));
+    assert!(args.windows(2).any(|args| args == ["--stream-size", "320x180"]));
+}
+
+#[test]
+fn plain_transition_kinds() {
+    let drawing = paper_control::DrawingTransition {
+        artifact: "/cache/drawing/manifest.json".into(),
+        colours: paper_control::DrawingColours::default(),
+        ink: paper_control::DrawingInk::Plain,
+    };
+    let analysis = paper_control::TransitionAnalysis {
+        from: None,
+        to: "/b/analysis.json".into(),
+        from_source: None,
+        to_source: None,
+    };
+    let plain =
+        paper_control::TransitionPolicy { from: Some("/wall/a.png".into()), ..Default::default() };
+    let cases = [
+        (Source::static_file("/wall/b.png"), plain.clone(), true),
+        (Source::static_file("/wall/a.png"), plain.clone(), false),
+        (Source::video("/wall/b.mp4"), plain.clone(), false),
+        (
+            Source::static_file("/wall/b.png"),
+            paper_control::TransitionPolicy { drawing: Some(drawing), ..plain.clone() },
+            false,
+        ),
+        (
+            Source::static_file("/wall/b.png"),
+            paper_control::TransitionPolicy { analysis: Some(analysis), ..plain },
+            false,
+        ),
+    ];
+    for (source, transition, expected) in cases {
+        let mut assignment = Assignment::new(vec!["DP-1".into()], source);
+        assignment.transition = Some(transition);
+        assert_eq!(plain_static_transition(&assignment), expected, "{assignment:?}");
+    }
+}
+
+#[test]
+fn plasma_still_unblurred() {
+    let temp = tempfile::tempdir().unwrap();
+    let still = temp.path().join("skwd-wall-still");
+    executable(&still, "#!/bin/sh\nexit 0\n");
+    let backends = BackendPaths::from_executables(still.clone(), still);
+    let assignment = Assignment::new(vec!["DP-1".into()], Source::static_file("/wall/b.png"));
+    let command =
+        plasma_command(&backends, &assignment, &[stream(-1, "1920x1080", 30, false)], true)
+            .unwrap();
+    let (_, args) = command_parts(&command);
+    assert!(!args.iter().any(|arg| arg == "--blur" || arg == "--dim"), "{args:?}");
+}
+
+#[test]
+fn software_decode_reaches_worker() {
+    let decode = std::ffi::OsStr::new(paper_control::DECODE_ENV);
+    for (wanted, expected) in
+        [(Some(true), Some(paper_control::SOFTWARE_DECODE)), (Some(false), None), (None, None)]
+    {
+        let mut command = Command::new("renderer");
+        super::apply_policy(
+            &mut command,
+            &RendererPolicy { software_decode: wanted, ..Default::default() },
+        );
+        let env: std::collections::BTreeMap<_, _> = command.as_std().get_envs().collect();
+        let set = env.get(decode).copied().flatten();
+        assert_eq!(set, expected.map(std::ffi::OsStr::new), "{wanted:?}");
+    }
+}
+
+const PINNED_TRACE_ENV: &str = "SKWD_PAPER_TEST_PINNED_TRACE";
+const PINNED_GPU_ENV: &str = "SKWD_PAPER_TEST_PINNED_GPU";
+const INTEL: &str = "pci:0000:00:02.0";
+const PLASMA_UUID: &str = "11111111111111111111111111111111";
+
+#[test]
+fn presenter_pinned() {
+    if std::env::var_os(PINNED_TRACE_ENV).is_some() {
+        let mut plasma = PlasmaAssignment::new(
+            Assignment::new(vec!["DP-1".into()], Source::static_file("/wall/b.png")),
+            None,
+        );
+        plasma.pinned_gpu = std::env::var(PINNED_GPU_ENV).ok();
+        super::present_plasma(&plasma, &[stream(-1, "16x16", 30, false)]).unwrap();
+        unreachable!();
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let drm =
+        paper_control::gpu::testing::sysfs(temp.path(), paper_control::gpu::testing::INTEL_NVIDIA);
+    let still = temp.path().join("still");
+    executable(
+        &still,
+        "#!/bin/sh\nprintf '%s %s' \"$VK_LOADER_DRIVERS_DISABLE\" \"$SKWD_VK_DEVICE\" > \"$SKWD_PAPER_TEST_PINNED_TRACE/env\"\n",
+    );
+    for (gpu, node, recorded) in [
+        (Some(INTEL), None, "*nvidia*,*nouveau*,*radeon*,*amd_icd* pci:0000:00:02.0"),
+        (Some(INTEL), Some("/dev/dri/renderD129"), "*radeon*,*amd_icd*,*intel* pci:0000:01:00.0"),
+        (Some(INTEL), Some("/dev/dri/renderD140"), " "),
+        (None, None, " "),
+    ] {
+        let trace = tempfile::tempdir().unwrap();
+        let mut child = StdCommand::new(std::env::current_exe().unwrap());
+        child
+            .args(["--exact", "backend::tests::presenter_pinned", "--nocapture"])
+            .env(PINNED_TRACE_ENV, trace.path())
+            .env(paper_control::gpu::SYSFS_ENV, &drm)
+            .env("SKWD_PAPER_STILL_BIN", &still)
+            .env("SKWD_PAPER_PLASMA_GPU_STREAM", "0")
+            .env_remove(PINNED_GPU_ENV)
+            .env_remove(paper_control::gpu::PLASMA_DEVICE_ENV)
+            .env_remove(paper_control::gpu::PLASMA_NODE_ENV)
+            .env_remove(paper_control::gpu::DRIVERS_DISABLE_ENV)
+            .env_remove(paper_control::gpu::DEVICE_ENV)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if let Some(gpu) = gpu {
+            child.env(PINNED_GPU_ENV, gpu);
+        }
+        if let Some(node) = node {
+            child.env(paper_control::gpu::PLASMA_DEVICE_ENV, PLASMA_UUID);
+            child.env(paper_control::gpu::PLASMA_NODE_ENV, node);
+        }
+        assert!(child.status().unwrap().success(), "{gpu:?} {node:?}");
+        let env = fs::read_to_string(trace.path().join("env")).unwrap();
+        assert_eq!(env, recorded, "{gpu:?} {node:?}");
     }
 }

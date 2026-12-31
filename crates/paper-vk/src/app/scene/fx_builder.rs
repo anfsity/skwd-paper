@@ -24,7 +24,7 @@ pub(super) struct FxInput<'mesh> {
 pub(super) struct FxBuilder<'ctx, 'device> {
     pub renderer: &'ctx mut vk::Renderer,
     pub interner: &'ctx mut TextureInterner<'device>,
-    pub textures: &'ctx mut Vec<vk::SceneTexture>,
+    pub textures: &'ctx mut super::SceneTextures,
     pub quads: &'ctx mut Vec<vk::SceneQuad>,
     pub materials: &'ctx mut Vec<material::Material>,
     pub skipped: &'ctx mut Vec<String>,
@@ -43,6 +43,27 @@ pub(super) struct FxBuilder<'ctx, 'device> {
     pub dynamic_chains: &'ctx mut usize,
 }
 
+fn reads_lost_target(
+    effect: &paper_scene::effects::Effect,
+    lost: &BTreeSet<String>,
+) -> Option<String> {
+    let mut written: Vec<&str> = Vec::new();
+    for pass in &effect.passes {
+        for (_, bind) in &pass.binds {
+            let EffectBind::Named(name) = bind else {
+                continue;
+            };
+            let lost_name = lifetime::resolve_fbo_index(lost.iter().map(String::as_str), name);
+            let written_name = lifetime::resolve_fbo_index(written.iter().copied(), name);
+            if lost_name.is_some() && written_name.is_none() {
+                return Some(name.clone());
+            }
+        }
+        written.extend(pass.target.as_deref());
+    }
+    None
+}
+
 impl FxBuilder<'_, '_> {
     fn chain_target(
         &mut self,
@@ -57,11 +78,13 @@ impl FxBuilder<'_, '_> {
         Ok(FxTargetStorage::Owned(target))
     }
 
-    fn rollback_uploads(&mut self, first_texture: usize) {
-        self.interner.slots.retain(|_, slot| *slot < first_texture);
-        self.interner.media_slots.retain(|_, slot| *slot < first_texture);
-        self.interner.video_slots.retain(|_, slot| *slot < first_texture);
-        for texture in self.textures.drain(first_texture..) {
+    fn rollback_uploads(&mut self, mark: &super::textures::Mark) {
+        let fresh = self.textures.since(mark);
+        self.interner.slots.retain(|_, slot| !fresh.contains(slot));
+        self.interner.media_slots.retain(|_, slot| !fresh.contains(slot));
+        self.interner.video_slots.retain(|_, slot| !fresh.contains(slot));
+        for slot in fresh {
+            let texture = self.textures.release(slot);
             self.renderer.destroy_scene_texture(texture);
         }
     }
@@ -81,7 +104,7 @@ impl FxBuilder<'_, '_> {
         index: usize,
         input: &FxInput<'_>,
     ) -> Result<Option<LayerFx>> {
-        let first_texture = self.textures.len();
+        let mark = self.textures.mark();
         let mirror = self.mirror;
         let skin = self
             .materials
@@ -94,7 +117,9 @@ impl FxBuilder<'_, '_> {
         {
             material.effect_target(self.renderer, self.textures, None, self.canvas);
         }
-        let (fx_w, fx_h) = layer_effect_dimensions(layer, self.dimensions);
+        let world_sized = super::world_effect_dimensions(layer).filter(|_| self.world);
+        let (fx_w, fx_h) =
+            world_sized.unwrap_or_else(|| layer_effect_dimensions(layer, self.dimensions));
         let mut pipelines = Vec::new();
         let mut inputs = Vec::new();
         let mut metas = Vec::new();
@@ -108,6 +133,7 @@ impl FxBuilder<'_, '_> {
         let mut fbo_specs = Vec::new();
         let mut swaps: Vec<(Option<usize>, usize, usize)> = Vec::new();
         let mut failed = None;
+        let mut lost_targets = BTreeSet::new();
         let mut swap_owners = Vec::new();
         let mut blend_pass = None;
         let mut visible_passes: usize = layer
@@ -119,7 +145,15 @@ impl FxBuilder<'_, '_> {
         let is_text = layer.is_text();
         let base_blend = base_scene_blend(layer);
         let bare_blend = layer.additive_text().then_some(vk::SceneBlend::Add);
-        let composite_depth_test = layer.composite_depth_test();
+        let scene_present = vk::ScenePresent {
+            blend: if bare_blend.is_some() {
+                vk::SceneBlend::Alpha
+            } else {
+                self.quads[index].blend
+            },
+            depth_test: layer.composite_depth_test(),
+            depth_write: layer.composite_depth_write(),
+        };
         let presents: Vec<Vec<bool>> = layer
             .effects
             .iter()
@@ -127,6 +161,16 @@ impl FxBuilder<'_, '_> {
                 effect.passes.iter().map(|pass| layer.presents_pass(pass, input.puppeted)).collect()
             })
             .collect();
+        let fbo_base = if layer.composition_size.is_some()
+            || is_text
+            || layer.passthrough
+            || layer.copy_background
+            || world_sized.is_some()
+        {
+            (fx_w, fx_h)
+        } else {
+            (layer.texture.width, layer.texture.height)
+        };
         for (effect_index, effect) in layer.effects.iter_mut().enumerate() {
             if effect.state.visible {
                 visible_passes = visible_passes.saturating_sub(effect.passes.len());
@@ -151,6 +195,7 @@ impl FxBuilder<'_, '_> {
                 continue;
             }
             let mesh_blend = effect.name == paper_scene::effects::COLOR_BLEND_MESH_EFFECT;
+            let screen_blend = effect.name == paper_scene::effects::COLOR_BLEND_SCREEN_EFFECT;
             let pass_offset = pipelines.len();
             let fbo_offset = fbos.len();
             let swap_offset = swaps.len();
@@ -163,16 +208,7 @@ impl FxBuilder<'_, '_> {
                 {
                     continue;
                 }
-                let base = if layer.composition_size.is_some()
-                    || is_text
-                    || layer.passthrough
-                    || layer.copy_background
-                {
-                    (fx_w, fx_h)
-                } else {
-                    (layer.texture.width, layer.texture.height)
-                };
-                let (sw, sh) = fbo.extent(base);
+                let (sw, sh) = fbo.extent(fbo_base);
                 let format = self.renderer.color_target_format(
                     vk_format(fbo.format),
                     ash::vk::Format::R16G16B16A16_SFLOAT,
@@ -206,12 +242,15 @@ impl FxBuilder<'_, '_> {
                     swap_owners.push(effect_index);
                 }
             }
+            if let Some(name) = reads_lost_target(effect, &lost_targets) {
+                failed = Some(format!("reads {name} from a skipped effect"));
+            }
             for (pass, presented) in effect.passes.iter_mut().zip(&presents[effect_index]) {
-                if pipelines.len() >= self.pass_cap {
+                if pipelines.len() >= self.pass_cap || failed.is_some() {
                     break;
                 }
                 let mut meta = paper_scene::effects::PassMeta::of(pass);
-                if layer.base_scene_input && effect_index == 0 && pipelines.is_empty() {
+                if layer.base_scene_input && pipelines.is_empty() {
                     meta.set_source_tint([
                         layer.color[0],
                         layer.color[1],
@@ -234,14 +273,30 @@ impl FxBuilder<'_, '_> {
                         ash::vk::Format::from_raw(fbos[index].1.format)
                     });
                 let mesh = input.mesh.filter(|_| mesh_blend);
-                let write_blend =
-                    if mesh.is_some() || base_blend.is_some() || is_text && pass.target.is_none() {
-                        vk::SceneBlend::Copy
-                    } else {
-                        pass_blend(pass.blend)
+                let write_blend = if mesh.is_some()
+                    || screen_blend
+                    || base_blend.is_some()
+                    || is_text && pass.target.is_none()
+                {
+                    vk::SceneBlend::Copy
+                } else {
+                    pass_blend(pass.blend)
+                };
+                let scene_draw = if screen_blend {
+                    let depth = vk::EffectDepth {
+                        test: scene_present.depth_test,
+                        write: scene_present.depth_write,
+                        cull: false,
+                        order: vk::DepthOrder::Greater,
                     };
-                let created = if let Some(mesh) = mesh {
-                    blend_pass = Some(pipelines.len());
+                    Some((vk::EffectGeometry::Quad, depth))
+                } else {
+                    mesh.map(|mesh| {
+                        let depth = vk::EffectDepth { cull: mesh.cull, ..Default::default() };
+                        (vk::EffectGeometry::SceneMesh, depth)
+                    })
+                };
+                let created = if let Some((geometry, depth)) = scene_draw {
                     self.renderer.create_effect_pipeline_for(
                         &pass.vertex,
                         &pass.fragment,
@@ -253,8 +308,8 @@ impl FxBuilder<'_, '_> {
                             samples: self.renderer.scene_sample_count(),
                             blend: vk::SceneBlend::Copy,
                             scene: None,
-                            geometry: vk::EffectGeometry::SceneMesh,
-                            depth: vk::EffectDepth { cull: mesh.cull, ..Default::default() },
+                            geometry,
+                            depth,
                             coordinates: vk::EffectCoordinates::Canvas,
                         },
                     )
@@ -272,19 +327,15 @@ impl FxBuilder<'_, '_> {
                             geometry: vk::EffectGeometry::Quad,
                             depth: vk::EffectDepth::default(),
                             coordinates: vk::EffectCoordinates::Canvas,
-                            scene: (*presented && !self.mirror).then_some(vk::ScenePresent {
-                                blend: if bare_blend.is_some() {
-                                    vk::SceneBlend::Alpha
-                                } else {
-                                    self.quads[index].blend
-                                },
-                                depth_test: composite_depth_test,
-                            }),
+                            scene: (*presented && !self.mirror).then_some(scene_present),
                         },
                     )
                 };
                 match created {
                     Ok(pipe) => {
+                        if scene_draw.is_some() {
+                            blend_pass = Some(pipelines.len());
+                        }
                         metas.push(meta);
                         inputs.push(Vec::new());
                         pass_targets.push(pass.target.clone());
@@ -342,11 +393,16 @@ impl FxBuilder<'_, '_> {
                     *slots = slot_textures;
                 }
             }
-            if !effect.state.visible
-                && let Some(reason) = failed.take()
-            {
+            if let Some(reason) = failed.take() {
                 effect.state.available = false;
-                tracing::warn!(layer = %layer.name, effect = effect_index, %reason, "skwd-wall-vk: hidden effect unavailable");
+                tracing::warn!(layer = %layer.name, effect = effect_index, visible = effect.state.visible, %reason, "skwd-wall-vk: effect unavailable");
+                lost_targets.extend(
+                    fbos[fbo_offset..]
+                        .iter()
+                        .zip(&fbo_owners[fbo_offset..])
+                        .filter(|(_, owner)| owner.is_none())
+                        .map(|((name, _), _)| name.clone()),
+                );
                 for pipe in pipelines.drain(pass_offset..) {
                     self.renderer.destroy_effect_pipeline(pipe);
                 }
@@ -363,9 +419,10 @@ impl FxBuilder<'_, '_> {
                 swaps.truncate(swap_offset);
                 swap_owners.truncate(swap_offset);
                 self.skip(&layer.name, &reason)?;
-            }
-            if failed.is_some() {
-                break;
+            } else {
+                for target in effect.passes.iter().filter_map(|pass| pass.target.as_ref()) {
+                    lost_targets.remove(target);
+                }
             }
         }
         let planned = blend_pass.unwrap_or(pass_owner.len());
@@ -384,21 +441,8 @@ impl FxBuilder<'_, '_> {
             scratch.as_ref().is_some_and(|scratch| scratch[id.index()])
                 && (!mirror || !matches!(id, FxTargetId::Fbo(_)))
         };
-        if let Some(reason) = failed {
-            tracing::info!("skwd-wall-vk: effect skipped on {} ({reason})", layer.name);
-            for pipe in pipelines {
-                self.renderer.destroy_effect_pipeline(pipe);
-            }
-            self.rollback_uploads(first_texture);
-            self.quads[index].tint = fallback_tint(layer);
-            if let Some(blend) = chainless_blend(base_scene_blend(layer), bare_blend) {
-                self.quads[index].blend = blend;
-            }
-            self.skip(&layer.name, &reason)?;
-            return Ok(None);
-        }
         if pipelines.is_empty() {
-            self.rollback_uploads(first_texture);
+            self.rollback_uploads(&mark);
             self.quads[index].tint =
                 if !layer.passthrough && layer.effects.iter().all(|effect| !effect.state.visible) {
                     layer_tint(layer)
@@ -446,7 +490,7 @@ impl FxBuilder<'_, '_> {
             for pipe in pipelines {
                 self.renderer.destroy_effect_pipeline(pipe);
             }
-            self.rollback_uploads(first_texture);
+            self.rollback_uploads(&mark);
             self.quads[index].tint = fallback_tint(layer);
             if let Some(blend) = chainless_blend(base_scene_blend(layer), bare_blend) {
                 self.quads[index].blend = blend;
@@ -518,8 +562,7 @@ impl FxBuilder<'_, '_> {
             }
             let snapshot_slot = if layer.copy_background || needs_crop || is_text {
                 let slot_texture = self.renderer.create_view_slot()?;
-                self.textures.push(slot_texture);
-                Some(self.textures.len() - 1)
+                Some(self.textures.push(slot_texture))
             } else {
                 None
             };
@@ -577,8 +620,27 @@ impl FxBuilder<'_, '_> {
             if let Some(mesh) = input.mesh {
                 slot_texture.use_scene_mesh(mesh);
             }
-            let slot = self.textures.len();
-            self.textures.push(slot_texture);
+            let slot = self.textures.push(slot_texture);
+            let composite = match layer.composite.as_ref().filter(|_| !mirror) {
+                Some(pass) => Some((
+                    self.renderer.create_effect_pipeline_for(
+                        &pass.vertex,
+                        &pass.fragment,
+                        pass.hlsl.as_ref(),
+                        &pass.name,
+                        vk::EffectPipelineSpec {
+                            scene: Some(scene_present),
+                            ..vk::EffectPipelineSpec::quad(
+                                self.renderer.scene_format(),
+                                vk::SceneBlend::Copy,
+                                None,
+                            )
+                        },
+                    )?,
+                    paper_scene::effects::PassMeta::of(pass),
+                )),
+                None => None,
+            };
             let source_keyframes = input.source_keyframes;
             let source_dynamic = material_dynamic
                 || layer.material.as_ref().is_some_and(|material| {
@@ -610,6 +672,7 @@ impl FxBuilder<'_, '_> {
                 verts: staged_vertices.take(),
                 presentation: None,
                 presentation_inputs: Vec::new(),
+                composite,
                 inputs,
                 remap: (0..fbos.len()).map(std::cell::Cell::new).collect(),
                 fbos: fbos
@@ -653,11 +716,26 @@ impl FxBuilder<'_, '_> {
                 parked: None,
                 snapshot: false,
                 passthrough: layer.passthrough,
+                gate: if layer.effect_gated {
+                    layer
+                        .effects
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, effect)| !effect.blends())
+                        .map(|(index, _)| index)
+                        .collect()
+                } else {
+                    Vec::new()
+                },
                 copy_background: layer.copy_background,
                 base_scene_input: layer.base_scene_input,
                 base_blend: base_scene_blend(layer),
                 bare_blend,
-                mesh_blend: blend_pass.map(|pass| MeshBlend { pass, image: [image[0], image[1]] }),
+                mesh_blend: blend_pass.map(|pass| MeshBlend {
+                    pass,
+                    image: [image[0], image[1]],
+                    quad: input.mesh.is_none(),
+                }),
                 snapshot_slot,
                 crop: chain.next(),
                 crop_quad,
@@ -698,7 +776,7 @@ impl FxBuilder<'_, '_> {
                 if let Some(vertices) = staged_vertices {
                     self.renderer.destroy_quad_buffer(vertices);
                 }
-                self.rollback_uploads(first_texture);
+                self.rollback_uploads(&mark);
                 let reason = format!("{error:#}");
                 tracing::info!("skwd-wall-vk: effect skipped on {} ({reason})", layer.name);
                 self.quads[index].tint = fallback_tint(layer);

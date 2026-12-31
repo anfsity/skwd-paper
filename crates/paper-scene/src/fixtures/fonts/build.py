@@ -7,9 +7,10 @@ EM = 1000
 ASCENT = 800
 DESCENT = -200
 EPOCH = 2082844800
+HANG = -100
 
 
-def build(name, characters, mono):
+def build(name, characters, mono, hanging=""):
     cmap = {point: f"u{point:04X}" for point in characters}
     order = [".notdef", *cmap.values()]
     glyphs = {}
@@ -18,14 +19,16 @@ def build(name, characters, mono):
         point = next((point for point, value in cmap.items() if value == glyph), 0)
         width = 600 if mono else 900 if point == ord("W") else 300 if point in map(ord, "il1 ") else 600
         pen = TTGlyphPen(None)
+        hangs = chr(point) in hanging
+        left = HANG if hangs else 50
         if point != ord(" "):
-            pen.moveTo((50, 0))
+            pen.moveTo((left, 0))
             pen.lineTo((width - 50, 0))
             pen.lineTo((width - 50, 700))
-            pen.lineTo((50, 700))
+            pen.lineTo((left, 700))
             pen.closePath()
         glyphs[glyph] = pen.glyph()
-        metrics[glyph] = (width, 0)
+        metrics[glyph] = (width, HANG if hangs else 0)
     font = FontBuilder(EM, isTTF=True)
     font.setupGlyphOrder(order)
     font.setupCharacterMap(cmap)
@@ -46,3 +49,4 @@ if __name__ == "__main__":
     build("latin", range(32, 127), False)
     build("mono", range(32, 127), True)
     build("fallback", [32, 0x05D0, 0x05D1], False)
+    build("hanging", range(32, 127), False, hanging="j")

@@ -3,15 +3,15 @@ use super::model::StartFade;
 use super::readiness::{PresentationReadiness, signal_ready};
 use super::shared_support::*;
 use crate::dmabuf::{
-    DRM_MOD_INVALID, DRM_MOD_LINEAR, FOURCC_NV12, FOURCC_XR24, format_supported, format_usable,
-    preferred_tiled_modifiers, xr24_export_modifiers,
+    Colours, DRM_MOD_INVALID, DRM_MOD_LINEAR, FOURCC_NV12, FOURCC_XR24, Nv12Route,
+    format_supported, format_usable, preferred_tiled_modifiers, xr24_export_modifiers,
 };
 use crate::fill::{fill_mode, mode_uv};
 use crate::shared;
-use crate::timing::{Pacer, due};
+use crate::timing::{Display, Lag, Pacer, PresentClock, due, follower_commit};
 use crate::{ctl, decode, vk, wayland};
 use anyhow::{Context, Result};
-use paper_geom::FillMode;
+use paper_geom::{FillMode, View};
 use std::collections::BTreeMap;
 use std::time::Instant;
 
@@ -54,7 +54,8 @@ fn load_origin(
     }
     let source = decode::probe_dims(path).context("transition origin dimensions")?;
     let bounds = decode::still::texture_size(source, dims, fill_mode());
-    let image = decode::thumbnail::rgba_near(path, 0.0, bounds)?;
+    let (image, _) =
+        decode::thumbnail::rgba_near(path, decode::thumbnail::Moment::Within(0.0), bounds)?;
     RgbaStillSource::upload(renderer, &decode::still::StillPixels { image, source }, dims).map(Some)
 }
 
@@ -266,13 +267,17 @@ impl DirectNv12Backend {
         height: u32,
         modifiers: &[u64],
         allow_linear: bool,
+        route: Nv12Route,
     ) -> Result<vk::Nv12Export> {
         match self {
-            Self::Presenter(presenter) => {
-                presenter.create_nv12_export(width, height, modifiers, allow_linear)
-            }
+            Self::Presenter(presenter) => presenter.nv12_device().create_export(
+                ash::vk::Extent2D { width, height },
+                modifiers,
+                allow_linear,
+                route,
+            ),
             Self::Renderer(renderer) => {
-                renderer.create_nv12_export(width, height, modifiers, allow_linear)
+                renderer.create_nv12_export(width, height, modifiers, allow_linear, route)
             }
         }
     }
@@ -290,6 +295,13 @@ impl DirectNv12Backend {
                 renderer.copy_avvk_to_nv12(export, frame, width, height)?;
                 renderer.wait_render()
             }
+        }
+    }
+
+    fn retire_views(&mut self) -> Result<()> {
+        match self {
+            Self::Presenter(presenter) => presenter.retire_views(),
+            Self::Renderer(renderer) => renderer.retire_plane_views(),
         }
     }
 
@@ -335,6 +347,30 @@ impl DirectPresentation {
             }
         }
     }
+}
+
+fn export_crop(export: (u32, u32), surface: (u32, u32)) -> [u32; 4] {
+    let (x, y, width, height) =
+        paper_geom::fill_crop_rect(export.0, export.1, surface.0, surface.1);
+    [x, y, width, height]
+}
+
+struct Displayed<'a> {
+    fade: Option<&'a FadeState>,
+    photo: Option<&'a RgbaStillSource>,
+    still: Option<&'a RgbaStillSource>,
+    path: &'a str,
+    uv: [f32; 4],
+}
+
+fn displayed_view(shown: &Displayed<'_>, index: usize) -> View {
+    let (path, uv) = match shown.fade {
+        Some(fade) => {
+            (fade.path.as_str(), shown.photo.map_or(fade.uvs[index], |photo| photo.uvs[index]))
+        }
+        None => (shown.path, shown.still.map_or(shown.uv, |still| still.uvs[index])),
+    };
+    super::photo::shown_view(path, uv)
 }
 
 fn should_park_still(still: bool, fade_active: bool, swap_pending: bool, frames: u64) -> bool {
@@ -443,7 +479,8 @@ fn build_hybrid_nv12(
         return Err(anyhow::anyhow!("no importable NV12 dmabuf modifier"));
     }
     let mut exports = Vec::with_capacity(n_exports);
-    exports.push(renderer.create_nv12_export(dims.0, dims.1, &modifiers, linear)?);
+    let route = target.nv12_route();
+    exports.push(renderer.create_nv12_export(dims.0, dims.1, &modifiers, linear, route)?);
     let first = &exports[0];
     if !target.probe_nv12_import(
         first.fd,
@@ -467,6 +504,7 @@ fn build_hybrid_nv12(
             dims.1,
             &selected,
             exports[0].modifier == 0,
+            route,
         )?);
     }
     let buffers = (0..target.surface_count())
@@ -505,7 +543,8 @@ fn build_direct_nv12_ring(
     linear: bool,
 ) -> Result<DirectNv12Ring> {
     let mut exports = Vec::with_capacity(n_exports);
-    exports.push(backend.create_nv12_export(dims.0, dims.1, modifiers, linear)?);
+    let route = target.nv12_route();
+    exports.push(backend.create_nv12_export(dims.0, dims.1, modifiers, linear, route)?);
     let first = &exports[0];
     if !target.probe_nv12_import(
         first.fd,
@@ -529,6 +568,7 @@ fn build_direct_nv12_ring(
             dims.1,
             &selected,
             exports[0].modifier == 0,
+            route,
         )?);
     }
     let buffers = (0..target.surface_count())
@@ -886,25 +926,21 @@ fn present_nv12(
     target: &mut wayland::Target,
     buffers: &[Vec<wayland_client::protocol::wl_buffer::WlBuffer>],
     bi: usize,
+    colours: Colours,
+    commits: &[u64],
 ) -> Result<bool> {
     let now_ns = monotonic_ns();
     let surfaces: Vec<usize> =
         (0..buffers.len()).filter(|&si| !target.app.surfaces[si].closed).collect();
-    let due = surfaces.iter().copied().any(|si| target.commit_due_at(si, now_ns));
-    if due {
-        for si in surfaces {
-            let ring = &buffers[si];
-            target.attach_at(si, &ring[bi]);
-            target.request_presentation_feedback_at(si);
-            target.commit_at(si);
-        }
-    } else {
+    if !surfaces.iter().copied().any(|si| target.commit_due_at(si, now_ns)) {
         for si in surfaces {
             target.return_uncommitted_buffer_at(si, bi);
         }
+        target.flush()?;
+        return Ok(false);
     }
-    target.flush()?;
-    Ok(due)
+    let ready = surfaces.into_iter().map(|si| (si, &buffers[si][bi])).collect();
+    commit_in_order(target, ready, colours, commits)
 }
 
 fn build_shared_outputs(
@@ -939,7 +975,7 @@ fn build_shared_outputs(
         .iter()
         .map(|&(w, h)| {
             dec.map(|dec| {
-                let (vw, vh) = dec.dims();
+                let (vw, vh) = dec.shown_dims();
                 mode_uv(vw, vh, w, h)
             })
             .unwrap_or([1.0, 1.0, 0.0, 0.0])
@@ -986,11 +1022,11 @@ pub(super) fn run_nv12(
     let sd = shared::create(target.display_ptr()).context("shared device")?;
     if !sd.queue_sync {
         tracing::info!("skwd-wall-vk: FFmpeg queue callbacks unavailable, using software decode");
-        return run_shared_dmabuf_with(target, video, mute, volume, None, &sd, None, &signal_ready);
-    }
-    if !sd.foreign_queue {
+    } else if !sd.foreign_queue {
         tracing::info!("skwd-wall-vk: foreign queue ownership unavailable, using shm present");
-        return run_shared_dmabuf_with(target, video, mute, volume, None, &sd, None, &signal_ready);
+    }
+    if !sd.queue_sync || !sd.foreign_queue {
+        return present_plain(target, video, mute, volume, &sd, None);
     }
     let n_surf = target.surface_count();
     let mut backend = DirectNv12Backend::from_env(&sd)?;
@@ -1006,24 +1042,16 @@ pub(super) fn run_nv12(
     let mut retired = Vec::<DirectPresentation>::new();
     let mut next_base = DIRECT_NV12_BUFFER_BASE;
     'source: loop {
+        backend.retire_views()?;
         let decoder = decode::open_decoder(
             &decode::HardwareDecode::shared(&sd, &path),
             force_software_decode,
         )?;
-        if matches!(decoder, decode::AnyDecoder::Sw(_)) {
+        if !decoder.direct_presentable() {
             tracing::info!(
-                "skwd-wall-vk: nv12 direct-present cannot decode {path}, using dmabuf-present"
+                "skwd-wall-vk: nv12 direct-present cannot show {path}, using dmabuf-present"
             );
-            return run_shared_dmabuf_with(
-                target,
-                &path,
-                mute,
-                volume,
-                None,
-                &sd,
-                Some(ctl),
-                &signal_ready,
-            );
+            return present_plain(target, &path, mute, volume, &sd, Some(ctl));
         }
         let (vw, vh) = decoder.dims();
         let base = next_base;
@@ -1046,16 +1074,7 @@ pub(super) fn run_nv12(
                         tracing::info!(
                             "skwd-wall-vk: replacement NV12 ring unavailable ({err:#}), using dmabuf-present"
                         );
-                        return run_shared_dmabuf_with(
-                            target,
-                            &path,
-                            mute,
-                            volume,
-                            None,
-                            &sd,
-                            Some(ctl),
-                            &signal_ready,
-                        );
+                        return present_plain(target, &path, mute, volume, &sd, Some(ctl));
                     }
                     Err(err) => return Err(err),
                 };
@@ -1080,11 +1099,15 @@ pub(super) fn run_nv12(
         for si in 0..n_surf {
             target.set_viewport_cover(si, vw, vh)?;
         }
-        let (tx, rx) = std::sync::mpsc::sync_channel::<SendFrame>(1);
-        decode_thread(decoder, tx, "nv12 decode thread");
+        let origin = decoder.origin();
+        let mut playhead = crate::playhead::Report::new(origin, decoder.loop_length(), 1.0);
+        ctl.clock.set_timeline(decoder.loop_length(), 1.0);
+        let mut lag = Lag::new(decoder.loop_length());
+        let feed = Feed::start(decoder, "nv12 decode thread");
         let mut pacer = Pacer::new();
         let mut source_presented = false;
         let mut last_presented: Option<ffmpeg_the_third::frame::Video> = None;
+        let mut held = None;
         let backend_label = match &presentation {
             DirectPresentation::Vulkan(_) => backend.label(),
             DirectPresentation::Vaapi(_) => "VAAPI source DMA-BUF",
@@ -1105,11 +1128,12 @@ pub(super) fn run_nv12(
             }
             let was_paused = ctl.paused;
             if let Some(req) = ctl.poll() {
+                playhead.release();
                 ctl.swap_audio(&req.to, true);
                 tracing::info!("skwd-wall-vk: nv12 cut swap to {}", req.to);
                 path = req.to;
                 readiness.arm_swap();
-                drop(rx);
+                drop(feed);
                 retired.push(presentation);
                 continue 'source;
             }
@@ -1118,39 +1142,51 @@ pub(super) fn run_nv12(
             let idle_should_pause = target.app.idle && source_presented;
             if !idle_should_pause && idle_paused {
                 idle_paused = false;
-                if let Some(audio) = &mut ctl.audio {
-                    audio.set_pause(ctl.paused);
-                }
-                pacer = Pacer::new();
+                ctl.idle(false);
+                pacer.realign();
             }
             if idle_should_pause {
                 idle_paused = true;
-                if let Some(audio) = &mut ctl.audio {
-                    // Idle remains authoritative if an unpause command arrives while idle.
-                    audio.set_pause(true);
-                }
+                ctl.idle(true);
+                playhead.hold();
                 target.dispatch_wait_events(Instant::now() + std::time::Duration::from_secs(30))?;
                 continue;
             }
             if source_presented && ctl.paused && !ctl.freeze_pending() {
+                playhead.hold();
                 target.dispatch_wait_events(Instant::now() + std::time::Duration::from_secs(30))?;
                 continue;
             }
             if was_paused {
-                pacer = Pacer::new();
+                pacer.realign();
             }
-            let Ok(SendFrame(frame, pts)) = rx.recv() else {
-                if source_presented || path != video {
-                    return Ok(());
-                }
-                remove_free_buffers(target, presentation.range());
-                presentation.destroy_buffers();
-                return Err(anyhow::anyhow!("nv12 decode ended before the first frame"));
+            let SendFrame(frame, pts) = if let Some(waiting) = held.take() {
+                waiting
+            } else {
+                let Ok(next) = feed.rx.recv() else {
+                    if source_presented || path != video {
+                        return Ok(());
+                    }
+                    remove_free_buffers(target, presentation.range());
+                    presentation.destroy_buffers();
+                    return Err(anyhow::anyhow!("nv12 decode ended before the first frame"));
+                };
+                next
             };
+            let period_ns = refresh_ns(&target.app.surfaces[0]);
+            pacer.latency.presented(target.app.surfaces[0].feedbacks.drain(..), period_ns);
             let now = Instant::now();
-            let due = pacer.due(now, pts);
-            if due > now {
-                std::thread::sleep(due - now);
+            let refresh = std::time::Duration::from_nanos(period_ns);
+            let Some(due) = pacer.pace(&ctl.clock, now, pts - origin, refresh, source_presented)
+            else {
+                continue;
+            };
+            if source_presented && lag.missed(due) {
+                feed.skip.request(ctl.clock.at(Instant::now()));
+            }
+            if !wait_until_due(target, &ctl, due)? {
+                held = Some(SendFrame(frame, pts));
+                continue;
             }
             let acquired = match &mut presentation {
                 DirectPresentation::Vulkan(ring) => {
@@ -1179,18 +1215,9 @@ pub(super) fn run_nv12(
                         "skwd-wall-vk: NV12 source presentation unavailable ({err:#}), using dmabuf-present"
                     );
                     drop(frame);
-                    drop(rx);
+                    drop(feed);
                     retired.push(presentation);
-                    return run_shared_dmabuf_with(
-                        target,
-                        &path,
-                        mute,
-                        volume,
-                        None,
-                        &sd,
-                        Some(ctl),
-                        &signal_ready,
-                    );
+                    return present_plain(target, &path, mute, volume, &sd, Some(ctl));
                 }
             };
             let presentation_checkpoint = target.presentation_checkpoint();
@@ -1201,12 +1228,21 @@ pub(super) fn run_nv12(
                     continue;
                 }
                 if target.commit_due_at(si, now_ns) {
-                    let buffer = match &presentation {
-                        DirectPresentation::Vulkan(ring) => &ring.buffers[si][slot],
-                        DirectPresentation::Vaapi(ring) => &ring.slots[slot].buffers[si],
+                    let (buffer, colours) = match &presentation {
+                        DirectPresentation::Vulkan(ring) => {
+                            (&ring.buffers[si][slot], ring.exports[slot].colours())
+                        }
+                        DirectPresentation::Vaapi(ring) => (
+                            &ring.slots[slot].buffers[si],
+                            Colours::Picture {
+                                full_range: decode::picture::Picture::of(frame.video()).full_range,
+                            },
+                        ),
                     };
-                    target.attach_at(si, buffer);
-                    target.request_presentation_feedback_at(si);
+                    target.attach_at(si, buffer, colours);
+                    if target.request_presentation_feedback_at(si) && si == 0 {
+                        pacer.latency.drawn(now_ns);
+                    }
                     target.commit_at(si);
                     if let DirectPresentation::Vaapi(ring) = &mut presentation {
                         ring.slots[slot].pending_outputs[si] = true;
@@ -1218,6 +1254,7 @@ pub(super) fn run_nv12(
             }
             target.flush()?;
             if committed {
+                playhead.shown(pts, now_ns);
                 last_presented = Some(decode::retain_frame(frame.video())?);
             }
             if let DirectPresentation::Vaapi(ring) = &mut presentation
@@ -1246,70 +1283,57 @@ pub(super) fn run_shared_dmabuf(
     volume: u32,
     start_fade: Option<StartFade>,
 ) -> Result<()> {
+    let dims = target.sizes();
+    let start_fade = start_fade.map(|sf| sf.prefetch(video, &dims));
     let sd = shared::create(target.display_ptr()).context("shared device")?;
     tracing::info!("skwd-wall-vk: shared VkDevice accepted by ffmpeg");
-    run_shared_dmabuf_with(target, video, mute, volume, start_fade, &sd, None, &signal_ready)
-}
-
-pub(super) fn run_shared_dmabuf_with(
-    target: &mut wayland::Target,
-    video: &str,
-    mute: bool,
-    volume: u32,
-    start_fade: Option<StartFade>,
-    sd: &shared::SharedDevice,
-    ctl_override: Option<ctl::Ctl>,
-    on_ready: &dyn Fn(),
-) -> Result<()> {
-    run_shared_dmabuf_with_readiness(
+    run_shared_dmabuf_with(
         target,
         video,
         mute,
         volume,
         start_fade,
-        sd,
-        ctl_override,
-        on_ready,
+        &sd,
+        None,
+        &signal_ready,
         StartupReadiness::Presented,
     )
 }
 
-pub(super) fn run_shared_dmabuf_with_commit_ready(
+fn present_plain(
     target: &mut wayland::Target,
     video: &str,
     mute: bool,
     volume: u32,
-    start_fade: Option<StartFade>,
     sd: &shared::SharedDevice,
-    ctl_override: Option<ctl::Ctl>,
-    on_ready: &dyn Fn(),
+    ctl: Option<ctl::Ctl>,
 ) -> Result<()> {
-    run_shared_dmabuf_with_readiness(
+    run_shared_dmabuf_with(
         target,
         video,
         mute,
         volume,
-        start_fade,
+        None,
         sd,
-        ctl_override,
-        on_ready,
-        StartupReadiness::Committed,
+        ctl,
+        &signal_ready,
+        StartupReadiness::Presented,
     )
 }
 
 #[derive(Clone, Copy)]
-enum StartupReadiness {
+pub(super) enum StartupReadiness {
     Presented,
     Committed,
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_shared_dmabuf_with_readiness(
+pub(super) fn run_shared_dmabuf_with(
     target: &mut wayland::Target,
     video: &str,
     mute: bool,
     volume: u32,
-    start_fade: Option<StartFade>,
+    mut start_fade: Option<StartFade>,
     sd: &shared::SharedDevice,
     ctl_override: Option<ctl::Ctl>,
     on_ready: &dyn Fn(),
@@ -1317,7 +1341,9 @@ fn run_shared_dmabuf_with_readiness(
 ) -> Result<()> {
     let pattern = std::env::var("SKWD_VK_PATTERN").ok();
     let overlay = start_fade.as_ref().is_some_and(|sf| sf.overlay);
-    let mut transition_held = start_fade.as_ref().is_some_and(|sf| sf.held);
+    let held = start_fade.as_ref().is_some_and(|sf| sf.held);
+    let mut transition_held = held;
+    let mut reports_end = start_fade.as_ref().is_some_and(|sf| sf.reports_end);
     let force_software_decode = shared::software_decode_required(sd.software, sd.queue_sync);
     let mut shm_present = std::env::var("SKWD_VK_PRESENT").as_deref() == Ok("shm")
         || !format_usable(&target.app.dmabuf_formats, FOURCC_XR24)
@@ -1327,7 +1353,7 @@ fn run_shared_dmabuf_with_readiness(
         tracing::info!("skwd-wall-vk: foreign queue ownership unavailable, using shm present");
     }
     let n_surf = target.surface_count();
-    let dims: Vec<(u32, u32)> = (0..n_surf).map(|si| target.size_at(si)).collect();
+    let dims = target.sizes();
     let first_source = start_fade.as_ref().map(|sf| sf.from.clone());
     let origins = if start_fade.is_some() && !overlay {
         std::env::var(paper_control::TRANSITION_SOURCES_ENV)
@@ -1357,11 +1383,12 @@ fn run_shared_dmabuf_with_readiness(
         sd,
         force_software_decode,
         &dims,
+        start_fade.as_mut().and_then(|sf| sf.from_still.take()),
     )?;
     let speed = env_speed();
     let dmabuf_formats = target.app.dmabuf_formats.clone();
     let reuse_mode = std::env::var("SKWD_VK_REUSE_EXPORT").ok();
-    let source_dims = dec.as_ref().map(decode::AnyDecoder::dims);
+    let source_dims = dec.as_ref().map(decode::AnyDecoder::shown_dims);
     let reuse_source_dims =
         start_fade.as_ref().and_then(|_| decode::probe_dims(video)).or(source_dims);
     let n_exports: usize = std::env::var("SKWD_VK_BUFFERS")
@@ -1435,7 +1462,7 @@ fn run_shared_dmabuf_with_readiness(
         && matches!(fill_mode(), FillMode::Fill)
         && matches!(reuse_mode.as_deref(), None | Some("auto"));
     let hybrid_requested = hybrid_allowed
-        && matches!(dec.as_ref(), Some(decode::AnyDecoder::Vk(_)))
+        && matches!(dec.as_ref(), Some(decoder @ decode::AnyDecoder::Vk(_)) if decoder.direct_presentable())
         && source_dims
             .is_some_and(|(w, h)| w > 0 && h > 0 && w.is_multiple_of(2) && h.is_multiple_of(2));
     let mut hybrid = if hybrid_requested {
@@ -1481,9 +1508,17 @@ fn run_shared_dmabuf_with_readiness(
 
     pattern_check(&pattern, &exports)?;
     let mut still = dec.as_ref().map(|d| d.still()).unwrap_or(false);
-    let (tx, rx) = std::sync::mpsc::sync_channel::<SendFrame>(1);
-    let mut rx = rx;
-    spawn_decode(dec, tx);
+    let mut template = crate::playhead::Report::new(0.0, 0.0, speed);
+    if matches!(startup_readiness, StartupReadiness::Committed) {
+        let outputs: Vec<String> =
+            target.app.surfaces.iter().map(|surface| surface.name.clone()).collect();
+        template = template.per_output(&outputs);
+    }
+    let mut playhead = dec.as_ref().map(|dec| template.restart(dec.origin(), dec.loop_length()));
+    let mut origin = dec.as_ref().map_or(0.0, decode::AnyDecoder::origin);
+    let length = dec.as_ref().map_or(0.0, decode::AnyDecoder::loop_length);
+    let mut lag = Lag::new(length);
+    let mut feed = spawn_decode(dec);
     let mut ctl = match ctl_override {
         Some(ctl) => ctl,
         None => ctl::Ctl::start_opts(
@@ -1494,11 +1529,13 @@ fn run_shared_dmabuf_with_readiness(
             control_enabled_for_overlay(overlay, transition_held),
         ),
     };
+    ctl.clock.set_timeline(length, speed);
     target.ctl_fd = ctl.wake_fd();
     let mut fade: Option<FadeState> = None;
     let mut active_source = video.to_string();
     let mut pending_swap: Option<PendingSwap> = None;
     let mut readiness = PresentationReadiness::startup();
+    let mut start_from = String::new();
     if let Some(sf) = start_fade
         && pattern.is_none()
     {
@@ -1507,18 +1544,29 @@ fn run_shared_dmabuf_with_readiness(
                 .ok()
                 .map(|value| serde_json::from_str(&value))
                 .transpose()?,
+            analysis: std::env::var(paper_control::ANALYSIS_ENV)
+                .ok()
+                .map(|value| serde_json::from_str(&value))
+                .transpose()?,
             to: video.to_string(),
             duration_ms: sf.duration_ms,
             shader: sf.shader,
+            colours: None,
             properties: None,
+            not_before_ms: sf.not_before_ms,
         };
-        fade = start_swap(&req, sd, force_software_decode, &distinct, &dims);
+        fade = start_swap(&req, sd, force_software_decode, &distinct, &dims, sf.to_still);
+        start_from = sf.from;
         if fade.is_none() {
             tracing::info!("skwd-wall-vk: startup transition failed, keeping from-source");
         }
     }
-    let initial = next_pending(&rx, &pattern, 0)?;
-    let source_rgba = upload_rgba_still(&mut renderers[0], &initial.0, &distinct)?;
+    let initial = next_pending(&feed.rx, &pattern, 0)?;
+    let mut source_rgba = upload_rgba_still(&mut renderers[0], &initial.0, &distinct)?;
+    if let (Some(still), Some(fade)) = (source_rgba.as_mut(), &fade) {
+        let take = fade.analysis.as_ref();
+        super::dmabuf_helpers::place_recorded(still, &initial.0, take, &start_from, &distinct);
+    }
     let mut steady_rgba = None;
     let mut fade_rgba_a = if fade.is_some() {
         source_rgba
@@ -1537,20 +1585,15 @@ fn run_shared_dmabuf_with_readiness(
     };
     if let Some(fade) = &mut fade {
         super::drawing::prepare(&mut renderers[0], fade)?;
+        super::analysis::prepare(&mut renderers[0], fade, &start_from)?;
         ctl.swap_audio(&fade.path, !fade.still_b);
         prepare_transition_pipelines(
             &mut renderers,
             fade,
+            fade_rgba_b.as_ref(),
             fade_rgba_a.is_some() || fade_rgba_b.is_some() || !origin_textures.is_empty(),
         )?;
-        // Image decoding/upload is setup work, not part of the authored transition duration.
         fade.t0 = Instant::now();
-    }
-
-    fn mono_ns() -> u64 {
-        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
-        ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
     }
 
     let mut frames: u64 = 0;
@@ -1558,12 +1601,9 @@ fn run_shared_dmabuf_with_readiness(
     let hash_mode = std::env::var("SKWD_VK_HASH").is_ok();
     let mut pending: Option<(decode::RenderFrame, f64)> = Some(initial);
     let mut prev_pts = f64::NEG_INFINITY;
-    let mut wall_anchor: Option<(u64, f64)> = None;
-    let mut prev_commit_ns: u64 = 0;
-    let mut prev_step_ns: u64 = 0;
-    let mut base: Option<(u64, f64)> = None;
-    let mut scheduled_q: std::collections::VecDeque<u64> = std::collections::VecDeque::new();
-    let mut flip_hist: Vec<u64> = Vec::new();
+    let mut clock = PresentClock::new();
+    let immediate = vec![0; n_surf];
+    let mut commits = immediate.clone();
     let mut chosen: Vec<Option<usize>> = vec![None; distinct.len()];
     let mut anchor = 0usize;
     let mut old_pace: Option<(Instant, f64)> = None;
@@ -1588,6 +1628,7 @@ fn run_shared_dmabuf_with_readiness(
     let mut retired_outputs: Vec<RetiredOutputs> = Vec::new();
     let steady_origins = vec![None; n_surf];
     loop {
+        target.pump()?;
         let mut retired = 0;
         while retired < retired_outputs.len() {
             if target.scene_buffers_released(retired_outputs[retired].generation) {
@@ -1617,7 +1658,10 @@ fn run_shared_dmabuf_with_readiness(
             replacement.uvs = replacement
                 .distinct
                 .iter()
-                .map(|&(width, height)| mode_uv(frame.width(), frame.height(), width, height))
+                .map(|&(width, height)| {
+                    let (shown_width, shown_height) = decode::picture::shown_size(frame);
+                    mode_uv(shown_width, shown_height, width, height)
+                })
                 .collect();
             if let Some(source) = &mut steady_rgba {
                 source.uvs = replacement
@@ -1687,6 +1731,9 @@ fn run_shared_dmabuf_with_readiness(
         if let Some(req) = ctl.poll()
             && pattern.is_none()
         {
+            if let Some(playhead) = &mut playhead {
+                playhead.release();
+            }
             if let Some(active) = fade.take() {
                 tracing::info!("skwd-wall-vk: canceling active swap before replacement");
                 let drawing_effect = active.drawing.as_ref().and(active.effect);
@@ -1715,18 +1762,11 @@ fn run_shared_dmabuf_with_readiness(
             if let Some(staged) = pending_swap.take() {
                 staged.cancel();
             }
-            pending_swap = Some(begin_swap(
-                &req,
-                sd.hwdev,
-                sd.video_decode,
-                sd.render_node.clone(),
-                force_software_decode,
-                &dims,
-            ));
+            pending_swap = Some(begin_swap(&req, sd, force_software_decode, &dims, None));
         }
         target.sync_widgets(&mut ctl);
-        let photo_changed = if let Some(path) = ctl.drawing_photo.take()
-            && fade.as_ref().is_some_and(|active| active.drawing.is_some())
+        let photo_changed = if let Some(path) = ctl.take_photo.take()
+            && fade.as_ref().is_some_and(FadeState::holds_photos)
             && let Some(photo) = fade_rgba_b.as_mut()
         {
             match super::drawing::replace_photo(
@@ -1742,7 +1782,7 @@ fn run_shared_dmabuf_with_readiness(
                 }
                 Err(error) => {
                     crate::freeze::fail_requested(&mut ctl, &error);
-                    tracing::warn!(%error, "drawing photo update failed");
+                    tracing::warn!(%error, "take photo update failed");
                     false
                 }
             }
@@ -1751,6 +1791,10 @@ fn run_shared_dmabuf_with_readiness(
         };
         if let Some(outputs) = ctl.retained_outputs.take() {
             target.retain_outputs(&outputs)?;
+            template.retain(&outputs);
+            if let Some(playhead) = &mut playhead {
+                playhead.retain(&outputs);
+            }
             if target.app.closed {
                 return Ok(());
             }
@@ -1759,6 +1803,10 @@ fn run_shared_dmabuf_with_readiness(
             ctl.frozen_at = Some(Instant::now());
         }
         if std::mem::take(&mut ctl.reveal) && target.reveal_prepared()? {
+            on_ready();
+        }
+        if std::mem::take(&mut ctl.blank) {
+            target.blank()?;
             on_ready();
         }
         resume_fade(&mut fade, frozen_at, &ctl);
@@ -1773,70 +1821,101 @@ fn run_shared_dmabuf_with_readiness(
                     .context("snapshot output unavailable")?;
                 let surface = &target.app.surfaces[si];
                 let renderer = &mut renderers[ridx[si]];
-                let frame = last_presented.as_ref().context("snapshot before presentation")?;
-                let size =
-                    if presenting_nv12 { (frame.width(), frame.height()) } else { render_dims[si] };
+                let frame = last_presented.as_ref().ok_or(crate::freeze::NotPresented)?;
+                let size = render_dims[si];
                 let frame = decode::RenderFrame::plain(decode::retain_frame(frame)?);
                 if needs_frame_slot(&frame) {
                     ensure_frame_slot(&mut slot, renderer, &frame, 0.0)?;
                 }
-                let mut export = renderer.create_export_image_opts(size.0, size.1, false)?;
-                let render_target = renderer.create_render_target(size.0, size.1)?;
-                let uv = if presenting_nv12 { [1.0, 1.0, 0.0, 0.0] } else { uvs[ridx[si]] };
-                render_video(
-                    renderer,
-                    &render_target,
-                    &mut export,
-                    &frame,
-                    uv,
-                    (!presenting_nv12).then_some(fade.as_ref()).flatten(),
-                    last_presented_mix,
+                let uv = uvs[ridx[si]];
+                let view = displayed_view(
+                    &Displayed {
+                        fade: fade
+                            .as_ref()
+                            .filter(|_| !presenting_nv12 && last_presented_mix.is_some()),
+                        photo: fade_rgba_b.as_ref(),
+                        still: steady_rgba.as_ref(),
+                        path: &active_source,
+                        uv,
+                    },
                     ridx[si],
-                    slot.as_ref(),
-                    sw_b.as_ref(),
-                    RgbaOrigins {
-                        shared: fade_rgba_a.as_ref().or(steady_rgba.as_ref()),
-                        outputs: &origin_textures,
-                    }
-                    .get(ridx[si]),
-                    fade_rgba_b.as_ref(),
-                )?;
-                let pixels = read_rgba_export(renderer, &export, size)?;
+                );
+                let crop = if presenting_nv12 {
+                    reuse_export.then(|| export_crop(size, (surface.width, surface.height)))
+                } else {
+                    surface.source
+                };
+                let pixels = capture_rgba(renderer, size, |renderer, render_target, export| {
+                    render_video(
+                        renderer,
+                        render_target,
+                        export,
+                        &frame,
+                        uv,
+                        (!presenting_nv12).then_some(fade.as_ref()).flatten(),
+                        last_presented_mix,
+                        ridx[si],
+                        slot.as_ref(),
+                        sw_b.as_ref(),
+                        RgbaOrigins {
+                            shared: fade_rgba_a.as_ref().or(steady_rgba.as_ref()),
+                            outputs: &origin_textures,
+                        }
+                        .get(ridx[si]),
+                        fade_rgba_b.as_ref(),
+                    )
+                })?;
                 crate::freeze::write_view_requested(
                     &mut ctl,
                     pixels,
                     target.size_at(si),
-                    surface.source,
+                    crop,
+                    Some(view),
                 )?;
                 Ok(())
             })();
             finish_snapshot(&mut ctl, &mut slot, &renderers[0], captured);
         } else if ctl.freeze_pending()
-            && fade.as_ref().is_some_and(|active| active.drawing.is_some())
+            && fade.as_ref().is_some_and(FadeState::holds_photos)
             && let (Some(frame), Some(progress)) = (&last_presented, last_presented_mix)
         {
             let captured = (|| -> Result<()> {
                 let (width, height) = render_dims[0];
                 let renderer = &mut renderers[0];
-                let mut export = renderer.create_export_image_opts(width, height, false)?;
-                let target = renderer.create_render_target(width, height)?;
                 let frame = decode::RenderFrame::plain(decode::retain_frame(frame)?);
-                render_video(
-                    renderer,
-                    &target,
-                    &mut export,
-                    &frame,
-                    uvs[0],
-                    fade.as_ref(),
-                    Some(progress),
+                let pixels =
+                    capture_rgba(renderer, (width, height), |renderer, target, export| {
+                        render_video(
+                            renderer,
+                            target,
+                            export,
+                            &frame,
+                            uvs[0],
+                            fade.as_ref(),
+                            Some(progress),
+                            0,
+                            sw_a.as_ref(),
+                            sw_b.as_ref(),
+                            fade_rgba_a.as_ref(),
+                            fade_rgba_b.as_ref(),
+                        )
+                    })?;
+                let view = displayed_view(
+                    &Displayed {
+                        fade: fade.as_ref(),
+                        photo: fade_rgba_b.as_ref(),
+                        still: None,
+                        path: &active_source,
+                        uv: uvs[0],
+                    },
                     0,
-                    sw_a.as_ref(),
-                    sw_b.as_ref(),
-                    fade_rgba_a.as_ref(),
-                    fade_rgba_b.as_ref(),
+                );
+                crate::freeze::write_rgba_requested(
+                    &mut ctl,
+                    (width, height),
+                    pixels.as_raw(),
+                    Some(view),
                 )?;
-                let pixels = read_rgba_export(renderer, &export, (width, height))?;
-                crate::freeze::write_rgba_requested(&mut ctl, width, height, pixels.as_raw())?;
                 Ok(())
             })();
             if let Err(error) = captured {
@@ -1851,6 +1930,13 @@ fn run_shared_dmabuf_with_readiness(
                 state.cancel();
                 continue;
             }
+            if let Err(error) =
+                super::analysis::prepare(&mut renderers[0], &mut state, &active_source)
+            {
+                tracing::warn!(path = %state.path, %error, "analysis swap rejected");
+                state.cancel();
+                continue;
+            }
             ctl.swap_audio(&state.path, !state.still_b);
             active_source.clone_from(&state.path);
             fade_rgba_a = steady_rgba.take();
@@ -1859,6 +1945,7 @@ fn run_shared_dmabuf_with_readiness(
             prepare_transition_pipelines(
                 &mut renderers,
                 fade.as_ref().unwrap(),
+                fade_rgba_b.as_ref(),
                 fade_rgba_a.is_some() || fade_rgba_b.is_some(),
             )?;
             fade.as_mut().unwrap().t0 = Instant::now();
@@ -1889,39 +1976,36 @@ fn run_shared_dmabuf_with_readiness(
             && frames > 0
         {
             idle_paused = true;
-            if let Some(audio) = &mut ctl.audio {
-                // Idle remains authoritative if an unpause command arrives while idle.
-                audio.set_pause(true);
+            ctl.idle(true);
+            if let Some(playhead) = &mut playhead {
+                playhead.hold();
             }
             target.dispatch_wait_events(Instant::now() + std::time::Duration::from_secs(30))?;
             continue;
         }
         if idle_paused {
             idle_paused = false;
-            if let Some(audio) = &mut ctl.audio {
-                audio.set_pause(ctl.paused);
-            }
-            base = None;
-            wall_anchor = None;
-            scheduled_q.clear();
+            ctl.idle(false);
+            clock.rebase();
         }
         if last_presented.is_some()
             && !surface_changed
             && ctl.render_paused(fade.is_some() || pending_swap.is_some())
             && !ctl.freeze_pending()
         {
-            target.dispatch_wait_events(Instant::now() + std::time::Duration::from_secs(30))?;
+            if let Some(playhead) = &mut playhead {
+                playhead.hold();
+            }
+            target.dispatch_wait_events(ctl.wake_by())?;
             continue;
         }
         if was_paused {
-            base = None;
-            wall_anchor = None;
-            scheduled_q.clear();
+            clock.rebase();
         }
         if !surface_changed
             && should_park_still(still, fade.is_some(), pending_swap.is_some(), frames)
         {
-            if overlay {
+            if overlay && !held {
                 tracing::info!("skwd-wall-vk: overlay transition complete, exiting");
                 return Ok(());
             }
@@ -1947,11 +2031,12 @@ fn run_shared_dmabuf_with_readiness(
         }
         if fading {
             last_fade_render = Some(Instant::now());
+            ctl.clock.position(monotonic_ns());
         } else {
             last_fade_render = None;
         }
         if pending.is_none() {
-            match next_pending(&rx, &pattern, frames) {
+            match next_pending(&feed.rx, &pattern, frames) {
                 Ok(frame) => pending = Some(frame),
                 Err(error) if promote_transition_target(&mut fade, &mut pending) => {
                     tracing::info!(
@@ -1967,7 +2052,7 @@ fn run_shared_dmabuf_with_readiness(
             let elapsed = t0.elapsed().as_secs_f64();
             loop {
                 if queued_old.is_none() {
-                    queued_old = rx.try_recv().ok().map(|SendFrame(nf, np)| (nf, np));
+                    queued_old = feed.rx.try_recv().ok().map(|SendFrame(nf, np)| (nf, np));
                 }
                 let Some((_, np)) = &queued_old else { break };
                 let np = *np;
@@ -1991,7 +2076,7 @@ fn run_shared_dmabuf_with_readiness(
         if !fading && !still && frames > 0 {
             let (frame, pts) = pending.as_ref().map(|(nf, np)| (nf, *np)).unwrap();
             let content = content_hash(frame);
-            if content.is_some() && content == prev_content {
+            if repeats_content(repaint, pattern.as_deref(), content, prev_content) {
                 let delta = (pts - prev_pts) / speed;
                 let step = if delta > 0.0 { delta.min(1.0) } else { 1.0 / 24.0 };
                 target.dispatch_until(Instant::now() + std::time::Duration::from_secs_f64(step))?;
@@ -2007,26 +2092,12 @@ fn run_shared_dmabuf_with_readiness(
                         "skwd-wall-vk: static content resumed after {skip_streak} skipped frames"
                     );
                     skip_streak = 0;
-                    base = None;
-                    wall_anchor = None;
-                    scheduled_q.clear();
+                    clock.rebase();
                 }
             }
         }
 
-        retarget_anchor(
-            target,
-            &mut anchor,
-            &mut base,
-            &mut wall_anchor,
-            &mut scheduled_q,
-            &mut flip_hist,
-        );
-        // A video transition normally renders through XR24 so the shader can
-        // sample and combine both sources. Its exact terminal frame should,
-        // however, use the same NV12 presentation path as steady playback.
-        // Besides avoiding one more colour conversion, this prevents a small
-        // matrix/range correction when ownership changes after the fade.
+        retarget_anchor(target, &mut anchor, &mut clock);
         let terminal_video_frame = fading
             && fade_mix.is_some_and(|mix| mix >= 1.0)
             && fade.as_ref().is_some_and(|state| !state.still_b);
@@ -2038,30 +2109,41 @@ fn run_shared_dmabuf_with_readiness(
         };
         let frame_dims = (frame.width(), frame.height());
         if !fading {
-            let now = mono_ns();
-            let commit_at_ns = commit_at(
-                &mut target.app.surfaces[anchor],
-                now,
-                pts,
-                prev_pts,
-                speed,
-                &mut base,
-                &mut wall_anchor,
-                &mut scheduled_q,
-                &mut flip_hist,
-                prev_commit_ns,
-                prev_step_ns,
-            );
-            prev_step_ns = step_ns(pts, prev_pts, speed, prev_step_ns);
-            prev_commit_ns = commit_at_ns;
+            let now = monotonic_ns();
+            let surface = &mut target.app.surfaces[anchor];
+            let display =
+                Display { now, last_flip: surface.last_flip_ns, refresh: refresh_ns(surface) };
+            let feedback = surface.feedbacks.drain(..);
+            let slot = clock.schedule(&ctl.clock, pts - origin, display, feedback);
+            if frames > 0 && lag.behind(slot.behind, now) {
+                feed.skip.request(ctl.clock.position(now));
+            }
+            if slot.late && frames > 0 {
+                prev_pts = pts;
+                pending = None;
+                continue;
+            }
+            if let Some(playhead) = &mut playhead {
+                playhead.shown(pts, slot.shown);
+            }
+            for (si, surface) in target.app.surfaces.iter().enumerate() {
+                let display =
+                    Display { now, last_flip: surface.last_flip_ns, refresh: refresh_ns(surface) };
+                commits[si] = if si == anchor {
+                    slot.commit
+                } else {
+                    follower_commit(&ctl.clock, pts - origin, display).unwrap_or(slot.commit)
+                };
+            }
+            let first = commits.iter().copied().min().unwrap_or(now);
             target.dispatch_until(
-                Instant::now()
-                    + std::time::Duration::from_nanos(commit_at_ns - now.min(commit_at_ns)),
+                Instant::now() + std::time::Duration::from_nanos(first - now.min(first)),
             )?;
         }
         let can_use_nv12 = ((!fading && !still) || terminal_video_frame)
             && !hybrid_copy_failed
             && is_vulkan_frame(frame)
+            && decode::picture::Picture::of(frame) == decode::picture::Picture::default()
             && frame_dims.0.is_multiple_of(2)
             && frame_dims.1.is_multiple_of(2);
         if can_use_nv12
@@ -2164,7 +2246,7 @@ fn run_shared_dmabuf_with_readiness(
                 frame_dims.1,
             );
             match copied {
-                Ok(()) => Some(global_bi),
+                Ok(()) => Some((global_bi, state.exports[local_bi].colours())),
                 Err(err) => {
                     add_free_buffers(target, global_bi..global_bi + 1);
                     hybrid_copy_failed = true;
@@ -2275,7 +2357,7 @@ fn run_shared_dmabuf_with_readiness(
                 )?;
             }
             target.request_frame_at(anchor);
-            let committed = present_all(target, &buffers, &chosen, &ridx, n_surf)?;
+            let committed = present_all(target, &buffers, &chosen, &ridx, &immediate)?;
             presenting_nv12 = false;
             target.wait_frame(Instant::now() + std::time::Duration::from_millis(50))?;
             committed
@@ -2297,12 +2379,13 @@ fn run_shared_dmabuf_with_readiness(
                     &render_dims,
                 )?;
             }
-            if let Some(bi) = nv_bi {
-                let committed = present_nv12(target, &buffers, bi)?;
+            let at = if fading { &immediate } else { &commits };
+            if let Some((bi, colours)) = nv_bi {
+                let committed = present_nv12(target, &buffers, bi, colours, at)?;
                 presenting_nv12 = true;
                 committed
             } else {
-                let committed = present_all(target, &buffers, &chosen, &ridx, n_surf)?;
+                let committed = present_all(target, &buffers, &chosen, &ridx, at)?;
                 presenting_nv12 = false;
                 committed
             }
@@ -2327,7 +2410,7 @@ fn run_shared_dmabuf_with_readiness(
             }
             repaint = false;
             last_presented_mix = fade_mix;
-            last_presented = Some(decode::retain_frame(frame.video())?);
+            last_presented = presented_frame(pattern.as_deref(), frame.video())?;
         }
         if ready && target.hidden {
             ctl.set_paused(true);
@@ -2345,7 +2428,10 @@ fn run_shared_dmabuf_with_readiness(
             transition_held = false;
         }
         if committed && fade_mix.is_some() {
-            fade.as_mut().unwrap().note_committed(ctl.frozen_at.unwrap_or_else(Instant::now));
+            let active = fade.as_mut().unwrap();
+            if !ctl.hold_until(active.not_before_ms.take()) {
+                active.note_committed(ctl.frozen_at.unwrap_or_else(Instant::now));
+            }
         }
         if should_release_source_frame(still, fading) {
             pending = None;
@@ -2353,20 +2439,24 @@ fn run_shared_dmabuf_with_readiness(
 
         prev_pts = pts;
         let finishing_fade = committed && fade_mix.is_some_and(|mix| mix >= 1.0);
+        if finishing_fade {
+            let span = fade.as_ref().and_then(|state| state.span);
+            playhead = span.map(|(origin, duration)| template.restart(origin, duration));
+            if let Some((start, duration)) = span {
+                origin = start;
+                lag = Lag::new(duration);
+                ctl.clock.set_timeline(duration, speed);
+            }
+        }
         complete_swap(
             committed.then_some(fade_mix).flatten(),
             &mut fade,
             &mut renderers,
-            &mut rx,
+            &mut feed,
             &mut pending,
             &mut uvs,
-            &mut base,
-            &mut wall_anchor,
-            &mut scheduled_q,
-            &mut flip_hist,
+            &mut clock,
             &mut prev_pts,
-            &mut prev_commit_ns,
-            &mut prev_step_ns,
             &mut sw_a,
             &mut sw_b,
             &mut still,
@@ -2383,6 +2473,10 @@ fn run_shared_dmabuf_with_readiness(
                 renderers[0].destroy_scene_texture(source.texture);
             }
             steady_rgba = fade_rgba_b.take();
+            if std::mem::take(&mut reports_end) {
+                tracing::info!("skwd-wall-vk: held transition complete");
+                on_ready();
+            }
         }
         frames += 1;
         if frames == 1 && committed {
@@ -2391,7 +2485,7 @@ fn run_shared_dmabuf_with_readiness(
             );
         }
         if frames.is_multiple_of(240) {
-            report_flips(&target.app.surfaces[anchor], &mut flip_hist, frames, &mut report);
+            report_flips(&target.app.surfaces[anchor], &mut clock.flips, frames, &mut report);
         }
     }
 }

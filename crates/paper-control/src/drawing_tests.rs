@@ -1,16 +1,17 @@
 use super::*;
+use crate::artifact::source_hash;
+use std::time::UNIX_EPOCH;
 
 fn fixture() -> (tempfile::TempDir, DrawingTransition, PathBuf, serde_json::Value) {
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("source.png");
     std::fs::write(&source, b"source").unwrap();
-    std::fs::write(dir.path().join("drawing.png"), b"texture").unwrap();
-    std::fs::write(dir.path().join("strokes.bin"), b"strokes").unwrap();
+    std::fs::write(dir.path().join("maps.skm"), b"maps").unwrap();
     let metadata = std::fs::metadata(&source).unwrap();
     let manifest = serde_json::json!({
-        "version": 3,
+        "version": 4,
         "source": {"path":source,"size":metadata.len(),"mtime_ns":metadata.modified().unwrap().duration_since(UNIX_EPOCH).unwrap().as_nanos(),"sha256":source_hash(&source).unwrap()},
-        "width":64,"height":32,"texture":"drawing.png","strokes":"strokes.bin","timing_width":32,"timing_height":16,"focus":[0.3,0.6]
+        "width":64,"height":32,"maps":"maps.skm","timing_width":32,"timing_height":16,"focus":[0.3,0.6]
     });
     let transition = DrawingTransition {
         artifact: dir.path().join("manifest.json"),
@@ -24,11 +25,10 @@ fn fixture() -> (tempfile::TempDir, DrawingTransition, PathBuf, serde_json::Valu
 #[test]
 fn accepts_matching_source() {
     let (_dir, transition, source, _) = fixture();
-    let (manifest, texture, strokes) = transition.load(&source).unwrap();
+    let (manifest, maps) = transition.load(&source).unwrap();
     assert_eq!((manifest.width, manifest.height), (64, 32));
     assert_eq!((manifest.timing_width, manifest.timing_height), (32, 16));
-    assert_eq!(texture.file_name().unwrap(), "drawing.png");
-    assert_eq!(strokes.file_name().unwrap(), "strokes.bin");
+    assert_eq!(maps.file_name().unwrap(), "maps.skm");
 }
 
 #[test]
@@ -41,16 +41,15 @@ fn rejects_stale_source() {
 #[test]
 fn rejects_invalid_artifacts() {
     for (field, value) in [
-        ("version", serde_json::json!(1)),
         ("version", serde_json::json!(2)),
-        ("version", serde_json::json!(4)),
+        ("version", serde_json::json!(3)),
+        ("version", serde_json::json!(5)),
         ("width", serde_json::json!(4097)),
         ("height", serde_json::json!(0)),
         ("timing_width", serde_json::json!(0)),
         ("timing_height", serde_json::json!(4097)),
-        ("strokes", serde_json::json!("../strokes.bin")),
-        ("texture", serde_json::json!("../drawing.png")),
-        ("texture", serde_json::json!("/drawing.png")),
+        ("maps", serde_json::json!("../maps.skm")),
+        ("maps", serde_json::json!("/maps.skm")),
         ("focus", serde_json::json!([1.1, 0.0])),
     ] {
         let (_dir, transition, source, mut manifest) = fixture();
@@ -60,12 +59,13 @@ fn rejects_invalid_artifacts() {
     }
 }
 
+#[cfg(unix)]
 #[test]
-fn rejects_texture_symlink() {
+fn rejects_maps_symlink() {
     let (dir, transition, source, mut manifest) = fixture();
     let outside = tempfile::NamedTempFile::new().unwrap();
     std::os::unix::fs::symlink(outside.path(), dir.path().join("escape.png")).unwrap();
-    manifest["texture"] = serde_json::json!("escape.png");
+    manifest["maps"] = serde_json::json!("escape.png");
     std::fs::write(&transition.artifact, serde_json::to_vec(&manifest).unwrap()).unwrap();
     assert!(transition.load(&source).is_err());
 }

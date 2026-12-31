@@ -31,6 +31,7 @@ pub enum DepthOrder {
     #[default]
     Less,
     Greater,
+    LessOrEqual,
 }
 
 impl DepthOrder {
@@ -38,12 +39,13 @@ impl DepthOrder {
         match self {
             Self::Less => vk::CompareOp::LESS,
             Self::Greater => vk::CompareOp::GREATER,
+            Self::LessOrEqual => vk::CompareOp::LESS_OR_EQUAL,
         }
     }
 
     pub(super) fn clear(self) -> f32 {
         match self {
-            Self::Less => 1.0,
+            Self::Less | Self::LessOrEqual => 1.0,
             Self::Greater => 0.0,
         }
     }

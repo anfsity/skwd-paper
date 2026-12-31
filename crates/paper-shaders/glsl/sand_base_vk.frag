@@ -1,4 +1,3 @@
-#version 450
 layout(location = 0) in vec2 v_uv;
 layout(push_constant) uniform PC {
     vec2 u_res;
@@ -6,10 +5,11 @@ layout(push_constant) uniform PC {
     int u_style;
     int u_pid_base;
     int u_fill;
-    int u_rgba_a;
-    int u_rgba_b;
+    int u_picture_a;
+    int u_picture_b;
     vec4 u_uv_a;
     vec4 u_uv_b;
+    uint u_texels[4];
 };
 layout(set = 0, binding = 0) uniform sampler2D luma_a;
 layout(set = 0, binding = 1) uniform sampler2D chroma_a;
@@ -29,22 +29,18 @@ uint uh(uint x) {
 float hp(uint id, uint salt) {
     return float(uh(id * 0x9e3779b9u + salt * 0x85ebca6bu)) / 4294967296.0;
 }
-vec3 nv12(float y, vec2 c) {
-    float yf = (y - 16.0 / 255.0) * (255.0 / 219.0);
-    float u = c.x - 0.5;
-    float v = c.y - 0.5;
-    return clamp(vec3(yf + 1.5748 * v, yf - 0.1873 * u - 0.4681 * v, yf + 1.8556 * u), 0.0, 1.0);
-}
 vec3 side_a(vec2 uv) {
     vec2 ua = uv * u_uv_a.xy + u_uv_a.zw;
     if (u_fill == 1 && (any(lessThan(ua, vec2(0.0))) || any(greaterThan(ua, vec2(1.0))))) {
         return vec3(0.0);
     }
     if (u_fill == 2) ua = fract(ua);
-    if (u_rgba_a == 1) {
+    ua = texel_uv(ua, u_texels[0], u_texels[1]);
+    if (u_picture_a == PICTURE_RGBA) {
         return texture(luma_a, ua).rgb;
     }
-    return nv12(texture(luma_a, ua).r, texture(chroma_a, ua).rg);
+    ua = picture_uv(ua, u_picture_a);
+    return picture_rgb(texture(luma_a, ua).r, texture(chroma_a, ua).rg, u_picture_a);
 }
 vec3 side_b(vec2 uv) {
     vec2 ub = uv * u_uv_b.xy + u_uv_b.zw;
@@ -52,10 +48,12 @@ vec3 side_b(vec2 uv) {
         return vec3(0.0);
     }
     if (u_fill == 2) ub = fract(ub);
-    if (u_rgba_b == 1) {
+    ub = texel_uv(ub, u_texels[2], u_texels[3]);
+    if (u_picture_b == PICTURE_RGBA) {
         return texture(luma_b, ub).rgb;
     }
-    return nv12(texture(luma_b, ub).r, texture(chroma_b, ub).rg);
+    ub = picture_uv(ub, u_picture_b);
+    return picture_rgb(texture(luma_b, ub).r, texture(chroma_b, ub).rg, u_picture_b);
 }
 void main() {
     vec2 uvp = clamp(v_uv, vec2(0.0), vec2(1.0));

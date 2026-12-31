@@ -118,7 +118,7 @@ fn scripted_frames_present_immediately_with_original_object_identity() {
             assert!(group.update_properties(
                 &mut source,
                 &directory,
-                &paper_scene::model::Properties::from([("frame".into(), vec![frame])]),
+                &paper_scene::model::Properties::from([("frame".into(), vec![frame].into())]),
                 &mut ctl,
             ));
             assert_eq!(pixel(&mut group), expected, "playing={playing}, frame={frame}");
@@ -193,4 +193,21 @@ fn streamed_frames_upload() {
     }
     assert_eq!(seen[0], [[255, 0, 0], [0, 255, 0], [255, 0, 0]]);
     assert_eq!(seen[1], seen[0]);
+}
+
+#[test]
+#[ignore = "requires Vulkan"]
+fn block_stream_uploads() {
+    let root = fixture(false);
+    let package = paper_scene::pkg::Package::open(&root.path().join("scene.pkg")).unwrap();
+    let mut model = paper_scene::model::load_from_dir(&package, root.path()).unwrap();
+    let shared = crate::shared::test_device();
+    let group = build_group(&shared, &mut model, true, &[(64, 64)], FillMode::Fit).unwrap();
+    let format = paper_scene::tex::PixelFormat::Bc3;
+    let stream = group.renderer.create_frame_stream(6, 10, format).unwrap();
+    let blocks = format.level_bytes(6, 10).unwrap();
+    group.renderer.upload_frame(&stream, &vec![u8::MAX; blocks]).unwrap();
+    assert!(group.renderer.upload_frame(&stream, &vec![u8::MAX; 6 * 10 * 4]).is_err());
+    drop(stream);
+    group.destroy();
 }

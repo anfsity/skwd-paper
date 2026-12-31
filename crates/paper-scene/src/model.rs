@@ -11,6 +11,7 @@ pub use camera_object::{CameraSource, CameraView, Placement, active_camera_view,
 pub mod fog;
 pub(crate) mod hdr;
 pub mod lighting;
+mod material_scripts;
 pub mod mesh;
 mod models;
 mod objects;
@@ -19,6 +20,8 @@ pub mod script;
 pub(crate) mod shape;
 pub(crate) mod texture_cache;
 
+const PROPERTY_TYPE_FIELD: &str = "type";
+const USER_SHORTCUT_KIND: &str = "usershortcut";
 pub const MAX_SCENE_TEXTURE_BYTES: usize = 1536 * 1024 * 1024;
 pub const MAX_SCENE_OBJECTS: usize = 16_384;
 pub const IMAGE_UV_INSET: f32 = 0.15;
@@ -31,9 +34,11 @@ pub(crate) const PROJECTION_FIELD: &str = "orthogonalprojection";
 pub(crate) const PROJECTION_AUTO: &str = "auto";
 pub(crate) const PROJECTION_WIDTH: &str = "width";
 pub(crate) const PROJECTION_HEIGHT: &str = "height";
+const DEFAULT_CANVAS: [f32; 2] = [1920.0, 1080.0];
 const CAMERA_FIELD: &str = "camera";
 const CAMERA_IMAGE_GRAPH_GAP: &str = "authored camera image graph unsupported";
 const DEPTH_COMPOSITE_GAP: &str = "depth-tested effect composite unsupported";
+const PERSPECTIVE_IMAGE_GAP: &str = "perspective image layer in a 3D scene is not drawn";
 const MESH_CAMERA_UNAVAILABLE: &str = "mesh camera unavailable";
 const REFLECTION_SOURCE_UNSUPPORTED: &str = "non-mesh reflection source unsupported";
 const REFLECTED_MOTION_GAP: &str = "animated mesh missing from reflection";
@@ -69,6 +74,7 @@ pub(crate) const MESH_FIELD: &str = "model";
 const SKIN_FIELD: &str = "skin";
 const DEPENDENCIES_FIELD: &str = "dependencies";
 pub(crate) const MESH_MORPH_GAP: &str = "skeletal mesh morph section unsupported";
+const BLEND_SHAPE_SETTER: &str = "setBlendShapeWeight";
 const RESOLVED_FRAME_GAP: &str = "mesh resolved frame buffer unsupported";
 const DEGENERATE_MESH_GAP: &str = "degenerate mesh pose unsupported";
 const VARIANT_CONDITION_FIELD: &str = "condition";
@@ -79,8 +85,10 @@ const VISUAL_FIELDS: [&str; 6] =
     [IMAGE_FIELD, MESH_FIELD, PARTICLE_FIELD, "text", "light", shape::FIELD];
 const DEFAULT_LAYER_NAME: &str = "object";
 const DIAGNOSTIC_SEPARATOR: &str = "; ";
+const PUPPET_FALLBACK: &str = "drawn as a plain image";
 const MODEL_AUTOSIZE_FIELD: &str = "autosize";
 const MODEL_FULLSCREEN_FIELD: &str = "fullscreen";
+const PATH_DEFORM_FIELDS: [&str; 2] = ["pathdeformmode", "pathdeformsource"];
 const MODEL_NO_PADDING_FIELD: &str = "nopadding";
 const MODEL_PASSTHROUGH_FIELD: &str = "passthrough";
 const MODEL_SOLID_LAYER_FIELD: &str = "solidlayer";
@@ -93,6 +101,7 @@ const MODEL_FULL_UV_FIELDS: [&str; 4] = [
 ];
 
 pub struct SceneModel {
+    pub shortcuts: Option<Shortcuts>,
     pub reflection: ReflectionUse,
     pub unreflected: std::collections::BTreeSet<String>,
     pub custom_shaders: bool,
@@ -111,6 +120,7 @@ pub struct SceneModel {
     pub perspective_fov: f32,
     pub camera_view: CameraView,
     pub camera: Option<Camera>,
+    pub spatial: bool,
     pub projection: ProjectionMode,
     pub clear: [f32; 3],
     pub clear_enabled: bool,
@@ -126,6 +136,16 @@ pub struct SceneModel {
     pub skipped: Vec<String>,
     pub background_only: bool,
     pub hdr: bool,
+}
+
+impl SceneModel {
+    pub fn media(&self) -> paper_control::MediaSize {
+        if self.spatial {
+            return paper_control::MediaSize::Perspective;
+        }
+        let (width, height) = self.canvas;
+        paper_control::MediaSize::Canvas([width, height].map(|side| side.round().max(1.0) as u32))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -268,6 +288,7 @@ pub struct Layer {
     pub spritesheet: bool,
     pub passthrough: bool,
     pub fullscreen: bool,
+    pub effect_gated: bool,
     pub copy_background: bool,
     pub compose_depth: bool,
     pub solid: bool,
@@ -277,6 +298,8 @@ pub struct Layer {
     pub kind: LayerKind,
     pub mouse: crate::mouse::LayerMouse,
     pub effects: Vec<crate::effects::Effect>,
+    pub composite: Option<crate::effects::EffectPass>,
+    pub text_composite: Option<crate::text::Composite>,
     pub material: Option<crate::effects::material::Material>,
 }
 
@@ -368,9 +391,13 @@ pub fn mesh_perspective(object: &Value, props: &Properties) -> bool {
 }
 
 impl MeshLayer {
+    pub fn has_attachments(&self) -> bool {
+        self.mesh.rig.as_ref().is_some_and(|rig| !rig.attachments.is_empty())
+    }
+
     pub fn animated(&self) -> bool {
         self.mesh.rig.as_ref().is_some_and(|rig| {
-            !rig.springs.is_empty()
+            rig.simulated()
                 || self.animations.iter().any(|layer| {
                     layer.animated()
                         && rig.animations.iter().any(|animation| {
@@ -470,7 +497,11 @@ impl ReflectionUse {
     }
 }
 
-fn reflection_fallback(layers: &mut [Layer], particles: &mut [ParticleLayer]) {
+fn bind_fallback(
+    layers: &mut [Layer],
+    particles: &mut [ParticleLayer],
+    unbound: &crate::effects::EffectBind,
+) {
     let passes = layers
         .iter_mut()
         .flat_map(|layer| {
@@ -484,8 +515,23 @@ fn reflection_fallback(layers: &mut [Layer], particles: &mut [ParticleLayer]) {
             particle.system.pass.iter_mut().chain(particle.system.extra_passes.iter_mut().flatten())
         }));
     for pass in passes {
-        pass.bind_texture(&crate::effects::EffectBind::Reflection, error_texture);
+        pass.bind_fallback(|bind| bind == unbound);
     }
+}
+
+fn history_target(layers: &[Layer], meshes: &[MeshLayer]) -> bool {
+    let reads = |pass: &crate::effects::EffectPass, textured: bool| {
+        (textured || pass.binds.iter().any(|(slot, _)| *slot == 0))
+            && pass.samples(|bind| *bind == crate::effects::EffectBind::SceneHistory)
+    };
+    layers.iter().any(|layer| {
+        layer
+            .material
+            .as_ref()
+            .is_some_and(|material| reads(&material.pass, layer.texture_name.is_some()))
+    }) || meshes.iter().flat_map(|mesh| &mesh.materials).any(|material| {
+        reads(&material.pass, material.pass.textures.first().is_some_and(Option::is_some))
+    })
 }
 
 pub fn reflection_rerun(layer: &Layer) -> bool {
@@ -784,16 +830,22 @@ impl Layer {
             })
     }
 
+    pub fn composite_depth_write(&self) -> bool {
+        self.material.as_ref().is_some_and(|material| material.state.writes(material.blend))
+    }
+
     #[must_use]
     pub fn presents_pass(&self, pass: &crate::effects::EffectPass, puppeted: bool) -> bool {
         !puppeted
             && (self.compose_depth
                 || (!self.passthrough && !self.copy_background && self.composition_size.is_none()))
             && self.mouse.clock.is_none()
-            && self
-                .material
-                .as_ref()
-                .is_none_or(|material| material.blend != crate::effects::PassBlend::Screen)
+            && self.material.as_ref().is_none_or(|material| {
+                !matches!(
+                    material.blend,
+                    crate::effects::PassBlend::Screen | crate::effects::PassBlend::Multiply
+                )
+            })
             && pass.target.is_none()
             && !pass.binds.iter().any(|(_, bind)| {
                 matches!(
@@ -812,7 +864,26 @@ impl Layer {
             .find(|effect| effect.state.visible)
             .and_then(|effect| effect.passes.last());
         self.composite_depth_test()
+            && self.composite.is_none()
             && last.is_some_and(|pass| !self.presents_pass(pass, self.puppet.is_some()))
+    }
+
+    fn depth_composite(
+        &self,
+        pkg: &Package,
+        assets: &crate::effects::Assets,
+    ) -> Option<crate::effects::EffectPass> {
+        let puppeted = self.puppet.is_some();
+        let offscreen = self
+            .effects
+            .iter()
+            .filter_map(|effect| effect.passes.last())
+            .any(|pass| !self.presents_pass(pass, puppeted));
+        if !self.composite_depth_test() || !offscreen {
+            return None;
+        }
+        crate::effects::composite_pass(pkg, assets)
+            .filter(|pass| self.presents_pass(pass, puppeted))
     }
 
     #[must_use]
@@ -870,6 +941,26 @@ impl Layer {
         let u = IMAGE_UV_INSET / self.texture.width.max(1) as f32;
         let v = IMAGE_UV_INSET / self.texture.height.max(1) as f32;
         [u, v, width - u * 2.0, height - v * 2.0]
+    }
+
+    pub fn uv_inset(&self) -> [f32; 2] {
+        if !self.pad_uv {
+            return [0.0; 2];
+        }
+        let texels = if self.texture_name.is_some() {
+            [self.texture.width as f32, self.texture.height as f32]
+        } else {
+            self.authored_size()
+        };
+        texels.map(|edge| IMAGE_UV_INSET / edge.max(1.0))
+    }
+
+    pub fn authored_size(&self) -> [f32; 2] {
+        let unscaled = |size: f32, scale: f32| size / if scale == 0.0 { 1.0 } else { scale };
+        self.geometry.map_or(
+            [unscaled(self.size.0, self.scale.0), unscaled(self.size.1, self.scale.1)],
+            |geometry| geometry.size,
+        )
     }
 
     pub fn object_index(&self, scene: &Value) -> Option<usize> {
@@ -949,20 +1040,74 @@ impl Puppet {
 pub type Attachments<'a> =
     std::collections::BTreeMap<(&'a str, &'a str), crate::puppet::AttachmentPose>;
 const ATTACHMENT_FIELD: &str = "attachment";
+const LAYER_STATE_UNSUPPORTED: &str = "puppet material layer state unsupported";
+const HLSL_UNAVAILABLE: &str = "puppet material needs the hlsl backend";
 const PARENT_FIELD: &str = "parent";
 pub const CLEAR_ENABLED_FIELD: &str = "clearenabled";
 pub const ZOOM_FIELD: &str = "zoom";
 pub const UNIT_ZOOM: f32 = 1.0;
-const ERROR_TEXTURE_SIZE: usize = 40;
-const ERROR_EDGE_CELL: usize = 6;
-const ERROR_INNER_CELL: usize = 7;
-const ERROR_COLORS: [[u8; 4]; 2] = [[0, 0, 0, u8::MAX], [u8::MAX, u8::MAX, 0, u8::MAX]];
+const FALLBACK_SIDE: u32 = 6;
+pub(crate) const FALLBACK_MIP_LEVELS: f32 = 1.0;
+const FALLBACK_COLORS: [[u8; 4]; 2] = [[0, 0, 0, u8::MAX], [u8::MAX, u8::MAX, 0, u8::MAX]];
+static FALLBACK_PIXELS: std::sync::LazyLock<std::sync::Arc<tex::Pixels>> =
+    std::sync::LazyLock::new(|| {
+        let pixels = (0..FALLBACK_SIDE)
+            .flat_map(|y| (0..FALLBACK_SIDE).map(move |x| x + y))
+            .flat_map(|parity| FALLBACK_COLORS[parity as usize % FALLBACK_COLORS.len()])
+            .collect();
+        std::sync::Arc::new(tex::Pixels::rgba(FALLBACK_SIDE, FALLBACK_SIDE, pixels))
+    });
 static NO_COMPOSITES: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
 const BUILTIN_MODEL_DIRS: [&str; 2] = ["models/util/", "models/editor/"];
 const ANGLES_FIELD: &str = "angles";
 const SCALE_FIELD: &str = "scale";
+const GRAVITY_DIRECTION_FIELD: &str = "gravitydirection";
+const GRAVITY_STRENGTH_FIELD: &str = "gravitystrength";
+const WIND_FIELD: &str = "windenabled";
 
-pub type Properties = std::collections::BTreeMap<String, Vec<f32>>;
+#[derive(Clone, Copy)]
+struct Forces {
+    gravity: [f32; 3],
+    wind: bool,
+}
+
+impl Forces {
+    fn of(scene: &Value, props: &Properties) -> Self {
+        let field = |key: &str| scene.get(GENERAL_FIELD).and_then(|general| general.get(key));
+        let direction = vec3(field(GRAVITY_DIRECTION_FIELD), props)
+            .map_or(crate::puppet::ik::DEFAULT_GRAVITY, |(x, y, z)| [x, y, z]);
+        let strength = number(field(GRAVITY_STRENGTH_FIELD), props, 1.0);
+        Self {
+            gravity: direction.map(|value| value * strength),
+            wind: truthy(field(WIND_FIELD), props, false),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Property {
+    Numbers(Vec<f32>),
+    Text(String),
+}
+
+impl Property {
+    #[must_use]
+    pub fn numbers(&self) -> Option<std::borrow::Cow<'_, [f32]>> {
+        match self {
+            Self::Numbers(values) => Some(std::borrow::Cow::Borrowed(values)),
+            Self::Text(text) => crate::effects::json_numbers(&Value::from(text.as_str()))
+                .map(std::borrow::Cow::Owned),
+        }
+    }
+}
+
+impl From<Vec<f32>> for Property {
+    fn from(values: Vec<f32>) -> Self {
+        Self::Numbers(values)
+    }
+}
+
+pub type Properties = std::collections::BTreeMap<String, Property>;
 
 #[derive(Clone, Copy, Default)]
 struct Transform {
@@ -1181,8 +1326,8 @@ fn resolve_transform<'a>(
             out = compose(
                 out,
                 Transform {
-                    spatial: None,
-                    depth_scale: 1.0,
+                    spatial: attachment.spatial,
+                    depth_scale: attachment.depth_scale(),
                     affine: attachment.affine,
                     origin: (attachment.affine.x, attachment.affine.y, attachment.depth),
                     scale: (
@@ -1248,6 +1393,16 @@ pub(crate) fn id_of(value: &Value) -> Option<String> {
         Value::Number(num) => Some(num.to_string()),
         _ => None,
     }
+}
+
+fn object_ids(scene: &Value) -> std::collections::BTreeSet<String> {
+    scene
+        .get(OBJECTS_FIELD)
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|object| object.get(ID_FIELD).and_then(id_of))
+        .collect()
 }
 
 fn composite_gap(mesh: &MeshLayer, layers: &[Layer]) -> Option<String> {
@@ -1364,6 +1519,12 @@ impl MediaTexture {
     pub fn texture(self) -> Texture {
         let mut texture = solid_texture();
         texture.pixels = std::sync::Arc::new(tex::Pixels::rgba(1, 1, vec![0; 4]));
+        texture.system_texture = Some(self);
+        texture
+    }
+
+    pub fn placeholder(self, authored: Option<Texture>) -> Texture {
+        let Some(mut texture) = authored else { return self.texture() };
         texture.system_texture = Some(self);
         texture
     }
@@ -1517,7 +1678,7 @@ impl Texture {
     }
 }
 
-fn vec3(value: Option<&Value>, props: &Properties) -> Option<(f32, f32, f32)> {
+pub(crate) fn vec3(value: Option<&Value>, props: &Properties) -> Option<(f32, f32, f32)> {
     let parts = crate::effects::bound_value(value?, props)?;
     if let [single] = parts[..] {
         return Some((single, single, single));
@@ -1539,7 +1700,7 @@ pub(crate) fn number(value: Option<&Value>, props: &Properties, fallback: f32) -
         .unwrap_or(fallback)
 }
 
-fn truthy(value: Option<&Value>, props: &Properties, fallback: bool) -> bool {
+pub(crate) fn truthy(value: Option<&Value>, props: &Properties, fallback: bool) -> bool {
     match value {
         Some(Value::Bool(flag)) => *flag,
         Some(Value::Number(num)) => num.as_f64().unwrap_or(1.0) != 0.0,
@@ -1606,8 +1767,8 @@ pub(crate) fn load_texture(
     origin: Option<(std::sync::Arc<std::fs::File>, u64)>,
     variant: Option<u32>,
 ) -> Result<Texture, &'static str> {
-    if let Some(sprite) =
-        tex::stream::pack(bytes, tex::MAX_TEX_PAYLOAD_BYTES).map_err(|_| INVALID_TEXTURE)?
+    if let Some(sprite) = tex::stream::pack(bytes, tex::MAX_TEX_PAYLOAD_BYTES, origin.as_ref())
+        .map_err(|_| INVALID_TEXTURE)?
     {
         return streamed_texture(sprite);
     }
@@ -1734,34 +1895,55 @@ fn video_texture(meta: &tex::TexMeta, video: Video) -> Result<Texture, &'static 
 }
 
 fn streamed_texture(sprite: tex::stream::Sprite) -> Result<Texture, &'static str> {
-    let tex::stream::Sprite { tex: parsed, cells } = sprite;
+    let tex::stream::Sprite { tex: parsed, cells, sheets } = sprite;
     let (width, height) = (cells[0].width, cells[0].height);
     let mut first = Vec::new();
     cells[0].unpack(&mut first).map_err(|_| UNDECODABLE_TEXTURE)?;
-    let frames = parsed
-        .frames
-        .iter()
-        .enumerate()
-        .map(|(index, frame)| {
-            Ok(SpriteFrame {
-                uv: [0.0, 0.0, 1.0, 1.0],
-                axes: [1.0, 0.0, 0.0, 1.0],
-                rotated: false,
-                time: frame.frame_time.max(0.0),
-                image: i32::try_from(index).map_err(|_| UNDECODABLE_TEXTURE)?,
+    let frames = if sheets {
+        sprite_frames(&parsed, width, height)
+    } else {
+        parsed
+            .frames
+            .iter()
+            .enumerate()
+            .map(|(index, frame)| {
+                Ok(SpriteFrame {
+                    uv: [0.0, 0.0, 1.0, 1.0],
+                    axes: [1.0, 0.0, 0.0, 1.0],
+                    rotated: false,
+                    time: frame.frame_time.max(0.0),
+                    image: i32::try_from(index).map_err(|_| UNDECODABLE_TEXTURE)?,
+                })
             })
-        })
-        .collect::<Result<Vec<_>, &'static str>>()?;
+            .collect::<Result<Vec<_>, &'static str>>()?
+    };
+    if frames.len() != parsed.frames.len()
+        || frames
+            .iter()
+            .any(|frame| usize::try_from(frame.image).is_ok_and(|image| image >= cells.len()))
+    {
+        return Err("invalid atlas frame");
+    }
+    let (img_width, img_height) = match parsed.meta.sprite_size.filter(|_| sheets) {
+        Some((sprite_width, sprite_height)) => (
+            u32::try_from(sprite_width).map_err(|_| INVALID_TEXTURE)?,
+            u32::try_from(sprite_height).map_err(|_| INVALID_TEXTURE)?,
+        ),
+        None => (width, height),
+    };
     Ok(Texture {
         text_batch: None,
         width,
         height,
-        img_width: width,
-        img_height: height,
-        pixels: std::sync::Arc::new(tex::Pixels::rgba(width, height, first)),
+        img_width,
+        img_height,
+        pixels: std::sync::Arc::new(tex::Pixels {
+            format: cells[0].format,
+            levels: vec![tex::MipLevel { width, height, data: first }],
+        }),
         pages: Vec::new(),
         system_texture: None,
-        image_count: frames.len(),
+        image_count: cells.len(),
         video: None,
         frames,
         stream: Some(cells.into()),
@@ -1948,27 +2130,13 @@ fn asset_json(
         .or_else(|| assets.read(path).and_then(|text| crate::json::parse(text.as_bytes()).ok()))
 }
 
-fn error_cell(index: usize) -> usize {
-    if index < ERROR_EDGE_CELL { 0 } else { 1 + (index - ERROR_EDGE_CELL) / ERROR_INNER_CELL }
-}
-
-fn error_image_size() -> (f32, f32) {
-    let cells = (error_cell(ERROR_TEXTURE_SIZE - 1) + 1) as f32;
-    (cells, cells)
-}
-
-pub fn error_texture() -> Texture {
-    let pixels = (0..ERROR_TEXTURE_SIZE)
-        .flat_map(|y| (0..ERROR_TEXTURE_SIZE).map(move |x| (x, y)))
-        .flat_map(|(x, y)| ERROR_COLORS[(error_cell(x) + error_cell(y)) % ERROR_COLORS.len()])
-        .collect();
-    let side = ERROR_TEXTURE_SIZE as u32;
+pub fn fallback_texture() -> Texture {
     Texture {
-        width: side,
-        height: side,
-        img_width: side,
-        img_height: side,
-        pixels: std::sync::Arc::new(tex::Pixels::rgba(side, side, pixels)),
+        width: FALLBACK_SIDE,
+        height: FALLBACK_SIDE,
+        img_width: FALLBACK_SIDE,
+        img_height: FALLBACK_SIDE,
+        pixels: FALLBACK_PIXELS.clone(),
         nearest: true,
         ..solid_texture()
     }
@@ -2105,7 +2273,8 @@ fn legacy_material_tint(
     let image = crate::effects::material::Image::load(pkg, assets, object).ok()??;
     let pass = image.material.get("passes")?.as_array()?.first()?;
     let shader = pass.get("shader")?.as_str()?;
-    let versioned = pass.get("combos").and_then(|combos| combos.get("VERSION")).is_some();
+    let versioned = crate::effects::combos_of(pass.get(crate::effects::COMBOS_FIELD))
+        .contains_key(crate::effects::VERSION_COMBO);
     if !(shader == "genericimage" || (shader == "genericimage2" && !versioned)) {
         return None;
     }
@@ -2132,7 +2301,11 @@ fn model_texture(
     Some(source)
 }
 
-fn model_puppet(pkg: &Package, path: &str) -> Result<Option<crate::puppet::Mesh>> {
+fn model_puppet(
+    pkg: &Package,
+    path: &str,
+    gravity: [f32; 3],
+) -> Result<Option<crate::puppet::Mesh>> {
     let Some(model) = pkg.find_json(path)? else {
         return Ok(None);
     };
@@ -2140,7 +2313,12 @@ fn model_puppet(pkg: &Package, path: &str) -> Result<Option<crate::puppet::Mesh>
         return Ok(None);
     };
     let bytes = pkg.find(puppet).ok_or_else(|| anyhow!("missing puppet {puppet}"))?;
-    crate::puppet::parse(bytes).map(Some).map_err(|err| anyhow!("parse puppet {puppet}: {err}"))
+    let mut mesh =
+        crate::puppet::parse(bytes).map_err(|err| anyhow!("parse puppet {puppet}: {err}"))?;
+    if let Some(rig) = &mut mesh.ik {
+        rig.gravity = gravity;
+    }
+    Ok(Some(mesh))
 }
 
 const ANIMATION_ID_FIELD: &str = "animation";
@@ -2159,7 +2337,7 @@ fn puppet_animation_layer(
         visible: truthy(layer.get(VISIBLE_FIELD), props, true),
         id,
         rate: number(layer.get(ANIMATION_RATE_FIELD), props, 1.0).max(0.0),
-        blend: number(layer.get(ANIMATION_BLEND_FIELD), props, 1.0).clamp(0.0, 1.0),
+        blend: number(layer.get(ANIMATION_BLEND_FIELD), props, 1.0).max(0.0),
         additive: truthy(layer.get("additive"), props, false),
     })
 }
@@ -2208,11 +2386,15 @@ fn puppet_playback(
     let mut configured = Vec::new();
     let mut available = Vec::new();
     let mut rigs = Vec::new();
+    let gravity = Forces::of(scene, props).gravity;
     for (slot, object) in
         scene.get(OBJECTS_FIELD).and_then(Value::as_array).into_iter().flatten().enumerate()
     {
-        let Some(path) = object.get(IMAGE_FIELD).and_then(Value::as_str) else { continue };
-        let Ok(Some(mesh)) = model_puppet(pkg, path) else { continue };
+        let mesh = match object.get(IMAGE_FIELD).and_then(Value::as_str) {
+            Some(path) => model_puppet(pkg, path, gravity).ok().flatten(),
+            None => model_rig(pkg, object),
+        };
+        let Some(mesh) = mesh else { continue };
         let object_id =
             object.get(ID_FIELD).and_then(id_of).unwrap_or_else(|| format!("@object-{slot}"));
         for animation in &mesh.animations {
@@ -2265,6 +2447,14 @@ fn puppet_playback(
     playback
 }
 
+fn model_rig(pkg: &Package, object: &Value) -> Option<crate::puppet::Mesh> {
+    let bytes = pkg.find(object.get(MESH_FIELD)?.as_str()?)?;
+    if !mesh::skinned(bytes) {
+        return None;
+    }
+    std::rc::Rc::try_unwrap(mesh::parse(bytes).ok()?.rig?).ok()
+}
+
 fn animation_id(raw: &Value, props: &Properties) -> Option<u32> {
     let value = match raw {
         Value::Number(value) => value.as_f64()?,
@@ -2308,13 +2498,13 @@ fn supported_layers(
                 && rate.is_finite()
                 && rate >= 0.0
                 && blend.is_finite()
-                && (0.0..=1.0).contains(&blend)
+                && blend >= 0.0
         })
 }
 
 pub fn load(pkg: &Package) -> Result<SceneModel> {
-    let configured = std::env::var("SKWD_WE_ASSETS").ok();
-    load_with(pkg, &crate::effects::Assets::discover(configured.as_deref()))
+    let configured = std::env::var(paper_control::we_project::WE_ASSETS_ENV).ok();
+    load_with(pkg, &crate::effects::Assets::discover(configured.as_deref(), pkg.source_path()))
 }
 
 pub fn load_from_dir(pkg: &Package, dir: &std::path::Path) -> Result<SceneModel> {
@@ -2329,6 +2519,38 @@ pub fn load_from_dir_with(
     load_from_dir_with_storage(pkg, dir, overrides, None, None)
 }
 
+pub fn fixed_canvas(
+    pkg: &Package,
+    dir: &std::path::Path,
+    overrides: &Properties,
+) -> Result<Option<(f32, f32)>> {
+    let mut scene = pkg.scene_json()?;
+    let (value, project) = project_at(dir)?;
+    let document = project.as_ref().map_or(&value, |project| &project.document);
+    let mut props = crate::effects::parse_properties(document);
+    props.extend(crate::effects::typed_overrides(
+        crate::effects::declarations_of(document),
+        overrides,
+    ));
+    if ProjectionMode::of(&scene) == ProjectionMode::Other {
+        camera_object::adopt(&mut scene, &props);
+    }
+    Ok((!spatial_scene(&scene, &props)).then(|| ImageGeometry::of(&scene, &props, None).canvas))
+}
+
+fn project_at(
+    dir: &std::path::Path,
+) -> Result<(Value, Option<paper_control::we_project::Project>)> {
+    let value = crate::source::read(&dir.join("project.json"))
+        .ok()
+        .and_then(|bytes| crate::json::parse(&bytes).ok())
+        .unwrap_or(Value::Null);
+    let project = (value.get("dependency").is_some() || value.get("preset").is_some())
+        .then(|| paper_control::we_project::Project::resolve(dir))
+        .transpose()?;
+    Ok((value, project))
+}
+
 pub fn load_from_dir_with_storage(
     pkg: &Package,
     dir: &std::path::Path,
@@ -2336,28 +2558,50 @@ pub fn load_from_dir_with_storage(
     storage: Option<crate::script::Storage>,
     screen_resolution: Option<[u32; 2]>,
 ) -> Result<SceneModel> {
-    let project_value = crate::source::read(&dir.join("project.json"))
-        .ok()
-        .and_then(|bytes| crate::json::parse(&bytes).ok())
-        .unwrap_or(Value::Null);
-    let project =
-        if project_value.get("dependency").is_some() || project_value.get("preset").is_some() {
-            Some(paper_control::we_project::Project::resolve(dir)?)
-        } else {
-            None
-        };
+    let (project_value, project) = project_at(dir)?;
     let document = project.as_ref().map_or(&project_value, |project| &project.document);
     crate::source::project(dir, document);
     let properties = crate::effects::parse_properties(document);
-    let configured = std::env::var("SKWD_WE_ASSETS").ok();
-    let mut assets = crate::effects::Assets::discover(configured.as_deref());
+    let configured = std::env::var(paper_control::we_project::WE_ASSETS_ENV).ok();
+    let mut assets = crate::effects::Assets::discover(configured.as_deref(), Some(dir));
     let source = project.as_ref().map_or(dir, |project| project.source.as_path());
     let directories = project.as_ref().map_or(&[][..], |project| project.directories.as_slice());
     crate::source::project_files(directories)?;
-    assets = assets.with_scene_textures(document, source, directories)?;
-    assets = assets.with_properties(properties).with_overrides(overrides.clone());
+    let overrides =
+        crate::effects::typed_overrides(crate::effects::declarations_of(document), overrides);
+    assets = assets.with_scene_textures(document, source, directories, &overrides)?;
+    assets = assets.with_properties(properties).with_overrides(overrides);
     assets = assets.with_custom_shaders(document)?;
-    load_scene(pkg, &assets, document, storage, screen_resolution)
+    let mut model = load_scene(pkg, &assets, document, storage, screen_resolution)?;
+    model.shortcuts = Shortcuts::of(dir, document);
+    Ok(model)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Shortcuts {
+    pub directory: String,
+    pub names: std::collections::BTreeSet<String>,
+}
+
+impl Shortcuts {
+    fn of(dir: &std::path::Path, document: &Value) -> Option<Self> {
+        let names: std::collections::BTreeSet<String> = crate::effects::declarations_of(document)?
+            .iter()
+            .filter(|(_, entry)| {
+                entry
+                    .get(PROPERTY_TYPE_FIELD)
+                    .and_then(Value::as_str)
+                    .is_some_and(|kind| kind.eq_ignore_ascii_case(USER_SHORTCUT_KIND))
+            })
+            .map(|(name, _)| name.to_ascii_lowercase())
+            .collect();
+        (!names.is_empty()).then(|| Self { directory: dir.to_string_lossy().into_owned(), names })
+    }
+
+    #[must_use]
+    pub fn bound(&self, name: &str) -> bool {
+        self.names.contains(&name.to_ascii_lowercase())
+    }
 }
 
 pub fn load_with(pkg: &Package, assets: &crate::effects::Assets) -> Result<SceneModel> {
@@ -2372,7 +2616,9 @@ fn load_scene(
     screen_resolution: Option<[u32; 2]>,
 ) -> Result<SceneModel> {
     let _compilation = crate::shader::CompilationSession::new().ok();
-    load_pass(pkg, assets, project, storage, screen_resolution, LoadPass::default())
+    let loaded = load_pass(pkg, assets, project, storage, screen_resolution, LoadPass::default());
+    assets.fonts().finish_load();
+    loaded
 }
 
 fn load_pass(
@@ -2424,12 +2670,15 @@ struct ImageGeometry {
 }
 
 impl ImageGeometry {
-    fn of(scene: &Value, props: &Properties) -> Self {
+    fn of(scene: &Value, props: &Properties, screen: Option<[u32; 2]>) -> Self {
         let general = scene.get(GENERAL_FIELD);
         let ortho = general.and_then(|top| top.get(PROJECTION_FIELD));
+        let fallback = screen
+            .filter(|_| ProjectionMode::of(scene) == ProjectionMode::Other)
+            .map_or(DEFAULT_CANVAS, |[width, height]| [width as f32, height as f32]);
         let declared = (
-            number(ortho.and_then(|proj| proj.get(PROJECTION_WIDTH)), props, 1920.0).max(1.0),
-            number(ortho.and_then(|proj| proj.get(PROJECTION_HEIGHT)), props, 1080.0).max(1.0),
+            number(ortho.and_then(|proj| proj.get(PROJECTION_WIDTH)), props, fallback[0]).max(1.0),
+            number(ortho.and_then(|proj| proj.get(PROJECTION_HEIGHT)), props, fallback[1]).max(1.0),
         );
         let auto = truthy(ortho.and_then(|proj| proj.get(PROJECTION_AUTO)), props, false);
         let canvas = if auto { auto_canvas(scene, props).unwrap_or(declared) } else { declared };
@@ -2489,6 +2738,7 @@ pub struct ImageResources {
     model_layers: std::cell::RefCell<std::collections::HashMap<usize, usize>>,
     models: std::cell::RefCell<std::collections::HashMap<usize, std::rc::Rc<mesh::Mesh>>>,
     model_bytes: std::cell::RefCell<Vec<(std::rc::Weak<mesh::Mesh>, usize)>>,
+    screen: Option<[u32; 2]>,
 }
 
 #[derive(serde::Serialize)]
@@ -2513,7 +2763,10 @@ impl ImageResources {
         &self,
         path: &str,
     ) -> Result<Vec<(String, crate::puppet::AttachmentPose)>> {
-        let Some(mesh) = model_puppet(&self.package, path)? else { return Ok(Vec::new()) };
+        let Some(mesh) = model_puppet(&self.package, path, crate::puppet::ik::DEFAULT_GRAVITY)?
+        else {
+            return Ok(Vec::new());
+        };
         let poses = crate::puppet::skin(&mesh, &[], 0.0).attachments;
         Ok(mesh.attachments.into_iter().map(|attachment| attachment.name).zip(poses).collect())
     }
@@ -2528,6 +2781,7 @@ impl ImageResources {
             model_layers: std::cell::RefCell::default(),
             models: std::cell::RefCell::default(),
             model_bytes: std::cell::RefCell::default(),
+            screen: None,
         }
     }
 
@@ -2535,7 +2789,9 @@ impl ImageResources {
         self.package
             .find_json(path)?
             .or_else(|| assets.read(path).and_then(|text| crate::json::parse(text.as_bytes()).ok()))
-            .ok_or_else(|| anyhow!("effect resource unavailable: {path}"))
+            .ok_or_else(|| {
+                anyhow!(assets.skip_reason(format!("effect resource unavailable: {path}")))
+            })
     }
 
     pub(crate) fn effect_materials(&self, object: &Value) -> Result<EffectMaterialInfo> {
@@ -2548,7 +2804,9 @@ impl ImageResources {
             file,
             &object[EFFECTS_FIELD][0],
         )
-        .ok_or_else(|| anyhow!("effect resource unavailable: {file}"))?;
+        .ok_or_else(|| {
+            anyhow!(self.assets.skip_reason(format!("effect resource unavailable: {file}")))
+        })?;
         let assets = self.assets.with_effect(file);
         let passes = definition[EFFECT_PASSES_FIELD]
             .as_array()
@@ -2639,6 +2897,7 @@ impl ImageResources {
             created: &[],
             composites: &NO_COMPOSITES,
             spatial: spatial_scene(scene, &assets.properties),
+            forces: Forces::of(scene, &assets.properties),
         }
     }
 
@@ -2678,7 +2937,7 @@ impl ImageResources {
         Ok(())
     }
 
-    pub fn load(&self, scene: &Value, slot: usize) -> Result<PreparedImage> {
+    pub fn load(&self, scene: &Value, slot: usize) -> Result<Option<PreparedImage>> {
         let objects = scene
             .get(OBJECTS_FIELD)
             .and_then(Value::as_array)
@@ -2691,7 +2950,7 @@ impl ImageResources {
             .iter()
             .filter_map(|object| Some((object.get(ID_FIELD).and_then(id_of)?, object)))
             .collect();
-        let geometry = ImageGeometry::of(scene, &self.assets.properties);
+        let geometry = ImageGeometry::of(scene, &self.assets.properties, self.screen);
         let context = self.image_context(scene, &self.assets, &by_id, &geometry);
         let mut skipped = Vec::new();
         let mut bytes = 0;
@@ -2715,12 +2974,9 @@ impl ImageResources {
         if !skipped.is_empty() {
             return Err(anyhow!("dynamic image: {}", skipped.join(DIAGNOSTIC_SEPARATOR)));
         }
-        let layer = layer.ok_or_else(|| anyhow!("dynamic image has no renderable content"))?;
-        if layer.material.is_some()
-            || !layer.effects.is_empty()
-            || layer.puppet.is_some()
+        let Some(layer) = layer else { return Ok(None) };
+        if layer.puppet.is_some()
             || layer.passthrough
-            || layer.texture.system_texture.is_some()
             || !layer.texture.pages.is_empty()
             || layer.texture.stream.is_some()
             || (layer.texture.frames.len() > 1
@@ -2733,14 +2989,27 @@ impl ImageResources {
                         .sum::<f32>()
                         .is_finite()))
         {
-            return Err(anyhow!(
-                "dynamic image requires unsupported effects, puppet, or animated resources"
-            ));
+            return Err(anyhow!("dynamic image requires unsupported puppet or animated resources"));
         }
         add_texture_bytes(&mut bytes, layer.texture.frame_bytes()?)?;
         self.reserve_image_slot(slot, bytes)?;
         let layout = script::Layout::new(&layer, scene, geometry.canvas, &self.assets.properties);
-        Ok(PreparedImage { layer, layout })
+        Ok(Some(PreparedImage { layer, layout }))
+    }
+
+    pub fn sound(&self, object: &Value) -> Option<crate::sound::SceneSound> {
+        crate::sound::object_sound(object, &self.package, &self.assets.properties, true)
+    }
+
+    pub fn asset(&self, path: &str) -> Option<&[u8]> {
+        self.package.find(path)
+    }
+
+    pub(crate) fn sound_layer(object: &Value) -> bool {
+        object.get(SOUND_FIELD).is_some()
+            && [IMAGE_FIELD, TEXT_FIELD, PARTICLE_FIELD, MESH_FIELD]
+                .iter()
+                .all(|field| object.get(*field).is_none())
     }
 
     pub fn load_particle(&self, scene: &Value, slot: usize) -> Result<ParticleLayer> {
@@ -2774,6 +3043,7 @@ impl ImageResources {
             projection: Some(projection),
             lighting,
             fog: fog::Config::load(scene, props),
+            objects: Some(std::sync::Arc::new(object_ids(scene))),
         });
         let context = crate::particles::LoadContext {
             pkg: &self.package,
@@ -2796,7 +3066,7 @@ impl ImageResources {
             .iter()
             .filter_map(|object| Some((object.get(ID_FIELD).and_then(id_of)?, object)))
             .collect();
-        let geometry = ImageGeometry::of(scene, props);
+        let geometry = ImageGeometry::of(scene, props, self.screen);
         let state = script::particle_frame(
             object,
             &by_id,
@@ -2920,6 +3190,7 @@ struct ImageContext<'a> {
     created: &'a [usize],
     composites: &'a std::collections::BTreeSet<String>,
     spatial: bool,
+    forces: Forces,
 }
 
 impl ImageContext<'_> {
@@ -2953,15 +3224,25 @@ impl ImageContext<'_> {
         };
         let color_blend = number(object.get(COLOR_BLEND_FIELD), props, 0.0).max(0.0) as u32;
         if crate::effects::shader_blend(color_blend) {
-            let blend =
-                crate::effects::color_blend_effect(pkg, assets, color_blend, Some(&id), false);
+            let blend = crate::effects::color_blend_effect(
+                pkg,
+                assets,
+                color_blend,
+                Some(&id),
+                crate::effects::BlendRoute::Chain,
+            );
             if blend.is_none() {
-                skipped.push(format!("{name}: colorBlendMode {color_blend} unavailable"));
+                skipped.push(
+                    assets.skip_reason(format!("{name}: colorBlendMode {color_blend} unavailable")),
+                );
             }
             effects.extend(blend);
         }
         for skip in effect_skips {
             skipped.push(format!("{name}: {skip}"));
+        }
+        if PATH_DEFORM_FIELDS.iter().any(|field| object.get(*field).is_some()) {
+            skipped.push(format!("{name}: text path deform unsupported"));
         }
         let Some((rendered, script_text)) = (if scripted {
             crate::text::script::render(
@@ -2982,8 +3263,9 @@ impl ImageContext<'_> {
         let transform = resolve_transform(object, by_id, props, parallax, &Attachments::new())
             .placed(object, self.spatial);
         let ([w, h], text_offset) = rendered.layout();
-        let color =
-            vec3(object.get(COLOR_FIELD), props).map_or([1.0, 1.0, 1.0], |(r, g, b)| [r, g, b]);
+        let color = vec3(object.get(COLOR_FIELD), props)
+            .filter(|_| !crate::text::decorated(object, props))
+            .map_or([1.0, 1.0, 1.0], |(r, g, b)| [r, g, b]);
         let alpha = layer_alpha(object, props);
         add_texture_bytes(texture_bytes, rendered.texture.payload_bytes())?;
         let (sx, sy) = transform.scale;
@@ -3017,11 +3299,14 @@ impl ImageContext<'_> {
             spritesheet: false,
             passthrough: false,
             fullscreen: false,
+            effect_gated: false,
             copy_background: false,
             compose_depth: false,
             solid: false,
             base_scene_input: false,
             effects,
+            composite: None,
+            text_composite: Some(rendered.composite),
         }))
     }
 
@@ -3033,14 +3318,29 @@ impl ImageContext<'_> {
         skipped: &mut Vec<String>,
         texture_bytes: &mut usize,
     ) -> Result<Option<Layer>> {
-        let Self { scripted, hdr, pkg, assets, by_id, canvas, parallax, mouse, background, .. } =
-            *self;
+        let Self {
+            scripted,
+            hdr,
+            pkg,
+            assets,
+            by_id,
+            canvas,
+            parallax,
+            mouse,
+            background,
+            forces,
+            ..
+        } = *self;
         let props = &assets.properties;
         let (id, name, visible) = self.identity(object, object_index);
         let model_path = object.get(IMAGE_FIELD).and_then(Value::as_str);
         let quad = model_path.is_none() && shape::is_quad(object);
         if model_path.is_none() && !quad {
             return Err(anyhow!("dynamic layer is not an image"));
+        }
+        if self.spatial && mesh_perspective(object, props) {
+            skipped.push(format!("{name}: {PERSPECTIVE_IMAGE_GAP}"));
+            return Ok(None);
         }
         let resolved = model_path.and_then(|_| model_texture(pkg, assets, object));
         let texture_name = resolved.as_ref().and_then(|source| source.path.clone());
@@ -3059,7 +3359,12 @@ impl ImageContext<'_> {
         let texture = if quad {
             shape::texture()
         } else if let Some(kind) = media_texture {
-            kind.texture()
+            kind.placeholder(
+                resolved
+                    .as_ref()
+                    .and_then(|source| source.path.as_deref())
+                    .and_then(|path| load_texture_or_asset(pkg, assets, path)),
+            )
         } else if let Some(ImageSource { path: Some(path), user, .. }) = resolved {
             let texture = user
                 .as_deref()
@@ -3089,19 +3394,28 @@ impl ImageContext<'_> {
                         || !BUILTIN_MODEL_DIRS.iter().any(|dir| path.starts_with(dir)))
             })
         {
-            error_texture()
+            tracing::debug!(model = ?model_path, "scene: fallback texture bound");
+            fallback_texture()
         } else {
+            if !assets.available() {
+                assets.report_lookup_failure();
+            }
             skipped
                 .push(format!("{name}: no texture in {}", model_path.expect("image model path")));
             return Ok(None);
         };
-        let puppet_mesh = match model_path.map_or(Ok(None), |path| model_puppet(pkg, path)) {
-            Ok(puppet) => puppet,
-            Err(err) => {
-                skipped.push(format!("{name}: {err}"));
-                return Ok(None);
-            }
-        };
+        let puppet_mesh =
+            match model_path.map_or(Ok(None), |path| model_puppet(pkg, path, forces.gravity)) {
+                Ok(puppet) => puppet,
+                Err(err) if model_path.is_some_and(|path| pkg.find_json(path).is_err()) => {
+                    skipped.push(format!("{name}: {err}; {PUPPET_FALLBACK}"));
+                    None
+                }
+                Err(err) => {
+                    tracing::warn!("scene: {name}: {err}; {PUPPET_FALLBACK}");
+                    None
+                }
+            };
         if let Some(mesh) = &puppet_mesh
             && mesh.skipped_constraints != 0
         {
@@ -3122,7 +3436,7 @@ impl ImageContext<'_> {
         } else if autosize {
             (texture.img_width as f32, texture.img_height as f32)
         } else if error_sized {
-            error_image_size()
+            (FALLBACK_SIDE as f32, FALLBACK_SIDE as f32)
         } else {
             (1.0, 1.0)
         };
@@ -3144,13 +3458,24 @@ impl ImageContext<'_> {
             mask_textures: Vec::new(),
         });
         if let Some(puppet) = &mut puppet
-            && !puppet.mesh.springs.is_empty()
+            && puppet.mesh.simulated()
             && (ancestor_chain(object, by_id).iter().any(|node| {
                 vec3(node.get(ANGLES_FIELD), props).is_some_and(|(x, y, _)| x != 0.0 || y != 0.0)
             }) || crate::matrix::mat4_inverse(&puppet.world).is_none())
         {
-            skipped.push(format!("{name}: puppet spring owner unsupported"));
-            puppet.mesh.springs.clear();
+            if !puppet.mesh.springs.is_empty() {
+                skipped.push(format!("{name}: puppet spring owner unsupported"));
+                puppet.mesh.springs.clear();
+            }
+            if puppet.mesh.ik.take().is_some() {
+                skipped.push(format!("{name}: puppet IK owner unsupported"));
+            }
+        }
+        if forces.wind
+            && let Some(puppet) = &puppet
+            && puppet.mesh.ik.as_ref().is_some_and(crate::puppet::ik::Rig::ropes)
+        {
+            skipped.push(format!("{name}: puppet rope wind unsupported"));
         }
         let (mut color, alpha) = match model_path
             .and_then(|_| legacy_material_tint(pkg, assets, object))
@@ -3171,8 +3496,15 @@ impl ImageContext<'_> {
         let (mut effects, effect_skips) =
             crate::effects::load_effects(pkg, assets, object, scripted);
         let shader_blend = crate::effects::shader_blend(color_blend);
-        if util.passthrough && effects.is_empty() && !shader_blend {
-            if !self.composites.contains(&id) {
+        let provider = self.composites.contains(&id);
+        let effect_gated = util.passthrough
+            && !provider
+            && object
+                .get(EFFECTS_FIELD)
+                .and_then(Value::as_array)
+                .is_some_and(|list| !list.is_empty());
+        if util.passthrough && effects.is_empty() && (!shader_blend || effect_gated) {
+            if !provider {
                 return Ok(None);
             }
             effects.extend(crate::effects::passthrough_effect(pkg, assets));
@@ -3181,15 +3513,23 @@ impl ImageContext<'_> {
             }
         }
         let blend = if shader_blend {
-            let effect = crate::effects::color_blend_effect(
-                pkg,
-                assets,
-                color_blend,
-                Some(&id),
-                puppet.is_some() && (scripted || authored_visible(object, by_id, props)),
-            );
+            let route = if puppet.is_some() {
+                if scripted || authored_visible(object, by_id, props) {
+                    crate::effects::BlendRoute::Mesh
+                } else {
+                    crate::effects::BlendRoute::Chain
+                }
+            } else if self.spatial {
+                crate::effects::BlendRoute::Screen
+            } else {
+                crate::effects::BlendRoute::Chain
+            };
+            let effect =
+                crate::effects::color_blend_effect(pkg, assets, color_blend, Some(&id), route);
             if effect.is_none() {
-                skipped.push(format!("{name}: colorBlendMode {color_blend} unavailable"));
+                skipped.push(
+                    assets.skip_reason(format!("{name}: colorBlendMode {color_blend} unavailable")),
+                );
             }
             effect
         } else {
@@ -3204,7 +3544,7 @@ impl ImageContext<'_> {
                 puppet.as_mut(),
                 &crate::effects::material::Options {
                     source_texture: has_texture || errored,
-                    effects: !effects.is_empty() || blend.is_some(),
+                    effects: !effects.is_empty() || blend.is_some() || provider,
                     blend: (color_blend == crate::effects::ADDITIVE_COLOR_BLEND)
                         .then_some(crate::effects::PassBlend::Add),
                 },
@@ -3220,6 +3560,14 @@ impl ImageContext<'_> {
             None
         };
         effects.extend(blend);
+        if provider
+            && effects.is_empty()
+            && material
+                .as_ref()
+                .is_some_and(|material| !material.copyable() && material.skin.is_none())
+        {
+            effects.extend(crate::effects::provider_effect(pkg, assets));
+        }
         let mut base_scene_input = false;
         let reads = |input: fn(&crate::effects::EffectBind) -> bool| {
             material
@@ -3235,7 +3583,7 @@ impl ImageContext<'_> {
                 crate::effects::PassBlend::Alpha | crate::effects::PassBlend::Add => {
                     !effects.is_empty() || color_blend != NORMAL_COLOR_BLEND
                 }
-                crate::effects::PassBlend::Screen => true,
+                crate::effects::PassBlend::Screen | crate::effects::PassBlend::Multiply => true,
             }) {
                 skipped.push(format!("{name}: base material scene input blending unsupported"));
                 return Ok(None);
@@ -3300,10 +3648,12 @@ impl ImageContext<'_> {
                     && (object.get(PARENT_FIELD).is_some()
                         || object.get(ATTACHMENT_FIELD).is_some()
                         || !effects.is_empty()))
-                || transform.depth_scale.abs() < f32::EPSILON)
+                || transform.depth_scale.abs() < f32::EPSILON
+                || !assets.hlsl())
         {
             let Some(puppet) = puppet.as_mut().filter(|puppet| puppet.cpu) else {
-                skipped.push(format!("{name}: puppet material layer state unsupported"));
+                let reason = if assets.hlsl() { LAYER_STATE_UNSUPPORTED } else { HLSL_UNAVAILABLE };
+                skipped.push(format!("{name}: {reason}"));
                 return Ok(None);
             };
             puppet.adopt(material.take());
@@ -3365,7 +3715,7 @@ impl ImageContext<'_> {
         };
         let center =
             geometry.map_or(center, |geometry| (geometry.transform.x, geometry.transform.y));
-        let pad_uv = has_texture
+        let pad_uv = (has_texture || material.is_some() && !util.passthrough && !util.scene_input)
             && puppet.is_none()
             && (effects.is_empty() || material.is_some())
             && texture.video.is_none()
@@ -3375,7 +3725,7 @@ impl ImageContext<'_> {
             skipped.push(format!("{name}: streamed sprite outside a sprite sheet unsupported"));
             return Ok(None);
         }
-        Ok(Some(Layer {
+        let mut layer = Layer {
             texture_name,
             id,
             name,
@@ -3401,6 +3751,7 @@ impl ImageContext<'_> {
             spritesheet,
             passthrough: util.passthrough,
             fullscreen: util.fullscreen,
+            effect_gated,
             copy_background: util.passthrough && truthy(object.get("copybackground"), props, true),
             compose_depth: util.passthrough
                 && !effects.is_empty()
@@ -3409,7 +3760,30 @@ impl ImageContext<'_> {
             base_scene_input,
             material,
             effects,
-        }))
+            composite: None,
+            text_composite: None,
+        };
+        layer.composite = layer.depth_composite(pkg, assets);
+        Ok(Some(layer))
+    }
+}
+
+fn unbake_scripted_tints(scene: &mut Value, authored: &Value) {
+    let Some(objects) = scene.get_mut(OBJECTS_FIELD).and_then(Value::as_array_mut) else {
+        return;
+    };
+    for (object, original) in objects.iter_mut().zip(authored.as_array().into_iter().flatten()) {
+        let scripted = original
+            .get(crate::particles::INSTANCE_OVERRIDE_FIELD)
+            .and_then(|over| over.get(crate::particles::COLORN_FIELD))
+            .is_some_and(crate::script::present);
+        if scripted
+            && let Some(over) = object
+                .get_mut(crate::particles::INSTANCE_OVERRIDE_FIELD)
+                .and_then(Value::as_object_mut)
+        {
+            over.remove(crate::particles::COLORN_FIELD);
+        }
     }
 }
 
@@ -3433,7 +3807,11 @@ fn load_with_project(
 ) -> Result<SceneModel> {
     let props = &assets.properties;
     let mut scene = pkg.scene_json()?;
-    crate::text::bind_user_values(&mut scene, project);
+    crate::settings::apply_to_scene(&mut scene, props);
+    crate::text::bind_user_values(&mut scene, project, props);
+    if !pass.without_scripts {
+        material_scripts::graft(&mut scene, pkg, assets);
+    }
     let hidden = hidden::HiddenLayers::of(&scene);
     let perspective = ProjectionMode::of(&scene) == ProjectionMode::Other;
     let mut camera_gaps = Vec::new();
@@ -3441,15 +3819,19 @@ fn load_with_project(
     if perspective {
         camera_gaps = camera_object::perspective_gaps(&scene, props);
     }
+    let authored = (!pass.without_scripts && crate::script::SceneScripts::uses_runtime(&scene))
+        .then(|| scene[OBJECTS_FIELD].clone());
     let mut keyframes = crate::keyframe::Bindings::parse(&mut scene)?;
     let general_zoom = scene_zoom(&scene, props);
     if pass.without_scripts {
         crate::script::SceneScripts::strip(&mut scene, props);
     }
     let script_runtime = crate::script::SceneScripts::uses_runtime(&scene);
+    let blend_shapes = crate::script::SceneScripts::calls(&scene, BLEND_SHAPE_SETTER);
     let sprite_info =
         if script_runtime { sprite_metadata(&scene, pkg, assets) } else { Vec::new() };
-    let images = script_runtime.then(|| ImageResources::new(pkg, assets));
+    let images = script_runtime
+        .then(|| ImageResources { screen: screen_resolution, ..ImageResources::new(pkg, assets) });
     let font_source = images.as_ref().map(|images| images.font_source.clone()).or_else(|| {
         (!keyframes.is_empty())
             .then(|| std::sync::Arc::new(crate::text::script::Source::new(pkg, assets)))
@@ -3463,12 +3845,19 @@ fn load_with_project(
             storage,
             images,
             keyframes: Some(&keyframes),
+            authored: authored.as_ref(),
             screen_resolution,
             sprites: Some(&sprite_info),
             puppets,
-            limits: crate::script::Limits::default(),
+            ..crate::script::Load::default()
         },
     )?;
+    if scripts.is_some()
+        && let Some(authored) = &authored
+    {
+        unbake_scripted_tints(&mut scene, authored);
+    }
+    drop(authored);
     if scripts.is_none() {
         keyframes.apply(&mut scene, 0.0);
     }
@@ -3498,12 +3887,14 @@ fn load_with_project(
             projection: Some(projection),
             lighting,
             fog: fog::Config::load(&scene, props),
+            objects: Some(std::sync::Arc::new(object_ids(&scene))),
         })
-        .with_texture_cache();
+        .with_load_cache();
     let assets = &scene_assets;
     let general = scene.get(GENERAL_FIELD);
     let hdr = hdr::enabled(general, props);
-    let ImageGeometry { canvas, background, parallax, mouse } = ImageGeometry::of(&scene, props);
+    let ImageGeometry { canvas, background, parallax, mouse } =
+        ImageGeometry::of(&scene, props, screen_resolution);
     let particle_context = crate::particles::LoadContext {
         pkg,
         assets,
@@ -3565,12 +3956,14 @@ fn load_with_project(
         created: &created,
         composites: &render_target_layer_ids,
         spatial: spatial_scene(&scene, props),
+        forces: Forces::of(&scene, props),
     };
     let objects_source = objects::SceneObjects {
         images: &image_context,
         particles: &particle_context,
         image_sources: &image_sources,
         parents: &parents,
+        blend_shapes,
     };
     let (late, early): (Vec<_>, Vec<_>) =
         objects.iter().enumerate().partition(|(object_index, object)| {
@@ -3717,13 +4110,11 @@ fn load_with_project(
         scripts.set_sprites(&sprites);
     }
     let mut fonts: Vec<std::sync::Arc<[u8]>> = Vec::new();
-    for layer in &mut layers {
-        if let Some(text) = &mut layer.script_text {
-            if let Some(font) = fonts.iter().find(|font| font.as_ref() == text.font.as_ref()) {
-                text.font = font.clone();
-            } else {
-                fonts.push(text.font.clone());
-            }
+    for text in layers.iter_mut().filter_map(|layer| layer.script_text.as_mut()) {
+        if fonts.iter().any(|font| std::sync::Arc::ptr_eq(font, &text.font)) {
+            text.forget_face();
+        } else {
+            fonts.push(text.font.clone());
         }
     }
     let shake = truthy(general.and_then(|top| top.get("camerashake")), props, false).then(|| {
@@ -3806,7 +4197,14 @@ fn load_with_project(
     }
     let reflection = ReflectionUse::of(&layers, &meshes, &particles, scripts.as_ref());
     if !reflection.bound {
-        reflection_fallback(&mut layers, &mut particles);
+        bind_fallback(&mut layers, &mut particles, &crate::effects::EffectBind::Reflection);
+    }
+    if !history_target(&layers, &meshes) {
+        let history = crate::effects::EffectBind::SceneHistory;
+        bind_fallback(&mut layers, &mut particles, &history);
+        for material in meshes.iter_mut().flat_map(|mesh| &mut mesh.materials) {
+            material.pass.bind_fallback(|bind| *bind == history);
+        }
     }
     let unreflected = objects
         .iter()
@@ -3897,6 +4295,7 @@ fn load_with_project(
         skipped.join(DIAGNOSTIC_SEPARATOR)
     );
     Ok(SceneModel {
+        shortcuts: None,
         reflection,
         unreflected,
         custom_shaders,
@@ -3908,13 +4307,22 @@ fn load_with_project(
         fog: fog::Volume::load(&scene, props),
         cookies,
         image_sources,
-        dependencies: dependency_ids,
+        dependencies: dependency_ids
+            .into_iter()
+            .chain(
+                layers
+                    .iter()
+                    .filter(|layer| layer.effects.iter().any(crate::effects::Effect::provides))
+                    .map(|layer| layer.id.clone()),
+            )
+            .collect(),
         animated_scene: (scripts.is_none()
             && (!keyframes.is_empty()
                 || camera_paths
                 || layers.iter().any(|layer| {
                     layer.puppet.as_ref().is_some_and(|puppet| !puppet.mesh.attachments.is_empty())
-                })))
+                })
+                || meshes.iter().any(MeshLayer::has_attachments)))
         .then(|| (scene.clone(), props.clone())),
         keyframes,
         scripts,
@@ -3930,6 +4338,7 @@ fn load_with_project(
         .clamp(FOV_RANGE.0, FOV_RANGE.1),
         camera_view,
         camera,
+        spatial: image_camera.is_some(),
         projection,
         shake,
         clear,

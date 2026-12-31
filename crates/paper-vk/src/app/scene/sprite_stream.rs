@@ -11,7 +11,7 @@ pub(super) struct SpriteStream {
 impl SpriteStream {
     pub(super) fn create(renderer: &vk::Renderer, cells: std::sync::Arc<[Cell]>) -> Result<Self> {
         let first = cells.first().context("sprite stream has no frames")?;
-        let frame = renderer.create_frame_stream(first.width, first.height)?;
+        let frame = renderer.create_frame_stream(first.width, first.height, first.format)?;
         let mut stream = Self { cells, frame, scratch: Vec::new() };
         stream.show(renderer, 0)?;
         Ok(stream)

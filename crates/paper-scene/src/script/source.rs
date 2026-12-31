@@ -46,13 +46,17 @@ pub(super) fn collect(
     }
 }
 
-pub(super) fn present(value: &Value) -> bool {
+pub(crate) fn present(value: &Value) -> bool {
+    any_source(value, &|source| !source.trim().is_empty())
+}
+
+pub(super) fn any_source(value: &Value, test: &impl Fn(&str) -> bool) -> bool {
     match value {
         Value::Object(map) => {
-            map.get("script").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty())
-                || map.values().any(present)
+            map.get("script").and_then(Value::as_str).is_some_and(test)
+                || map.values().any(|child| any_source(child, test))
         }
-        Value::Array(values) => values.iter().any(present),
+        Value::Array(values) => values.iter().any(|child| any_source(child, test)),
         _ => false,
     }
 }

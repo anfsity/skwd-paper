@@ -3,11 +3,19 @@ name: forgejo-deep-verification
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request: {}
   schedule:
     - cron: "17 1 * * *"
       timezone: Europe/Stockholm
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: Cargo profile to build and test; release runs the shipping-profile suites
+        required: false
+        default: ci
+        type: choice
+        options: [ci, release]
 
 permissions:
   contents: read
@@ -16,20 +24,54 @@ concurrency:
   group: forgejo-paper-verify-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  SKWD_RUST: "1.94.1"
+  SKWD_CARGO_PROFILE: ${{ ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.profile == 'release')) && 'release' || 'ci' }}
+  SKWD_CACHE_SAVE: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule') && (github.ref == 'refs/heads/main' || github.ref == 'main') && !(github.event_name == 'workflow_dispatch' && inputs.profile == 'release') }}
+  SKWD_COMPILED_PATHS: |
+    /usr/local/cargo/registry
+    /usr/local/cargo/git
+    target
+
 jobs:
+  cache:
+    name: Forgejo / Paper cache
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule') && (github.ref == 'refs/heads/main' || github.ref == 'main') && !(github.event_name == 'workflow_dispatch' && inputs.profile == 'release')
+    runs-on: skwd-paper-ci
+    timeout-minutes: 5
+    env:
+      SKWD_RUNNER_IMAGE: sha256:50e4792c5fd4c6bfe72eef89278f37e85e3750b767f2dc7697dcba10e28adefc
+    outputs:
+      warm: ${{ steps.compiled.outputs.cache-hit == 'true' }}
+    steps:
+      - name: Check out the Paper cache inputs
+        uses: https://code.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+
+      - name: Look up the compiled cache
+        id: compiled
+        uses: https://code.forgejo.org/actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ${{ env.SKWD_COMPILED_PATHS }}
+          key: paper-${{ env.SKWD_CARGO_PROFILE }}-${{ env.SKWD_RUNNER_IMAGE }}-rust-${{ env.SKWD_RUST }}-${{ hashFiles('Cargo.lock') }}
+          lookup-only: true
+
   deep:
     name: Forgejo / Paper required
-    if: github.event_name != 'push' || !contains(github.event.head_commit.message, '(#')
+    needs: [cache]
+    if: ${{ !cancelled() && (startsWith(github.ref, 'refs/tags/v') || github.event_name != 'push' || !contains(github.event.head_commit.message, '(#') || needs.cache.outputs.warm != 'true') }}
     runs-on: skwd-paper-ci
-    timeout-minutes: 15
+    timeout-minutes: 25
     env:
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_RELEASE_PANIC: unwind
       CARGO_TERM_COLOR: always
       RUST_BACKTRACE: "1"
-      SKWD_RUNNER_IMAGE: sha256:66058d5c15a5011188ee634bb909d730c279ab0d65408581b5d70e99a6970edb
+      SKWD_RUNNER_IMAGE: sha256:50e4792c5fd4c6bfe72eef89278f37e85e3750b767f2dc7697dcba10e28adefc
       SKWD_VERIFY_ROOT: .ci/checkouts/skwd-verify
       SKWD_VERIFY_TEST_ENV: /var/tmp/skwd-verify-venv-${{ github.run_id }}-${{ github.run_attempt }}
+      SKWD_CI_WHEELHOUSE: /opt/skwd-ci/wheels
       TMPDIR: /var/tmp/skwd-verify-tmp-${{ github.run_id }}-${{ github.run_attempt }}
       TMP: /var/tmp/skwd-verify-tmp-${{ github.run_id }}-${{ github.run_attempt }}
       TEMP: /var/tmp/skwd-verify-tmp-${{ github.run_id }}-${{ github.run_attempt }}
@@ -58,19 +100,18 @@ jobs:
         uses: https://code.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           repository: liixini/skwd-verify
-          ref: 09f2b56581b4e817b1f17d3c4291c83484c90175
+          ref: 9010e08a8ef1817e19d741727d260ad156ce7dd2
           path: .ci/checkouts/skwd-verify
           token: ${{ secrets.SKWD_SUITE_READ_TOKEN }}
           persist-credentials: false
 
-      - name: Restore Cargo download cache
-        uses: https://code.forgejo.org/actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+      - name: Restore compiled cache
+        id: compiled-cache
+        uses: https://code.forgejo.org/actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
-          path: |
-            /usr/local/cargo/registry
-            /usr/local/cargo/git
-          key: cargo-paper-rust-1.94.1-${{ hashFiles('Cargo.lock') }}
-          restore-keys: cargo-paper-rust-1.94.1-
+          path: ${{ env.SKWD_COMPILED_PATHS }}
+          key: paper-${{ env.SKWD_CARGO_PROFILE }}-${{ env.SKWD_RUNNER_IMAGE }}-rust-${{ env.SKWD_RUST }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: ${{ env.SKWD_CACHE_SAVE != 'true' && format('paper-{0}-{1}-rust-{2}-', env.SKWD_CARGO_PROFILE, env.SKWD_RUNNER_IMAGE, env.SKWD_RUST) || '' }}
 
       - name: Create result directory
         run: mkdir -p ci-artifacts/results "$TMPDIR"
@@ -79,16 +120,17 @@ jobs:
         env:
           SKWD_RELEASE_TOKEN: ${{ secrets.SKWD_SUITE_READ_TOKEN }}
         run: |
+          eval "$(grep -E '^readonly dxc_(version|archive|sha256)=' packaging/fetch-dxc-runtime.sh)"
           mkdir -p .ci/dxc
-          curl --fail --location --retry 3 --header "Authorization: token $SKWD_RELEASE_TOKEN" --output .ci/dxc/archive.tar.gz "$GITHUB_SERVER_URL/liixini/skwd-ci-mirror/releases/download/dxc-v1.8.2505.1/linux_dxc_2025_07_14.x86_64.tar.gz"
-          echo 'f2213da1fc99dc8778c8823078e16ba97c7f80f86a1d4520ab1adf4b462bc48c  .ci/dxc/archive.tar.gz' | sha256sum --check --strict
+          curl --fail --location --retry 3 --header "Authorization: token $SKWD_RELEASE_TOKEN" --output .ci/dxc/archive.tar.gz "$GITHUB_SERVER_URL/liixini/skwd-ci-mirror/releases/download/dxc-v${dxc_version}/${dxc_archive}"
+          echo "${dxc_sha256}  .ci/dxc/archive.tar.gz" | sha256sum --check --strict
           tar -xzf .ci/dxc/archive.tar.gz -C .ci/dxc
           echo "SKWD_DXC_PATH=$PWD/.ci/dxc/lib/libdxcompiler.so" >> "$GITHUB_ENV"
 
       - name: Prepare Python test environment
         run: |
           python3 -m venv "$SKWD_VERIFY_TEST_ENV"
-          "$SKWD_VERIFY_TEST_ENV/bin/python" -m pip install --disable-pip-version-check --no-cache-dir --require-hashes --only-binary=:all: -r "$SKWD_VERIFY_ROOT/scripts/requirements-ci.txt"
+          "$SKWD_VERIFY_TEST_ENV/bin/python" -m pip install --disable-pip-version-check --no-cache-dir --no-index --find-links "$SKWD_CI_WHEELHOUSE" --require-hashes --only-binary=:all: -r "$SKWD_VERIFY_ROOT/scripts/requirements-ci.txt"
 
       - name: Verify the standalone system-test repository
         working-directory: .ci/checkouts/skwd-verify
@@ -131,13 +173,54 @@ jobs:
         id: release
         if: steps.clippy.outcome == 'success'
         continue-on-error: true
-        run: python3 "$SKWD_VERIFY_ROOT/scripts/ci-report.py" wrap --suite paper.release --out ci-artifacts/results/paper-release.json -- cargo build --locked --release --workspace
+        run: python3 "$SKWD_VERIFY_ROOT/scripts/ci-report.py" wrap --suite paper.release --out ci-artifacts/results/paper-release.json -- cargo build --locked --profile "$SKWD_CARGO_PROFILE" --workspace
+
+      - name: Pull-request lane
+        if: steps.release.outcome == 'success'
+        continue-on-error: true
+        run: >-
+          python3 "$SKWD_VERIFY_ROOT/scripts/ci-report.py" wrap --suite paper.lane --out ci-artifacts/results/paper-lane.json --
+          env "PATH=$SKWD_VERIFY_TEST_ENV/bin:$PATH" bash -euo pipefail -c
+          'python3 "$SKWD_VERIFY_ROOT/scripts/stage-product.py" --product paper --revision "$GITHUB_SHA" --bin-dir "target/$SKWD_CARGO_PROFILE" --output "$TMPDIR/lane-stage";
+          python3 "$SKWD_VERIFY_ROOT/scripts/verify.py" --suite-dir "$TMPDIR/lane-stage" --profile base --product paper --revision "$GITHUB_SHA"
+          lane pull-request --work "$PWD/ci-artifacts/lane"'
 
       - name: Workspace tests
         id: tests
         if: steps.release.outcome == 'success'
         continue-on-error: true
-        run: python3 "$SKWD_VERIFY_ROOT/scripts/ci-report.py" wrap --suite paper.tests --out ci-artifacts/results/paper-tests.json -- cargo test --locked --release --workspace --no-fail-fast
+        run: python3 "$SKWD_VERIFY_ROOT/scripts/ci-report.py" wrap --suite paper.tests --out ci-artifacts/results/paper-tests.json -- cargo test --locked --profile "$SKWD_CARGO_PROFILE" --workspace --no-fail-fast
+
+      - name: Check the software Vulkan driver
+        id: lavapipe
+        if: steps.release.outcome == 'success'
+        run: dpkg-query -W mesa-vulkan-drivers
+
+      - name: Play a native scene through CPU frames
+        if: steps.lavapipe.outcome == 'success'
+        continue-on-error: true
+        run: |
+          icd=$(dpkg-query -L mesa-vulkan-drivers | grep -E '/lvp_icd(\.[[:alnum:]_]+)?\.json$')
+          test -f "$icd"
+          scene_test=app::scene::stream_frame::tests::cpu_scene_playback
+          cargo test --locked --profile "$SKWD_CARGO_PROFILE" --workspace --bins "$scene_test" -- --exact --ignored --list |
+            grep -Fx "$scene_test: test"
+          VK_DRIVER_FILES="$icd" python3 "$SKWD_VERIFY_ROOT/scripts/ci-report.py" wrap \
+            --suite paper.cpu-scene --fail-on-skips --out ci-artifacts/results/paper-cpu-scene.json -- \
+            cargo test --locked --profile "$SKWD_CARGO_PROFILE" --workspace --bins "$scene_test" -- --exact --ignored
+
+      - name: Redraw paused CPU video widgets
+        if: steps.lavapipe.outcome == 'success'
+        continue-on-error: true
+        run: |
+          icd=$(dpkg-query -L mesa-vulkan-drivers | grep -E '/lvp_icd(\.[[:alnum:]_]+)?\.json$')
+          test -f "$icd"
+          widget_test=preview::tests::cpu_stream_widget_redraw
+          cargo test --locked --profile "$SKWD_CARGO_PROFILE" --workspace --bins "$widget_test" -- --exact --ignored --list |
+            grep -Fx "$widget_test: test"
+          VK_DRIVER_FILES="$icd" LP_NUM_THREADS=1 python3 "$SKWD_VERIFY_ROOT/scripts/ci-report.py" wrap \
+            --suite paper.cpu-widget --fail-on-skips --out ci-artifacts/results/paper-cpu-widget.json -- \
+            cargo test --locked --profile "$SKWD_CARGO_PROFILE" --workspace --bins "$widget_test" -- --exact --ignored
 
       - name: Release executable contract
         if: steps.release.outcome == 'success'
@@ -146,12 +229,27 @@ jobs:
           python3 "$SKWD_VERIFY_ROOT/scripts/ci-report.py" wrap --suite paper.executables
           --out ci-artifacts/results/paper-executables.json --
           bash -euo pipefail -c
-          'test -x target/release/skwd-paper && test -x target/release/skwd-wall-vk && test -x target/release/skwd-wall-still'
+          'test -x "target/$SKWD_CARGO_PROFILE/skwd-paper" && test -x "target/$SKWD_CARGO_PROFILE/skwd-wall-vk" && test -x "target/$SKWD_CARGO_PROFILE/skwd-wall-still"'
 
       - name: Real release package stage
         if: steps.release.outcome == 'success'
         continue-on-error: true
         run: python3 "$SKWD_VERIFY_ROOT/scripts/ci-report.py" wrap --suite paper.package --out ci-artifacts/results/paper-package.json -- scripts/package-stage.sh build/package-stage
+
+      - name: Check compiled output
+        id: compiled
+        if: ${{ !cancelled() && env.SKWD_CACHE_SAVE == 'true' && steps.compiled-cache.outputs.cache-hit != 'true' }}
+        run: |
+          if [ -d "target/$SKWD_CARGO_PROFILE" ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Save compiled cache
+        if: ${{ !cancelled() && steps.compiled.outputs.present == 'true' }}
+        uses: https://code.forgejo.org/actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ${{ env.SKWD_COMPILED_PATHS }}
+          key: ${{ steps.compiled-cache.outputs.cache-primary-key }}
 
       - name: Record deliberate live-scene coverage
         if: always()
@@ -165,7 +263,7 @@ jobs:
           shopt -s nullglob
           present=$(jq -r .suite ci-artifacts/results/*.json)
           jq -r '.suites[].id' scripts/ci-suites.json | while read -r suite; do
-            if ! printf '%s\n' "$present" | grep -qx -- "$suite"; then
+            if ! grep -qxF -- "$suite" <<<"$present"; then
               python3 "$SKWD_VERIFY_ROOT/scripts/ci-report.py" emit --suite "$suite" --ok false --detail 'BLOCKED: an earlier required gate failed' --out "ci-artifacts/results/$(printf '%s' "$suite" | tr . -).json"
             fi
           done

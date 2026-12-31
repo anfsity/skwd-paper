@@ -11,7 +11,7 @@ fn preset_hot_updates_rebuild_when_parent_declarations_change() {
     std::fs::write(base.join("project.json"), b"{}").unwrap();
     std::fs::write(preset.join("project.json"), br#"{"dependency":"1","preset":{}}"#).unwrap();
     let directory = preset.to_str().unwrap();
-    let changed = Properties::from([("opacity".into(), vec![0.5])]);
+    let changed = Properties::from([("opacity".into(), vec![0.5].into())]);
     let source = PropertySource::new(directory, &Properties::new());
     assert!(source.accepts(directory, &changed));
     std::fs::write(base.join("project.json"), br#"{"general":{}}"#).unwrap();
@@ -25,7 +25,7 @@ fn hot_updates_require_changed_properties_and_unchanged_source_files() {
     std::fs::write(root.path().join("scene.pkg"), b"fixture").unwrap();
     std::fs::write(root.path().join("project.json"), b"{}").unwrap();
     let original = Properties::new();
-    let updated = Properties::from([("opacity".into(), vec![0.5])]);
+    let updated = Properties::from([("opacity".into(), vec![0.5].into())]);
     let source = PropertySource::new(&directory, &original);
     assert!(!source.accepts(&directory, &original));
     assert!(source.accepts(&directory, &updated));
@@ -104,7 +104,7 @@ fn static_sound_callbacks() {
         assert!(group.update_properties(
             &mut source,
             &directory,
-            &Properties::from([("opacity".into(), vec![opacity])]),
+            &Properties::from([("opacity".into(), vec![opacity].into())]),
             &mut ctl,
         ));
         assert!(!group.animated());

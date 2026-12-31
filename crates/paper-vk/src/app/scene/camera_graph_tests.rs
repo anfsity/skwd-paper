@@ -305,11 +305,8 @@ fn degenerate_particles_load() {
 #[test]
 fn tilted_particles_follow_offset() {
     let package = super::tests::particle_package();
-    let model = paper_scene::model::load_with(
-        &package,
-        &paper_scene::effects::Assets::discover(Some("/nonexistent")),
-    )
-    .unwrap();
+    let model =
+        paper_scene::model::load_with(&package, &paper_scene::effects::Assets::new(None)).unwrap();
     let mut system = model.particles.into_iter().next().unwrap().system;
     let tilted = paper_scene::matrix::model_matrix([1.0, 2.0, 3.0], [2.0; 3], [0.4, 0.2, 0.0]);
     system.spatial = Some(tilted);

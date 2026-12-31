@@ -29,3 +29,29 @@ pub(crate) fn pcm_wav(channels: u16, channel_mask: Option<u32>) -> Vec<u8> {
     }
     bytes
 }
+
+const FFMPEG: &str = "ffmpeg";
+const INPUT_ARGS: [&str; 4] = ["-nostdin", "-v", "error", "-i"];
+const DECODE_ARGS: [&str; 9] =
+    ["-map", "0:a:0", "-ac", "2", "-ar", "48000", "-f", "f32le", "pipe:1"];
+
+pub(crate) fn reference(bytes: &[u8]) -> Vec<f32> {
+    bytes
+        .chunks_exact(std::mem::size_of::<f32>())
+        .map(|chunk| f32::from_le_bytes(chunk.try_into().unwrap()))
+        .collect()
+}
+
+pub(crate) fn ffmpeg_decode(path: &std::path::Path) -> Vec<f32> {
+    let output = std::process::Command::new(FFMPEG)
+        .args(INPUT_ARGS)
+        .arg(path)
+        .args(DECODE_ARGS)
+        .output()
+        .expect("run ffmpeg reference");
+    assert_eq!(String::from_utf8_lossy(&output.stderr), "");
+    assert!(output.status.success());
+    assert!(!output.stdout.is_empty());
+    assert_eq!(output.stdout.len() % std::mem::size_of::<f32>(), 0);
+    reference(&output.stdout)
+}

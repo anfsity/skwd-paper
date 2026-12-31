@@ -90,11 +90,13 @@ impl VideoDevice {
             hwdev,
             queue_sync: shared.queue_sync,
             software: shared.software,
+            venus: shared.venus,
             foreign_queue: shared.foreign_queue,
             video_decode: shared.video_decode,
             render_node: shared.render_node.clone(),
             decode_fingerprint: shared.decode_fingerprint.clone(),
             decode_device: shared.decode_device.clone(),
+            enabled: Arc::clone(&shared.enabled),
         }))
     }
 
@@ -231,6 +233,10 @@ fn buffer(range: &VideoRange) -> Result<Vec<u8>> {
     Ok(payload)
 }
 
+fn playback(decoder: &decode::AnyDecoder) -> Playback {
+    Playback::new(decoder.loop_length())
+}
+
 impl VideoTexture {
     pub(super) fn open(
         sd: &shared::SharedDevice,
@@ -243,16 +249,16 @@ impl VideoTexture {
             Video::Range(range) => package(sd, range),
         }
         .context("open embedded scene video")?;
-        let (width, height) = decoder.dims();
+        let (width, height) = decoder.shown_dims();
         paper_scene::tex::PixelFormat::Rgba8
             .level_bytes(width, height)
             .ok_or_else(|| anyhow!("invalid scene video dimensions {width}x{height}"))?;
-        let duration = decoder.duration();
+        let clock = playback(&decoder);
         let mut ahead = ahead::Ahead::start(decoder)?;
         let (frame, pts) = ahead.next().context("first embedded scene video frame")?;
         let renderer = shared_renderer(sd, width, height)?;
         let mut video = Self {
-            playback: Playback::new(duration),
+            playback: clock,
             origin: pts,
             ahead,
             pending: None,
@@ -350,7 +356,7 @@ impl VideoTexture {
         let position =
             if duration > 0.0 { position.clamp(0.0, duration) } else { position.max(0.0) };
         let mut decoder = self.ahead.stop()?;
-        let sought = decoder.seek(position + self.origin);
+        let sought = decoder.seek(position, decode::Keyframe::Before);
         self.ahead = ahead::Ahead::start(decoder)?;
         sought?;
         let (frame, pts) = self.ahead.next()?;

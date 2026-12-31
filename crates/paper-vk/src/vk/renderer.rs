@@ -4,7 +4,17 @@ use std::sync::{Arc, OnceLock};
 use anyhow::{Context, Result, anyhow};
 use ash::vk;
 
+use crate::shared::{DEVICE_CREATE_RETRIES, DEVICE_CREATE_RETRY_DELAY, retry_transient};
+
 const MAX_ANISOTROPY: f32 = 8.0;
+const SIDES: u32 = 2;
+const LUMA_BINDING: u32 = 0;
+const CHROMA_BINDING: u32 = 1;
+pub(super) const DEPTH_BINDING: u32 = 2;
+pub(super) const SUBJECT_BINDING: u32 = 3;
+pub(super) const LINES_BINDING: u32 = 4;
+pub(super) const SCALARS_BINDING: u32 = 5;
+pub(super) const ART_BINDING: u32 = 6;
 
 fn anisotropy_limit(supported: bool, device_limit: f32) -> Option<f32> {
     (supported && device_limit > 1.0).then(|| device_limit.min(MAX_ANISOTROPY))
@@ -19,6 +29,8 @@ pub struct Renderer {
     pub(super) overlay: Option<super::scene::overlay::Overlay>,
     pub(super) owns_device: bool,
     pub(super) plane_views: std::collections::HashMap<u64, (vk::ImageView, vk::ImageView)>,
+    #[cfg(feature = "shared-device")]
+    pub(super) recode: Option<super::recode::Recode>,
     pub(super) _entry: ash::Entry,
     pub(super) instance: ash::Instance,
     pub(super) surface_fns: ash::khr::surface::Instance,
@@ -49,7 +61,14 @@ pub struct Renderer {
     pub(super) pipeline_base: vk::Pipeline,
     #[cfg(feature = "shared-device")]
     pub(super) transition: Option<super::transition::Transition>,
+    #[cfg(feature = "shared-device")]
+    pub(super) transition_colours: paper_control::transitions::TransitionColours,
+    #[cfg(feature = "shared-device")]
+    pub(super) colours_revision: u64,
+    pub(super) transition_seed: f32,
     pub(super) effect_pipes: std::collections::HashMap<usize, vk::Pipeline>,
+    pub(super) base_pipes: std::collections::HashMap<usize, vk::Pipeline>,
+    pub(super) prepass_pipes: std::collections::HashMap<super::pipelines::Prepass, vk::Pipeline>,
     pub(super) scene_config: super::SceneConfig,
     pub(super) scene_multisample: bool,
     pub(super) scene_pass: vk::RenderPass,
@@ -60,6 +79,8 @@ pub struct Renderer {
     pub(super) format_passes_append: Vec<((vk::Format, vk::SampleCountFlags), vk::RenderPass)>,
     pub(super) scene_pools: Vec<vk::DescriptorPool>,
     pub(super) fx_pools: Vec<vk::DescriptorPool>,
+    pub(crate) ubos: std::rc::Rc<std::cell::RefCell<super::ubo::UboArena>>,
+    pub(super) programs: Vec<(super::effect::ProgramKey, std::sync::Weak<super::effect::Program>)>,
     pub(super) pipeline_layout_layer: vk::PipelineLayout,
     pub(super) raster_pipelines: [Option<super::pipelines::SceneRasterPipelines>; 2],
     pub(super) pipeline_layout_clip: vk::PipelineLayout,
@@ -67,7 +88,10 @@ pub struct Renderer {
     pub(super) pipeline_rgba: vk::Pipeline,
     pub(super) pipeline_rgba_fade: vk::Pipeline,
     pub(super) direct_render: bool,
+    pub(super) linear_export: super::export::LinearExport,
+    pub(super) cpu_pattern: bool,
     pub(super) desc_layout: vk::DescriptorSetLayout,
+    pub(super) side_layout: vk::DescriptorSetLayout,
     pub(super) desc_pool: vk::DescriptorPool,
     pub(super) desc_set: vk::DescriptorSet,
     pub(super) desc_set_b: vk::DescriptorSet,
@@ -89,6 +113,7 @@ pub struct Renderer {
     pub(super) render_sems: Vec<vk::Semaphore>,
     pub(super) fence: vk::Fence,
     pub(super) fence_pending: std::cell::Cell<bool>,
+    pub(super) uploads: Option<std::rc::Rc<std::cell::RefCell<super::scene::uploads::Uploads>>>,
     pub(super) scene_query_pool: Option<vk::QueryPool>,
     pub(super) scene_timestamp_period: f64,
     pub(super) scene_timestamp_valid_bits: u32,
@@ -180,6 +205,7 @@ impl Renderer {
                     .api_version(vk::API_VERSION_1_2);
                 let inst_exts =
                     [ash::khr::surface::NAME.as_ptr(), ash::khr::wayland_surface::NAME.as_ptr()];
+                let _loader = crate::decode::loader_guard();
                 let instance = entry
                     .create_instance(
                         &vk::InstanceCreateInfo::default()
@@ -287,17 +313,16 @@ impl Renderer {
             let supported = instance.get_physical_device_features(phys);
             let features = vk::PhysicalDeviceFeatures::default()
                 .texture_compression_bc(supported.texture_compression_bc == vk::TRUE)
-                .sampler_anisotropy(supported.sampler_anisotropy == vk::TRUE);
-            let device = instance
-                .create_device(
-                    phys,
-                    &vk::DeviceCreateInfo::default()
-                        .queue_create_infos(&qci)
-                        .enabled_extension_names(&dev_exts)
-                        .enabled_features(&features),
-                    None,
-                )
-                .context("create device")?;
+                .sampler_anisotropy(supported.sampler_anisotropy == vk::TRUE)
+                .large_points(supported.large_points == vk::TRUE);
+            let device_info = vk::DeviceCreateInfo::default()
+                .queue_create_infos(&qci)
+                .enabled_extension_names(&dev_exts)
+                .enabled_features(&features);
+            let device = retry_transient(DEVICE_CREATE_RETRIES, DEVICE_CREATE_RETRY_DELAY, || {
+                instance.create_device(phys, &device_info, None)
+            })
+            .context("create device")?;
             let queue = device.get_device_queue(queue_family, 0);
             Ok((phys, device, queue_family, queue))
         }
@@ -331,6 +356,8 @@ impl Renderer {
                 .get_physical_device_format_properties(phys, vk::Format::B8G8R8A8_UNORM)
                 .linear_tiling_features
                 .contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT);
+            let linear_export =
+                super::export::linear_export(&instance, phys, drm_modifier_ext, direct_render);
             let (sf_format, extent, swapchain, views) = Self::create_swapchain(
                 &surface_fns,
                 &swapchain_fns,
@@ -346,7 +373,7 @@ impl Renderer {
                 color_space: vk::ColorSpaceKHR::SRGB_NONLINEAR,
             };
 
-            let render_pass = Self::create_render_pass(&device, sf.format, headless)?;
+            let render_pass = Self::create_render_pass(&device, sf.format, headless, false)?;
             let framebuffers: Vec<vk::Framebuffer> = views
                 .iter()
                 .map(|&v| {
@@ -410,31 +437,50 @@ impl Renderer {
                 && instance.get_physical_device_features(phys).texture_compression_bc == vk::TRUE;
             let tex_mips = env_on("SKWD_PAPER_TEX_MIPS");
 
-            let bindings = [
+            let sampled = |binding| {
                 vk::DescriptorSetLayoutBinding::default()
-                    .binding(0)
+                    .binding(binding)
                     .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                     .descriptor_count(1)
-                    .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT),
+                    .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)
+            };
+            let side_bindings = [
+                sampled(LUMA_BINDING),
+                sampled(CHROMA_BINDING),
+                sampled(DEPTH_BINDING),
+                sampled(SUBJECT_BINDING),
+                sampled(LINES_BINDING),
+                sampled(ART_BINDING),
                 vk::DescriptorSetLayoutBinding::default()
-                    .binding(1)
-                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .binding(SCALARS_BINDING)
+                    .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
                     .descriptor_count(1)
                     .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT),
             ];
             let desc_layout = device.create_descriptor_set_layout(
-                &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
+                &vk::DescriptorSetLayoutCreateInfo::default()
+                    .bindings(&side_bindings[..=CHROMA_BINDING as usize]),
                 None,
             )?;
-            let pool_sizes = [vk::DescriptorPoolSize {
-                ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-                descriptor_count: 4,
-            }];
+            let side_layout = device.create_descriptor_set_layout(
+                &vk::DescriptorSetLayoutCreateInfo::default().bindings(&side_bindings),
+                None,
+            )?;
+            let pool_sizes = [
+                vk::DescriptorPoolSize {
+                    ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+                    descriptor_count: SIDES * (side_bindings.len() as u32 - 1),
+                },
+                vk::DescriptorPoolSize {
+                    ty: vk::DescriptorType::UNIFORM_BUFFER,
+                    descriptor_count: SIDES,
+                },
+            ];
             let desc_pool = device.create_descriptor_pool(
-                &vk::DescriptorPoolCreateInfo::default().max_sets(2).pool_sizes(&pool_sizes),
+                &vk::DescriptorPoolCreateInfo::default().max_sets(SIDES).pool_sizes(&pool_sizes),
                 None,
             )?;
-            let both_layouts = [desc_layout, desc_layout];
+            let both_layouts = [side_layout; SIDES as usize];
             let sets = device.allocate_descriptor_sets(
                 &vk::DescriptorSetAllocateInfo::default()
                     .descriptor_pool(desc_pool)
@@ -444,7 +490,7 @@ impl Renderer {
             let desc_set_b = sets[1];
 
             let (pipeline_layout, pipeline, pipeline_layout_sand) =
-                Self::create_pipelines(&device, extent, render_pass, desc_layout)?;
+                Self::create_pipelines(&device, extent, render_pass, side_layout)?;
 
             let cmd_pool = device.create_command_pool(
                 &vk::CommandPoolCreateInfo::default()
@@ -473,18 +519,22 @@ impl Renderer {
                     device.create_query_pool(
                         &vk::QueryPoolCreateInfo::default()
                             .query_type(vk::QueryType::TIMESTAMP)
-                            .query_count(2),
+                            .query_count(super::scene::STAMPS),
                         None,
                     )
                 })
                 .transpose()?;
             let scene_timestamp_active = scene_query_pool.is_some();
-            let scene_timestamp_period =
-                f64::from(instance.get_physical_device_properties(phys).limits.timestamp_period);
+            let limits = instance.get_physical_device_properties(phys).limits;
+            let scene_timestamp_period = f64::from(limits.timestamp_period);
+            #[cfg(feature = "shared-device")]
+            let (colours_revision, transition_colours) = crate::transition_colours::current();
 
             let mut renderer = Self {
                 owns_device,
                 plane_views: std::collections::HashMap::new(),
+                #[cfg(feature = "shared-device")]
+                recode: None,
                 _entry: entry,
                 instance,
                 surface_fns,
@@ -515,7 +565,14 @@ impl Renderer {
                 pipeline_base: vk::Pipeline::null(),
                 #[cfg(feature = "shared-device")]
                 transition: None,
+                #[cfg(feature = "shared-device")]
+                transition_colours,
+                transition_seed: 0.0,
+                #[cfg(feature = "shared-device")]
+                colours_revision,
                 effect_pipes: std::collections::HashMap::new(),
+                base_pipes: std::collections::HashMap::new(),
+                prepass_pipes: std::collections::HashMap::new(),
                 scene_config: super::SceneConfig::default(),
                 scene_multisample: true,
                 scene_pass: vk::RenderPass::null(),
@@ -527,6 +584,8 @@ impl Renderer {
                 #[cfg(feature = "shared-device")]
                 overlay: None,
                 fx_pools: Vec::new(),
+                ubos: super::ubo::UboArena::new(limits.min_uniform_buffer_offset_alignment),
+                programs: Vec::new(),
                 pipeline_layout_layer: vk::PipelineLayout::null(),
                 raster_pipelines: [None, None],
                 pipeline_layout_clip: vk::PipelineLayout::null(),
@@ -534,7 +593,10 @@ impl Renderer {
                 pipeline_rgba: vk::Pipeline::null(),
                 pipeline_rgba_fade: vk::Pipeline::null(),
                 direct_render,
+                linear_export,
+                cpu_pattern: super::export::cpu_pattern(),
                 desc_layout,
+                side_layout,
                 desc_pool,
                 desc_set,
                 desc_set_b,
@@ -556,6 +618,7 @@ impl Renderer {
                 render_sems: Vec::new(),
                 fence,
                 fence_pending: std::cell::Cell::new(false),
+                uploads: None,
                 scene_query_pool,
                 scene_timestamp_period,
                 scene_timestamp_valid_bits,
@@ -585,6 +648,11 @@ impl Drop for Renderer {
             self.overlay = None;
         }
         let _ = crate::shared::wait_idle(&self.device);
+        #[cfg(feature = "shared-device")]
+        {
+            self.recode = None;
+        }
+        self.uploads = None;
         unsafe {
             #[cfg(feature = "shared-device")]
             drop(self.transition.take());
@@ -631,6 +699,7 @@ impl Drop for Renderer {
             if self.pipeline_layout_layer != vk::PipelineLayout::null() {
                 self.device.destroy_pipeline_layout(self.pipeline_layout_layer, None);
             }
+            self.ubos.borrow_mut().release(&self.device);
             for pool in self.scene_pools.drain(..).chain(self.fx_pools.drain(..)) {
                 self.device.destroy_descriptor_pool(pool, None);
             }
@@ -652,13 +721,16 @@ impl Drop for Renderer {
             }
             self.device.destroy_pipeline(self.pipeline_sand, None);
             self.device.destroy_pipeline(self.pipeline_base, None);
-            for (_, pipe) in self.effect_pipes.drain() {
+            let effects =
+                self.effect_pipes.drain().chain(self.base_pipes.drain()).map(|(_, pipe)| pipe);
+            for pipe in effects.chain(self.prepass_pipes.drain().map(|(_, pipe)| pipe)) {
                 self.device.destroy_pipeline(pipe, None);
             }
             self.device.destroy_pipeline_layout(self.pipeline_layout, None);
             self.device.destroy_pipeline_layout(self.pipeline_layout_sand, None);
             self.device.destroy_descriptor_pool(self.desc_pool, None);
             self.device.destroy_descriptor_set_layout(self.desc_layout, None);
+            self.device.destroy_descriptor_set_layout(self.side_layout, None);
             self.device.destroy_sampler(self.sampler, None);
             self.device.destroy_sampler(self.sampler_repeat, None);
             self.device.destroy_sampler(self.sampler_nearest, None);

@@ -1,6 +1,9 @@
 use super::model::{App, SurfaceUi};
+use crate::dmabuf::BYTES_PER_PIXEL;
 use paper_control::MirrorTarget;
-use paper_runtime::mirror::{Layout, Link, MAX_PLANES, Memory, Message, Plane};
+use paper_geom::FillMode;
+use paper_runtime::mirror::{Layout, Link, MAX_PLANES, Memory, Message, Plane, XB24};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd, RawFd};
 use std::sync::Mutex;
@@ -15,6 +18,105 @@ const HOLD_LIMIT: Duration = Duration::from_millis(250);
 const UNCLAIMED_LIMIT: Duration = Duration::from_secs(2);
 
 static REQUESTS: Mutex<Vec<(MirrorTarget, Instant)>> = Mutex::new(Vec::new());
+static STILLS: Mutex<Vec<Still>> = Mutex::new(Vec::new());
+
+pub(crate) struct Still {
+    pub(crate) target: MirrorTarget,
+    pub(crate) asked: Instant,
+    pub(crate) image: image::RgbaImage,
+    pub(crate) source: Option<[u32; 4]>,
+}
+
+pub(crate) fn refuse_still(target: &MirrorTarget) {
+    let refused =
+        Link::connect(std::path::Path::new(&target.socket)).and_then(|link| link.refuse());
+    if let Err(error) = refused {
+        tracing::warn!(output = %target.output, %error, "skwd-wall-vk: mirror refusal not sent");
+    }
+}
+
+pub(crate) fn offer_still(still: Still) {
+    STILLS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(still);
+}
+
+pub(crate) fn claim_stills(owns: impl Fn(&str) -> bool) -> Vec<Still> {
+    claim(&STILLS, owns, |still| (&still.target.output, still.asked))
+}
+
+fn claim<T>(
+    queue: &Mutex<Vec<T>>,
+    owns: impl Fn(&str) -> bool,
+    key: impl Fn(&T) -> (&str, Instant),
+) -> Vec<T> {
+    let mut queue = queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if queue.is_empty() {
+        return Vec::new();
+    }
+    let (taken, kept): (Vec<T>, Vec<T>) =
+        std::mem::take(&mut *queue).into_iter().partition(|item| owns(key(item).0));
+    *queue = kept
+        .into_iter()
+        .filter(|item| {
+            let (output, at) = key(item);
+            let fresh = at.elapsed() < UNCLAIMED_LIMIT;
+            if !fresh {
+                tracing::warn!(output, "skwd-wall-vk: mirror for unknown output");
+            }
+            fresh
+        })
+        .collect();
+    taken
+}
+
+fn placed(
+    frame: &image::RgbaImage,
+    surface: (u32, u32),
+    mode: FillMode,
+    background: paper_geom::Background,
+) -> (Cow<'_, image::RgbaImage>, [u32; 4]) {
+    let (width, height) = frame.dimensions();
+    let (scale, offset) = paper_geom::fill_uv_remap(width, height, surface.0, surface.1, mode);
+    let span = |size: u32, axis: usize| {
+        let size = f64::from(size);
+        let start = (f64::from(offset[axis]) * size).round() as i64;
+        (start, ((f64::from(scale[axis]) * size).round() as i64).max(1))
+    };
+    let ((x, w), (y, h)) = (span(width, 0), span(height, 1));
+    if x >= 0 && y >= 0 && x + w <= i64::from(width) && y + h <= i64::from(height) {
+        return (Cow::Borrowed(frame), [x as u32, y as u32, w as u32, h as u32]);
+    }
+    let (w, h) = surface;
+    let fitted = |size: u32, axis: usize| {
+        let (size, span) = (f64::from(size), f64::from(scale[axis]));
+        (
+            (-f64::from(offset[axis]) * size / span).round() as i64,
+            ((size / span).round() as u32).max(1),
+        )
+    };
+    let ((left, fitted_w), (top, fitted_h)) = (fitted(w, 0), fitted(h, 1));
+    let scaled = if (fitted_w, fitted_h) == (width, height) {
+        Cow::Borrowed(frame)
+    } else {
+        Cow::Owned(image::imageops::resize(
+            frame,
+            fitted_w,
+            fitted_h,
+            image::imageops::FilterType::Triangle,
+        ))
+    };
+    let mut canvas = if background.blur {
+        let bars = paper_geom::blurred_background(frame.as_raw(), width, height, w, h, false);
+        image::RgbaImage::from_raw(w, h, bars).expect("blurred background size")
+    } else {
+        image::RgbaImage::from_pixel(w, h, image::Rgba(background.rgba()))
+    };
+    if mode == FillMode::Tile {
+        image::imageops::tile(&mut canvas, scaled.as_ref());
+    } else {
+        image::imageops::overlay(&mut canvas, scaled.as_ref(), left, top);
+    }
+    (Cow::Owned(canvas), [0, 0, w, h])
+}
 
 pub fn request(target: MirrorTarget) {
     REQUESTS
@@ -24,23 +126,10 @@ pub fn request(target: MirrorTarget) {
 }
 
 fn take_requests(owns: impl Fn(&str) -> bool) -> Vec<MirrorTarget> {
-    let mut queue = REQUESTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if queue.is_empty() {
-        return Vec::new();
-    }
-    let mut taken = Vec::new();
-    queue.retain(|(target, at)| {
-        if owns(&target.output) {
-            taken.push(target.clone());
-            return false;
-        }
-        let fresh = at.elapsed() < UNCLAIMED_LIMIT;
-        if !fresh {
-            tracing::warn!(output = %target.output, "skwd-wall-vk: mirror for unknown output");
-        }
-        fresh
-    });
-    taken
+    claim(&REQUESTS, owns, |(target, at)| (&target.output, *at))
+        .into_iter()
+        .map(|(target, _)| target)
+        .collect()
 }
 
 pub(super) fn dmabuf_layout(
@@ -172,6 +261,36 @@ impl SurfaceUi {
     fn source_for(&self, layout: &Layout) -> [u32; 4] {
         self.source.unwrap_or([0, 0, layout.width, layout.height])
     }
+
+    fn send_still(&self, still: &Still) {
+        let (image, source) = match still.source.or(self.source) {
+            Some(source) => (Cow::Borrowed(&still.image), source),
+            None => placed(
+                &still.image,
+                (self.width, self.height),
+                crate::fill::fill_mode(),
+                paper_control::worker_background(),
+            ),
+        };
+        let (width, height) = image.dimensions();
+        let layout =
+            Layout::shm(width, height, XB24, Plane { stride: width * BYTES_PER_PIXEL, offset: 0 });
+        let sent = Link::connect(std::path::Path::new(&still.target.socket))
+            .and_then(|mut link| link.send_still(layout, source, image.as_raw()));
+        match sent {
+            Ok(()) => tracing::info!(
+                output = %self.name,
+                width,
+                height,
+                waited = ?still.asked.elapsed(),
+                "skwd-wall-vk: mirror still sent"
+            ),
+            Err(error) => {
+                tracing::warn!(output = %self.name, %error, "skwd-wall-vk: mirror still not sent");
+                refuse_still(&still.target);
+            }
+        }
+    }
 }
 
 impl App {
@@ -209,13 +328,22 @@ impl App {
                         held: HashMap::new(),
                         deferred: Vec::new(),
                     });
-                    if let Some(buffer) = self.surfaces[si].attached.clone() {
+                    if let Some((buffer, _)) = self.surfaces[si].attached.clone() {
                         self.publish_mirror(si, &buffer);
                     }
                 }
                 Err(error) => {
                     tracing::warn!(output = %target.output, %error, "skwd-wall-vk: mirror connect failed");
                 }
+            }
+        }
+    }
+
+    pub(super) fn send_stills(&self) {
+        let owned = |output: &str| self.surfaces.iter().any(|surf| surf.name == output);
+        for still in claim_stills(owned) {
+            if let Some(surf) = self.surfaces.iter().find(|surf| surf.name == still.target.output) {
+                surf.send_still(&still);
             }
         }
     }

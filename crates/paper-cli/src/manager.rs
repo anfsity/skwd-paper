@@ -2,19 +2,24 @@
 mod handoff;
 #[path = "playback.rs"]
 pub(crate) mod playback;
+#[path = "respawn.rs"]
+mod respawn;
+#[path = "reveal.rs"]
+mod reveal;
 #[path = "sharing.rs"]
 mod sharing;
 #[path = "surface.rs"]
 mod surface;
 
 use crate::backend::{
-    BackendPaths, OverlaySpec, Worker, drawing_source, static_transition, transition_source,
+    BackendPaths, MapSignal, OverlaySpec, Worker, drawing_source, overlay_transition,
+    plain_static_transition, transition_source,
 };
 use anyhow::{Context, Result, anyhow};
 use paper_control::ALL_OUTPUT;
 use paper_control::{
-    ApplyRequest, Assignment, AudioSetRequest, FillMode, PaperCommand, RendererFailed,
-    RendererPolicy, RendererReady, SandScope, StopRequest,
+    ApplyRequest, Assignment, AudioSetRequest, DrawingManifest, FillMode, PaperCommand,
+    RendererFailed, RendererPolicy, RendererReady, SandScope, SourceCheck, StopRequest,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -22,9 +27,21 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const DRAWING_DIRECTORY: &str = "drawing-";
-const DRAWING_SNAPSHOT: &str = "target.ppm";
+const TAKE_DIRECTORY: &str = "take-";
+const TAKE_SNAPSHOT: &str = "target.ppm";
 const OUTPUT_SEPARATOR: &str = ",";
+const ONE_OUTPUT: &str = "a held transition requires one named output per renderer";
+
+#[derive(Debug)]
+pub(crate) struct TransitionRefused(&'static str);
+
+impl std::fmt::Display for TransitionRefused {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.0)
+    }
+}
+
+impl std::error::Error for TransitionRefused {}
 
 async fn any_worker_exit(workers: &mut [Worker]) {
     if workers.is_empty() {
@@ -53,8 +70,9 @@ pub(crate) struct ApplyTransaction {
     candidates: Vec<Worker>,
     overlays: Vec<Worker>,
     next: Option<ApplyStage>,
-    reveal_steady: bool,
+    swapped: bool,
     ready: BTreeSet<u32>,
+    mirrorless: BTreeSet<u32>,
     touched: BTreeSet<String>,
     replace_all: bool,
     generation: u64,
@@ -76,6 +94,22 @@ impl ApplyTransaction {
         Duration::from_millis(self.policy.as_ref().and_then(|p| p.load_timeout_ms).unwrap_or(0))
     }
 
+    pub(crate) fn settle_start(&mut self) -> Option<u64> {
+        let mut noticed: Vec<_> = self
+            .candidates
+            .iter_mut()
+            .chain(&mut self.overlays)
+            .filter_map(|worker| worker.assignment.transition.as_mut())
+            .filter(|transition| transition.notice_ms.is_some())
+            .collect();
+        let now_ms = paper_control::monotonic_ms();
+        let start = noticed.iter().filter_map(|transition| transition.noticed_start(now_ms)).max();
+        for transition in &mut noticed {
+            transition.not_before_ms = start;
+        }
+        start
+    }
+
     pub(crate) fn generation(&self) -> u64 {
         self.generation
     }
@@ -84,30 +118,65 @@ impl ApplyTransaction {
         if ready.generation != self.generation {
             return false;
         }
-        if self.candidates.iter().any(|worker| worker.pid() == ready.pid) {
-            self.ready.insert(ready.pid);
-            true
-        } else {
-            false
+        let Some(worker) = self
+            .candidates
+            .iter_mut()
+            .chain(&mut self.overlays)
+            .find(|worker| worker.pid() == ready.pid)
+        else {
+            return false;
+        };
+        worker.note_ready();
+        if !ready.mirror {
+            self.mirrorless.insert(ready.pid);
         }
+        self.ready.insert(ready.pid);
+        true
+    }
+
+    pub(crate) fn note_mapped(&mut self, mapped: &RendererReady) -> bool {
+        if mapped.generation != self.generation {
+            return false;
+        }
+        let Some(worker) = self
+            .candidates
+            .iter_mut()
+            .find(|worker| worker.map_signal == MapSignal::Pending && worker.pid() == mapped.pid)
+        else {
+            return false;
+        };
+        worker.map_signal = MapSignal::Received;
+        true
     }
 
     pub(crate) fn all_ready(&self) -> bool {
-        self.ready.len() == self.candidates.len()
+        self.candidates
+            .iter()
+            .chain(&self.overlays)
+            .all(|worker| self.ready.contains(&worker.pid()))
+    }
+
+    pub(crate) fn can_advance(&self) -> bool {
+        self.all_ready() || (self.next.is_some() && self.mapping_settled())
+    }
+
+    fn mapping_settled(&self) -> bool {
+        let opted: Vec<&Worker> =
+            self.candidates.iter().filter(|worker| worker.map_signal != MapSignal::Off).collect();
+        !opted.is_empty()
+            && opted.iter().all(|worker| {
+                worker.map_signal == MapSignal::Received || self.ready.contains(&worker.pid())
+            })
     }
 
     pub(crate) async fn prepare_next(&mut self) -> Result<bool> {
         if let Some(stage) = self.next.take() {
             self.overlays = std::mem::take(&mut self.candidates);
-            self.ready.clear();
-            for (assignment, output) in stage.assignments {
+            for (mut assignment, output) in stage.assignments {
                 let mut snapshot_directory = None;
                 let mut target_snapshot = None;
                 if assignment.source.kind != paper_control::SourceKind::Static
-                    || assignment
-                        .transition
-                        .as_ref()
-                        .is_some_and(|transition| transition.drawing.is_some())
+                    || assignment.held_take()
                 {
                     let index = self
                         .overlays
@@ -118,17 +187,18 @@ impl ApplyTransaction {
                                 .iter()
                                 .all(|name| worker.assignment.outputs.contains(name))
                         })
-                        .ok_or_else(|| anyhow!("drawing candidate missing"))?;
+                        .ok_or_else(|| anyhow!("take candidate missing"))?;
+                    pin_incoming(&mut assignment);
                     let directory =
-                        Arc::new(tempfile::Builder::new().prefix(DRAWING_DIRECTORY).tempdir_in(
+                        Arc::new(tempfile::Builder::new().prefix(TAKE_DIRECTORY).tempdir_in(
                             stage.freeze_parent.clone().map_or_else(freeze_parent, Ok)?,
                         )?);
-                    let snapshot = directory.path().join(DRAWING_SNAPSHOT);
+                    let snapshot = directory.path().join(TAKE_SNAPSHOT);
                     self.overlays[index].snapshot(&snapshot, &output, true).await?;
                     wait_snapshots(&mut self.overlays, &[index], std::slice::from_ref(&snapshot))
                         .await?;
                     target_snapshot = Some(snapshot);
-                    self.overlays[index].drawing_hold = Some(Arc::clone(&directory));
+                    self.overlays[index].take_hold = Some(Arc::clone(&directory));
                     snapshot_directory = Some(directory);
                 }
 
@@ -147,20 +217,13 @@ impl ApplyTransaction {
                 }
                 self.candidates.push(worker);
             }
-            self.reveal_steady = true;
+            self.swapped = true;
             return Ok(true);
         }
-        if !std::mem::take(&mut self.reveal_steady) {
-            return Ok(false);
+        if std::mem::take(&mut self.swapped) {
+            std::mem::swap(&mut self.candidates, &mut self.overlays);
         }
-        std::mem::swap(&mut self.candidates, &mut self.overlays);
-        self.ready.clear();
-        for candidate in &mut self.candidates {
-            if !candidate.reveal_still().await? {
-                self.ready.insert(candidate.pid());
-            }
-        }
-        Ok(true)
+        Ok(false)
     }
 
     pub(crate) fn note_failed(&mut self, failed: &RendererFailed) -> bool {
@@ -195,7 +258,11 @@ impl ApplyTransaction {
 
     pub(crate) async fn rollback(self) {
         for worker in self.candidates.into_iter().chain(self.overlays) {
-            worker.stop().await;
+            if self.ready.contains(&worker.pid()) {
+                worker.stop().await;
+            } else {
+                worker.kill().await;
+            }
         }
     }
 
@@ -210,13 +277,18 @@ impl ApplyTransaction {
     fn candidate_readiness(&self) -> Vec<RendererReady> {
         self.candidates
             .iter()
-            .map(|worker| RendererReady { pid: worker.pid(), generation: self.generation })
+            .map(|worker| RendererReady {
+                pid: worker.pid(),
+                generation: self.generation,
+                mirror: true,
+            })
             .collect()
     }
 }
 
 pub(crate) struct Manager {
-    mirrors: BTreeMap<String, (String, u32)>,
+    mirrors: BTreeMap<String, (paper_control::MirrorTarget, u32)>,
+    mirrorless: BTreeSet<u32>,
     surface_override: Option<paper_control::SurfacePolicy>,
     surface_overrides: paper_control::SurfaceOverridesRequest,
     widgets: Option<paper_control::WidgetScene>,
@@ -224,6 +296,9 @@ pub(crate) struct Manager {
     backends: Option<BackendPaths>,
     workers: Vec<Worker>,
     overlays: Vec<Worker>,
+    reveals: Vec<reveal::Reveal>,
+    fading: Vec<(Worker, Instant)>,
+    respawns: respawn::Respawns,
     next_generation: u64,
     paused: bool,
     playback_pause: playback::Control,
@@ -238,6 +313,7 @@ impl Manager {
     pub(crate) fn new() -> Self {
         Self {
             mirrors: BTreeMap::new(),
+            mirrorless: BTreeSet::new(),
             surface_override: None,
             surface_overrides: paper_control::SurfaceOverridesRequest::default(),
             widgets: None,
@@ -245,6 +321,9 @@ impl Manager {
             backends: None,
             workers: Vec::new(),
             overlays: Vec::new(),
+            reveals: Vec::new(),
+            fading: Vec::new(),
+            respawns: respawn::Respawns::default(),
             next_generation: 1,
             paused: false,
             playback_pause: playback::Control::default(),
@@ -260,6 +339,7 @@ impl Manager {
     pub(crate) fn with_backends(backends: BackendPaths, freeze_parent: PathBuf) -> Self {
         Self {
             mirrors: BTreeMap::new(),
+            mirrorless: BTreeSet::new(),
             surface_override: None,
             surface_overrides: paper_control::SurfaceOverridesRequest::default(),
             widgets: None,
@@ -267,6 +347,9 @@ impl Manager {
             backends: Some(backends),
             workers: Vec::new(),
             overlays: Vec::new(),
+            reveals: Vec::new(),
+            fading: Vec::new(),
+            respawns: respawn::Respawns::default(),
             next_generation: 1,
             paused: false,
             playback_pause: playback::Control::default(),
@@ -331,16 +414,19 @@ impl Manager {
                 Err(anyhow!("no renderer for {}", target.output))
             };
         };
+        if !target.socket.is_empty() && !target.shm && self.mirrorless.contains(&worker.pid()) {
+            return Err(anyhow!("renderer for {} cannot mirror", target.output));
+        }
         worker.mirror(target).await?;
         if !target.socket.is_empty() {
-            self.mirrors.insert(target.output.clone(), (target.socket.clone(), worker.pid()));
+            self.mirrors.insert(target.output.clone(), (target.clone(), worker.pid()));
         }
         Ok(())
     }
 
     async fn reconnect_mirrors(&mut self) {
-        for (output, (socket, pid)) in std::mem::take(&mut self.mirrors) {
-            if !paper_runtime::mirror::Link::peer_exists(Path::new(&socket)) {
+        for (output, (target, pid)) in std::mem::take(&mut self.mirrors) {
+            if !paper_runtime::mirror::Link::peer_exists(Path::new(&target.socket)) {
                 continue;
             }
             let Some(worker) = self.workers.iter_mut().find(|worker| {
@@ -349,14 +435,16 @@ impl Manager {
             }) else {
                 continue;
             };
-            let target = paper_control::MirrorTarget { output, socket };
+            if !target.shm && self.mirrorless.contains(&worker.pid()) {
+                continue;
+            }
             if worker.pid() != pid
                 && let Err(error) = worker.mirror(&target).await
             {
                 tracing::warn!(output = %target.output, %error, "Paper mirror reconnect failed");
                 continue;
             }
-            self.mirrors.insert(target.output, (target.socket, worker.pid()));
+            self.mirrors.insert(output, (target, worker.pid()));
         }
     }
 
@@ -378,13 +466,13 @@ impl Manager {
             if worker.exited()?.is_none() {
                 overlays.push(worker);
             } else {
-                paper_runtime::scratch::release(worker.pid());
+                worker.release();
             }
         }
         self.overlays = overlays;
         for worker in &mut self.workers {
             if worker.exited()?.is_none()
-                && worker.drawing_hold.is_some()
+                && worker.take_hold.is_some()
                 && !self.overlays.iter().any(|overlay| {
                     overlay.generation == worker.generation
                         && overlay
@@ -412,13 +500,14 @@ impl Manager {
                             .as_bytes(),
                     )?;
                 }
-                worker.drawing_hold = None;
+                worker.take_hold = None;
                 worker.pending_photos.clear();
             }
         }
         #[cfg(test)]
         self.refresh_sweeps.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut live = Vec::with_capacity(self.workers.len());
+        let mut crashed = Vec::new();
         for mut worker in self.workers.drain(..) {
             match worker.exited()? {
                 None => live.push(worker),
@@ -427,11 +516,19 @@ impl Manager {
                         output = %worker.output,
                         pid = worker.pid(),
                         %status,
-                        "paper worker exited, assignment dropped"
+                        "paper worker exited"
                     );
-                    paper_runtime::scratch::release(worker.pid());
+                    worker.release();
+                    let settled = worker.take_hold.is_none()
+                        && !self.reveals.iter().any(|reveal| reveal.hides(worker.pid()));
+                    if settled && !status.success() {
+                        crashed.push(worker);
+                    }
                 }
             }
+        }
+        for worker in &crashed {
+            live.extend(self.respawn(worker));
         }
         self.workers = live;
         Ok(())
@@ -491,7 +588,7 @@ impl Manager {
         }
         if !request.replace_all {
             for worker in &self.workers {
-                if worker.assignment.outputs.len() < 2 {
+                if worker.assignment.outputs.len() < 2 || worker.narrows() {
                     continue;
                 }
                 let keep = worker
@@ -512,18 +609,27 @@ impl Manager {
         for (assignment, _) in &mut expanded {
             self.playback_pause.validate(&assignment.outputs)?;
             self.duck.validate(&assignment.outputs)?;
+            check_held(assignment)?;
             if let Some(transition) = assignment.transition.as_ref()
                 && let Some(drawing) = &transition.drawing
             {
-                if assignment.outputs.len() != 1 || assignment.outputs[0] == ALL_OUTPUT {
-                    return Err(anyhow!("drawing requires one named output per renderer"));
-                }
-                drawing.load(drawing_source(transition, assignment))?;
+                DrawingManifest::open(
+                    &drawing.artifact,
+                    drawing_source(transition, assignment),
+                    SourceCheck::Metadata,
+                )?;
             }
         }
         let handoff = self.capture_overlays(&mut expanded).await?;
         for (assignment, _) in &mut expanded {
             resolve_transition_from(assignment, &self.workers)?;
+            check_held(assignment)?;
+            if let Some(transition) = assignment.transition.as_ref()
+                && let (Some(analysis), Some(from)) = (&transition.analysis, &transition.from)
+            {
+                let to = drawing_source(transition, assignment);
+                analysis.load(Path::new(from), to, SourceCheck::Metadata)?;
+            }
         }
         let mut transaction =
             self.stage(expanded, touched, request.replace_all, policy, socket).await?;
@@ -541,13 +647,16 @@ impl Manager {
     ) -> Result<ApplyTransaction> {
         let generation = self.next_generation;
         self.next_generation = self.next_generation.saturating_add(1);
+        self.respawns.socket = Some(socket.to_path_buf());
         let mut backends = self.backend_paths();
         backends.surface_overrides = self.launch_surfaces(policy.as_ref(), replace_all)?;
         let overlays = expanded
             .iter()
-            .filter(|(assignment, _)| static_transition(assignment))
+            .filter(|(assignment, _)| overlay_transition(assignment))
             .cloned()
             .collect::<Vec<_>>();
+        backends.signal_mapped = !overlays.is_empty()
+            && overlays.iter().all(|(assignment, _)| plain_static_transition(assignment));
         let next = (!overlays.is_empty()).then(|| ApplyStage {
             freeze_parent: self.freeze_parent.clone(),
             assignments: overlays,
@@ -585,8 +694,9 @@ impl Manager {
             candidates,
             overlays: Vec::new(),
             next,
-            reveal_steady: false,
+            swapped: false,
             ready: BTreeSet::new(),
+            mirrorless: BTreeSet::new(),
             touched,
             replace_all,
             generation,
@@ -601,17 +711,23 @@ impl Manager {
         &mut self,
         mut transaction: ApplyTransaction,
     ) -> Result<Vec<WorkerStatus>> {
-        if !transaction.all_ready() || transaction.next.is_some() || transaction.reveal_steady {
+        if !transaction.all_ready() || transaction.next.is_some() || transaction.swapped {
             transaction.rollback().await;
             return Err(anyhow!("Paper composition has not completed presentation readiness"));
         }
         for worker in transaction.candidates.iter_mut().chain(&mut transaction.overlays) {
-            if worker.dynamic() && worker.drawing_hold.is_none() {
+            if worker.dynamic() && worker.take_hold.is_none() {
                 let pause = self.paused || self.playback_pause.effective(worker);
                 let duck = self.duck.effective(worker);
+                let start = worker
+                    .assignment
+                    .transition
+                    .as_ref()
+                    .filter(|transition| transition.notice_ms.is_some())
+                    .and_then(|transition| transition.not_before_ms);
                 if let Err(error) = async {
                     worker.send(&PaperCommand::duck(duck)).await?;
-                    worker.send(&PaperCommand::pause(pause)).await
+                    worker.send(&PaperCommand::pause(pause).not_before(start)).await
                 }
                 .await
                 {
@@ -620,6 +736,11 @@ impl Manager {
                 }
             }
         }
+        let previous = reveal::Previous {
+            policy: self.policy.clone(),
+            surface_overrides: self.surface_overrides.clone(),
+        };
+        let mut reveal = reveal::Reveal::new(&transaction, previous);
         for candidate in &mut transaction.candidates {
             candidate.assignment.transition = None;
             for member in &mut candidate.members {
@@ -640,7 +761,7 @@ impl Manager {
                     .iter()
                     .any(|output| transaction.touched.contains(output))
             {
-                overlay.stop().await;
+                reveal.replaced.push(overlay);
             } else {
                 overlays.push(overlay);
             }
@@ -649,8 +770,9 @@ impl Manager {
         self.overlays = overlays;
         let mut retained = Vec::new();
         let mut retired = Vec::new();
+        let mut trims = Vec::new();
         let touches_all = transaction.touched.contains(ALL_OUTPUT);
-        for worker in self.workers.drain(..) {
+        for mut worker in self.workers.drain(..) {
             if transaction.replace_all
                 || touches_all
                 || worker.assignment.outputs == [ALL_OUTPUT]
@@ -661,18 +783,30 @@ impl Manager {
                     .all(|output| transaction.touched.contains(output))
             {
                 retired.push(worker);
-            } else {
-                retained.push(worker);
+                continue;
             }
+            let dropped: Vec<String> = worker
+                .assignment
+                .outputs
+                .iter()
+                .filter(|output| transaction.touched.contains(*output))
+                .cloned()
+                .collect();
+            if !dropped.is_empty() {
+                trims.push(reveal::Trim::narrow(&mut worker, dropped));
+            }
+            retained.push(worker);
         }
         retained.extend(transaction.candidates);
         self.workers = retained;
+        self.mirrorless.extend(transaction.mirrorless);
+        let live: BTreeSet<u32> = self.workers.iter().map(Worker::pid).collect();
+        self.mirrorless.retain(|pid| live.contains(pid));
         self.policy = transaction.policy;
         self.surface_overrides = transaction.surface_overrides;
         self.send_widgets().await;
-        for worker in retired {
-            worker.stop().await;
-        }
+        reveal.trims = trims;
+        self.retire(reveal, retired).await;
         self.reconnect_mirrors().await;
         Ok(self.status())
     }
@@ -682,13 +816,7 @@ impl Manager {
         if self.paused {
             return Ok(None);
         }
-        if self.overlays.iter().any(|worker| {
-            worker
-                .assignment
-                .transition
-                .as_ref()
-                .is_some_and(|transition| transition.drawing.is_some())
-        }) {
+        if self.overlays.iter().any(|worker| worker.assignment.held_take()) {
             self.set_dynamic_pause(true).await?;
             self.paused = true;
             return Ok(None);
@@ -714,7 +842,7 @@ impl Manager {
             .collect::<Vec<_>>();
         let mut changed: Vec<usize> = Vec::new();
         for index in 0..self.workers.len() {
-            if !self.workers[index].dynamic() || self.workers[index].drawing_hold.is_some() {
+            if !self.workers[index].dynamic() || self.workers[index].take_hold.is_some() {
                 continue;
             }
             let command =
@@ -766,13 +894,18 @@ impl Manager {
                 }
             }
         }
+        Ok(Some(self.playback_transaction(candidates, generation)))
+    }
+
+    fn playback_transaction(&self, candidates: Vec<Worker>, generation: u64) -> ApplyTransaction {
         let touched = worker_outputs(&candidates);
-        Ok(Some(ApplyTransaction {
+        ApplyTransaction {
             candidates,
             overlays: Vec::new(),
             next: None,
-            reveal_steady: false,
+            swapped: false,
             ready: BTreeSet::new(),
+            mirrorless: BTreeSet::new(),
             touched,
             replace_all: false,
             generation,
@@ -780,7 +913,7 @@ impl Manager {
             surface_overrides: self.surface_overrides.clone(),
             reported_failure: None,
             handoff: None,
-        }))
+        }
     }
 
     pub(crate) async fn commit_pause(
@@ -800,7 +933,7 @@ impl Manager {
 
     pub(crate) async fn abort_pause(&mut self) {
         for worker in &mut self.workers {
-            if worker.dynamic() && worker.drawing_hold.is_none() {
+            if worker.dynamic() && worker.take_hold.is_none() {
                 let paused = self.playback_pause.effective(worker);
                 let _ = worker.send(&PaperCommand::pause(paused)).await;
             }
@@ -847,21 +980,7 @@ impl Manager {
                 }
             }
         }
-        let touched = worker_outputs(&candidates);
-        Ok(Some(ApplyTransaction {
-            candidates,
-            overlays: Vec::new(),
-            next: None,
-            reveal_steady: false,
-            ready: BTreeSet::new(),
-            touched,
-            replace_all: false,
-            generation,
-            policy: self.policy.clone(),
-            surface_overrides: self.surface_overrides.clone(),
-            reported_failure: None,
-            handoff: None,
-        }))
+        Ok(Some(self.playback_transaction(candidates, generation)))
     }
 
     pub(crate) async fn commit_resume(
@@ -885,7 +1004,7 @@ impl Manager {
             .workers
             .iter_mut()
             .chain(&mut self.overlays)
-            .filter(|worker| worker.dynamic() && worker.drawing_hold.is_none())
+            .filter(|worker| worker.dynamic() && worker.take_hold.is_none())
             .collect::<Vec<_>>();
         for index in 0..workers.len() {
             let effective = paused || self.playback_pause.effective(workers[index]);
@@ -932,7 +1051,7 @@ impl Manager {
             duck.set(&request.outputs, value);
         }
         for index in &targets {
-            if !self.workers[*index].dynamic() || self.workers[*index].drawing_hold.is_some() {
+            if !self.workers[*index].dynamic() || self.workers[*index].take_hold.is_some() {
                 continue;
             }
             if let Err(error) = self.workers[*index].send_audio(request).await {
@@ -990,20 +1109,33 @@ impl Manager {
             .count();
         let mut retained = Vec::new();
         let mut stopped = Vec::new();
-        for worker in self.workers.drain(..) {
+        let mut trims = Vec::new();
+        for mut worker in self.workers.drain(..) {
             if all
                 || worker.assignment.outputs == [ALL_OUTPUT]
                 || worker.assignment.outputs.iter().all(|output| wanted.contains(output.as_str()))
             {
                 stopped.push(worker);
-            } else {
-                retained.push(worker);
+                continue;
             }
+            let dropped: Vec<String> = worker
+                .assignment
+                .outputs
+                .iter()
+                .filter(|output| wanted.contains(output.as_str()))
+                .cloned()
+                .collect();
+            if !dropped.is_empty() {
+                trims.push(reveal::Trim::narrow(&mut worker, dropped));
+            }
+            retained.push(worker);
         }
         self.workers = retained;
+        self.drop_surfaces(trims).await;
         if all {
             count = stopped.iter().map(|worker| worker.assignment.outputs.len()).sum();
         }
+        let stopped_pids: BTreeSet<u32> = stopped.iter().map(Worker::pid).collect();
         for worker in stopped {
             worker.stop().await;
         }
@@ -1019,6 +1151,8 @@ impl Manager {
             }
         }
         self.overlays = overlays;
+        self.abandon(&stopped_pids).await;
+        self.settle().await;
         self.reconnect_mirrors().await;
         Ok(count)
     }
@@ -1045,7 +1179,8 @@ impl Manager {
                 .cloned()
                 .collect::<Vec<_>>();
             count += worker.assignment.outputs.len() - keep.len();
-            if keep.is_empty() || keep.len() == worker.assignment.outputs.len() {
+            if keep.is_empty() || keep.len() == worker.assignment.outputs.len() || worker.narrows()
+            {
                 continue;
             }
             expanded.extend(sharing::remaining(worker, &keep).into_iter().map(|assignment| {
@@ -1094,7 +1229,14 @@ fn worker_outputs(workers: &[Worker]) -> BTreeSet<String> {
 }
 
 fn resolve_transition_from(assignment: &mut Assignment, workers: &[Worker]) -> Result<()> {
-    if assignment.transition.as_ref().is_none_or(|transition| transition.from.is_some()) {
+    let Some(transition) = assignment.transition.as_mut() else { return Ok(()) };
+    if transition.from.is_some() {
+        return Ok(());
+    }
+    if let Some(reference) =
+        transition.analysis.as_ref().and_then(|analysis| analysis.from_source.as_ref())
+    {
+        transition.from = Some(reference.display().to_string());
         return Ok(());
     }
     let incumbents = workers
@@ -1136,6 +1278,29 @@ fn resolve_transition_from(assignment: &mut Assignment, workers: &[Worker]) -> R
         transition.from = paths.into_iter().next();
     }
     Ok(())
+}
+
+fn check_held(assignment: &Assignment) -> Result<()> {
+    if assignment.held_take() && !one_named(assignment) {
+        return Err(TransitionRefused(ONE_OUTPUT).into());
+    }
+    Ok(())
+}
+
+fn one_named(assignment: &Assignment) -> bool {
+    matches!(assignment.outputs.as_slice(), [output] if output != ALL_OUTPUT)
+}
+
+fn pin_incoming(assignment: &mut Assignment) {
+    let Some(transition) = assignment.transition.as_mut() else { return };
+    if let Some(analysis) = transition.analysis.as_mut() {
+        analysis.to_source.get_or_insert_with(|| {
+            transition
+                .drawing_source
+                .clone()
+                .unwrap_or_else(|| assignment.source.path.clone().into())
+        });
+    }
 }
 
 fn freeze_parent() -> Result<PathBuf> {
@@ -1227,7 +1392,14 @@ async fn wait_snapshots(
 
 impl Drop for Manager {
     fn drop(&mut self) {
-        for worker in self.workers.drain(..).chain(self.overlays.drain(..)) {
+        let retired: Vec<Worker> = std::mem::take(&mut self.reveals)
+            .into_iter()
+            .flat_map(reveal::Reveal::into_retirees)
+            .collect();
+        let fading = self.fading.drain(..).map(|(worker, _)| worker);
+        for worker in
+            self.workers.drain(..).chain(self.overlays.drain(..)).chain(retired).chain(fading)
+        {
             worker.stop_blocking();
         }
     }

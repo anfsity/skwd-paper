@@ -1,4 +1,9 @@
-use super::{FadeState, promote_transition_target, shared_render_dims, xr_render_dims};
+use super::{
+    FadeState, open_present_decoder, promote_transition_target, shared_render_dims, swap_look,
+    warn_unknown_effect, xr_render_dims,
+};
+use crate::decode::{AnyDecoder, still::StillDecoder};
+use crate::fill::fill_mode;
 
 const OUTPUTS: [(u32, u32); 3] = [(1920, 1080), (2560, 1440), (3840, 2160)];
 
@@ -103,7 +108,10 @@ fn lost_transition_source_promotes_the_ready_target() {
     let mut fade = Some(FadeState {
         drawing: None,
         drawing_texture: None,
+        analysis: None,
+        analysis_maps: None,
         rx,
+        skip: crate::decode::SkipAhead::default(),
         abort: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         worker: None,
         cur: (crate::decode::RenderFrame::plain(ffmpeg_the_third::frame::Video::empty()), 1.25),
@@ -112,12 +120,17 @@ fn lost_transition_source_promotes_the_ready_target() {
         speed: 1.0,
         t0: std::time::Instant::now(),
         dur_ms: 500,
+        timing: paper_control::transitions::TakeTiming::Full,
         uvs: vec![],
         style: None,
         effect: None,
+        seed: 0.0,
         still_b: false,
         first_frame: true,
+        not_before_ms: None,
         path: "/target.mp4".into(),
+        timeline: None,
+        span: None,
     });
     let mut pending = None;
 
@@ -125,6 +138,31 @@ fn lost_transition_source_promotes_the_ready_target() {
     assert_eq!(pending.as_ref().map(|(_, pts)| *pts), Some(1.25));
     assert_eq!(fade.as_ref().map(|state| state.dur_ms), Some(0));
     assert_eq!(fade.as_ref().map(|state| state.first_frame), Some(false));
+}
+
+#[test]
+#[ignore = "requires a Vulkan device"]
+fn capture_reads_frame() {
+    const SIZE: (u32, u32) = (64, 64);
+    const STEP: u32 = 4;
+    const BLUE: u8 = 90;
+    const UV: [f32; 4] = [1.0, 1.0, 0.0, 0.0];
+    const TOLERANCE: u8 = 2;
+    let shared = crate::shared::create(std::ptr::null_mut()).unwrap();
+    let mut renderer = crate::shared::renderer(&shared, SIZE.0, SIZE.1).unwrap();
+    let source = image::RgbaImage::from_fn(SIZE.0, SIZE.1, |x, y| {
+        image::Rgba([(x * STEP) as u8, (y * STEP) as u8, BLUE, u8::MAX])
+    });
+    let texture = renderer.create_scene_texture(SIZE.0, SIZE.1, source.as_raw()).unwrap();
+    let pixels = super::capture_rgba(&mut renderer, SIZE, |renderer, target, export| {
+        renderer.render_to(target, export, &crate::vk::Src::Rgba(texture.view), UV)
+    })
+    .unwrap();
+    renderer.destroy_scene_texture(texture);
+    for (got, want) in pixels.pixels().zip(source.pixels()) {
+        let close = got.0.iter().zip(want.0).all(|(got, want)| got.abs_diff(want) <= TOLERANCE);
+        assert!(close, "capture {got:?} vs {want:?}");
+    }
 }
 
 #[test]
@@ -164,4 +202,110 @@ fn snapshot_error_releases_upload() {
                 .contains("injected capture failure")
         );
     }
+}
+
+#[test]
+fn stale_prefetch_is_replaced() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("gradient.png");
+    image::RgbaImage::new(97, 53).save(&path).unwrap();
+    let path = path.to_str().unwrap();
+    let stale = StillDecoder::prefetch(path, &[(40, 20)], fill_mode()).unwrap();
+    let dims = [(41, 20)];
+    let decoder =
+        open_present_decoder(path, std::ptr::null_mut(), false, None, true, &dims, Some(stale))
+            .unwrap();
+    let AnyDecoder::Still(mut still) = decoder else { panic!("still decoder") };
+    assert!(still.matches(path, &dims, fill_mode()));
+    let (frame, _) = still.next().unwrap();
+    let want = crate::decode::still::texture_size((97, 53), &dims, fill_mode());
+    assert_eq!((frame.width(), frame.height()), want);
+}
+
+#[test]
+fn unknown_effect_warns_once() {
+    let seen = std::sync::Mutex::new(std::collections::BTreeSet::new());
+    assert!(warn_unknown_effect(&seen, "no-such-take"));
+    assert!(!warn_unknown_effect(&seen, "no-such-take"));
+    assert!(warn_unknown_effect(&seen, "other-take"));
+}
+
+fn warned(names: impl IntoIterator<Item = &'static str>) -> Vec<String> {
+    let seen = std::sync::Mutex::new(std::collections::BTreeSet::new());
+    for name in names {
+        swap_look(Some(name), &seen);
+    }
+    seen.into_inner().unwrap().into_iter().collect()
+}
+
+#[test]
+fn plain_swaps_stay_quiet() {
+    let plain = [paper_control::transitions::DEFAULT_EFFECT, super::NO_TRANSITION];
+    assert!(warned(plain).is_empty());
+}
+
+#[test]
+fn known_names_stay_quiet() {
+    let effects = (0..).map_while(paper_shaders::effect_name);
+    assert!(warned(effects.chain(paper_shaders::SAND_STYLES)).is_empty());
+}
+
+#[test]
+fn unknown_name_found() {
+    assert_eq!(warned(["no-such-take", "fog-bank", "fade"]), ["fog-bank", "no-such-take"]);
+}
+
+#[test]
+fn look_keeps_known_names() {
+    let seen = std::sync::Mutex::new(std::collections::BTreeSet::new());
+    let (style, effect) = swap_look(Some("sand-bloom"), &seen);
+    assert_eq!((style, effect), (Some(0), None));
+    assert_eq!(swap_look(Some("crossfade"), &seen).1, paper_shaders::effect_index("crossfade"));
+}
+
+#[test]
+fn pattern_frames_stay_unretained() {
+    const PATTERN: Option<&str> = Some("cpu");
+    const SIDE: u32 = 4;
+    let (_tx, rx) = std::sync::mpsc::channel();
+    let pattern = PATTERN.map(str::to_owned);
+    let (frame, _) = super::next_pending(&rx, &pattern, 0).unwrap();
+    assert!(super::presented_frame(PATTERN, frame.video()).unwrap().is_none());
+    let video =
+        ffmpeg_the_third::frame::Video::new(ffmpeg_the_third::format::Pixel::RGBA, SIDE, SIDE);
+    assert!(super::presented_frame(None, &video).unwrap().is_some());
+}
+
+#[test]
+fn pattern_frames_advance() {
+    const PATTERN: Option<&str> = Some("cpu");
+    const FRAMES: u64 = 5;
+    let (_tx, rx) = std::sync::mpsc::channel();
+    let pattern = PATTERN.map(str::to_owned);
+    let mut previous = None;
+    let mut shown = 0;
+    for frames in 0..FRAMES {
+        let (frame, _) = super::next_pending(&rx, &pattern, frames).unwrap();
+        let content = super::content_hash(frame.video());
+        if frames > 0 && super::repeats_content(false, PATTERN, content, previous) {
+            continue;
+        }
+        previous = content.or(previous);
+        shown += 1;
+    }
+    assert_eq!(shown, FRAMES);
+}
+
+#[test]
+fn repeated_video_still_skips() {
+    const HASH: Option<u64> = Some(7);
+    assert!(super::repeats_content(false, None, HASH, HASH));
+    assert!(!super::repeats_content(false, None, HASH, Some(8)));
+    assert!(!super::repeats_content(false, None, None, None));
+}
+
+#[test]
+fn repaint_presents_repeat() {
+    const HASH: Option<u64> = Some(7);
+    assert!(!super::repeats_content(true, None, HASH, HASH));
 }

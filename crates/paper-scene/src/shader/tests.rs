@@ -54,6 +54,21 @@ void main() {
 }
 
 #[test]
+fn geometry_entry_spacing() {
+    for entry in ["void main(){", "void  main ( )\n{", "void main()\n{"] {
+        let source = format!(
+            "in vec4 gl_Position;\nout vec4 gl_Position;\n[maxvertexcount(1)]\n{entry}\n    PS_INPUT vertex;\n    vertex.gl_Position = IN[0].gl_Position;\n    OUT.Append(vertex);\n}}"
+        );
+        let combos = BTreeMap::new();
+        let (input, output) = geometry_interfaces(&source);
+        let input = varying_map("", &input, &combos);
+        let output = varying_map(&output, "", &combos);
+        let translated = translate_geometry(&source, &combos, &input, &output).unwrap();
+        compile(&translated.source, Stage::Geometry, "geometry-entry").unwrap();
+    }
+}
+
+#[test]
 fn geometry_hlsl_scopes() {
     let source = r"in vec4 gl_Position;
 out vec4 gl_Position;
@@ -100,6 +115,13 @@ fn float_condition_compiles() {
     assert!(translated.source.contains("if(bool(mask))"));
     assert!(translated.source.contains("if (bool(u_Mask > 0.0))"));
     compile(&translated.source, Stage::Fragment, "float-condition").unwrap();
+}
+
+#[test]
+fn scalar_mix_compiles() {
+    let source = "uniform float u_Amount;\nvoid main() { vec3 color = vec3(0.25); vec3 toward = mix(0.5, color, u_Amount); vec3 away = mix(color, 0.0, u_Amount); gl_FragColor = vec4(toward + away, 1.0); }";
+    let translated = translate(source, Stage::Fragment, &BTreeMap::new());
+    compile(&translated.source, Stage::Fragment, "scalar-mix").unwrap();
 }
 
 #[test]
@@ -365,10 +387,14 @@ fn authored_mod_compiles() {
     let combos = BTreeMap::new();
     let translated = translate(fragment, Stage::Fragment, &combos);
     compile(&translated.source, Stage::Fragment, "authored mod").unwrap();
-    let pair = crate::hlsl::rewrite(vertex, fragment, &combos, &[], &[]);
-    crate::hlsl::compile(&pair.fragment, Stage::Fragment, "authored mod").unwrap();
     let builtin = "void main(){gl_FragColor=vec4(mod(3.0,2.0));}";
     assert_eq!(rename_authored_mod(builtin), builtin);
+    let pair = crate::hlsl::rewrite(vertex, fragment, &combos, &[], &[]);
+    if !crate::hlsl::available() {
+        eprintln!("dxc unavailable, skipping");
+        return;
+    }
+    crate::hlsl::compile(&pair.fragment, Stage::Fragment, "authored mod").unwrap();
 }
 
 #[test]
@@ -388,6 +414,10 @@ fn audio_array_alias() {
     let combos = BTreeMap::new();
     let translated = translate(fragment, Stage::Fragment, &combos);
     let pair = crate::hlsl::rewrite(vertex, fragment, &combos, &translated.uniforms, &[]);
+    if !crate::hlsl::available() {
+        eprintln!("dxc unavailable, skipping");
+        return;
+    }
     crate::hlsl::compile(&pair.fragment, Stage::Fragment, "array alias").unwrap();
 }
 
@@ -418,6 +448,10 @@ fn comparison_sampler_compiles() {
     compile(&translated.source, Stage::Fragment, "comparison sampler").unwrap();
     let pair =
         crate::hlsl::rewrite(vertex, fragment, &combos, &translated.uniforms, &translated.samplers);
+    if !crate::hlsl::available() {
+        eprintln!("dxc unavailable, skipping");
+        return;
+    }
     crate::hlsl::compile(&pair.fragment, Stage::Fragment, "comparison sampler").unwrap();
 }
 
@@ -437,6 +471,10 @@ fn sampler_parameters_compile() {
     compile(&translated.source, Stage::Fragment, "sampler parameters").unwrap();
     let pair =
         crate::hlsl::rewrite(vertex, fragment, &combos, &translated.uniforms, &translated.samplers);
+    if !crate::hlsl::available() {
+        eprintln!("dxc unavailable, skipping");
+        return;
+    }
     crate::hlsl::compile(&pair.fragment, Stage::Fragment, "sampler parameters").unwrap();
 }
 
@@ -472,4 +510,18 @@ fn pruning_reuses_preprocess() {
     assert!(!other.iter().any(|word| word == "first_word"));
     let again = prune_words(first, shaderc::SourceLanguage::GLSL).unwrap();
     assert!(std::rc::Rc::ptr_eq(&words, &again));
+}
+
+#[test]
+fn string_defaults_unsplatted() {
+    let source = r#"uniform vec2 u_A; // {"material":"a","default":"0.5"}
+uniform vec2 u_B; // {"material":"b","default":0.5}
+uniform vec3 u_C; // {"material":"c","default":"0.25, 0.75"}
+uniform vec2 u_D; // {"material":"d","default":"x 0.5"}
+void main(){}"#;
+    let names = material_bindings(source);
+    assert_eq!(names["a"].value, Some(vec![0.5, 0.0]));
+    assert_eq!(names["b"].value, Some(vec![0.5, 0.5]));
+    assert_eq!(names["c"].value, Some(vec![0.25, 0.75, 0.0]));
+    assert_eq!(names["d"].value, Some(vec![0.0, 0.5]));
 }

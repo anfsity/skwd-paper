@@ -1,7 +1,7 @@
 use super::model::App;
 use super::shm_pixels::choose_shm_format;
 use anyhow::Result;
-use paper_runtime::mirror::{Layout, Memory, Plane};
+use paper_runtime::mirror::{Layout, Plane};
 use paper_runtime::shm::SharedMemory;
 use smithay_client_toolkit::shm::Shm;
 use std::os::fd::{AsFd, OwnedFd};
@@ -131,15 +131,12 @@ impl BufferSet {
         };
         Ok((
             self.memory.as_fd().try_clone_to_owned()?,
-            Layout {
-                width: self.width,
-                height: self.height,
+            Layout::shm(
+                self.width,
+                self.height,
                 fourcc,
-                modifier: 0,
-                memory: Memory::Shm,
-                planes: [Plane { stride: self.stride as u32, offset: 0 }, Plane::default()],
-                plane_count: 1,
-            },
+                Plane { stride: self.stride as u32, offset: 0 },
+            ),
         ))
     }
 }

@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
+publish = false
 description = "Renderer control, framing, readiness, and media contracts for skwd-paper"
 
 [dependencies]
@@ -12,10 +13,16 @@ paper-geom = { path = "../paper-geom" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 libc = "0.2"
+ash = { version = "0.38", default-features = false, optional = true }
 gif = "0.14"
 sha2 = "0.10"
+zstd = { workspace = true }
+
+[features]
+vulkan = ["dep:ash"]
 
 [dev-dependencies]
+image = { workspace = true }
 tempfile = { workspace = true }
 
 [lints]

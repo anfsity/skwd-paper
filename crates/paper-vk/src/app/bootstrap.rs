@@ -16,6 +16,8 @@ use paper_geom::FillMode;
 
 #[cfg(feature = "shared-device")]
 const REAL_TIME_FLAG: &str = "--real-time";
+#[cfg(feature = "shared-device")]
+const SCENE_CLIP: &str = "scene-clip";
 
 fn usage() -> ! {
     tracing::info!(
@@ -24,12 +26,30 @@ fn usage() -> ! {
     std::process::exit(2);
 }
 
-fn parse_flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
+pub(super) fn parse_flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
     args.iter().position(|arg| arg == name).and_then(|idx| args.get(idx + 1)).map(String::as_str)
 }
 
+fn dump_timeline(opts: &[String]) -> super::scene::Timeline {
+    let count = |flag: &str, fallback: u32| {
+        parse_flag(opts, flag).and_then(|text| text.parse::<u32>().ok()).unwrap_or(fallback)
+    };
+    let number = |flag: &str, fallback: f32| {
+        parse_flag(opts, flag).and_then(|text| text.parse::<f32>().ok()).unwrap_or(fallback)
+    };
+    let warmup = count("--warmup", 0);
+    let dt = number("--dt", 1.0 / 30.0);
+    super::scene::Timeline {
+        warmup,
+        frames: count("--frames", 1),
+        dt,
+        time0: number("--time0", warmup as f32 * dt),
+        real_time: opts.iter().any(|opt| opt == REAL_TIME_FLAG),
+    }
+}
+
 fn duration_flag(args: &[String], shader: &str) -> u64 {
-    parse_flag(args, "--duration-ms")
+    parse_flag(args, paper_control::transitions::DURATION_ARG)
         .and_then(|text| text.parse().ok())
         .unwrap_or_else(|| paper_control::transitions::transition_duration(shader))
 }
@@ -59,10 +79,7 @@ pub(super) fn stream_targets(args: &[String], paused: bool) -> Vec<crate::previe
             let output = outputs.get(index).copied().unwrap_or_default().to_string();
             Some(crate::preview::StreamTarget {
                 connector: connectors.get(index).copied().unwrap_or(&output).to_owned(),
-                logical: logical.get(index).map_or([width, height], |size| {
-                    let (w, h) = crate::preview::parse_size(Some(size));
-                    [w, h]
-                }),
+                logical: logical_size(logical.get(index).copied(), (width, height)),
                 socket,
                 width,
                 height,
@@ -74,20 +91,76 @@ pub(super) fn stream_targets(args: &[String], paused: bool) -> Vec<crate::previe
         .collect()
 }
 
+#[cfg(feature = "shared-device")]
+fn cpu_stream(
+    args: &[String],
+    width: u32,
+    height: u32,
+    fps: u32,
+    paused: bool,
+) -> crate::preview::StreamTarget {
+    let mut stream =
+        crate::preview::StreamTarget::single(crate::preview::NO_SOCKET, width, height, fps, paused);
+    parse_flag(args, paper_control::stream::CONNECTOR)
+        .or_else(|| parse_flag(args, STREAM_OUTPUT))
+        .unwrap_or_default()
+        .clone_into(&mut stream.connector);
+    stream.logical =
+        logical_size(parse_flag(args, paper_control::stream::LOGICAL), (width, height));
+    parse_flag(args, STREAM_OUTPUT).unwrap_or_default().clone_into(&mut stream.output);
+    stream
+}
+
+#[cfg(feature = "shared-device")]
+fn logical_size(value: Option<&str>, (width, height): (u32, u32)) -> [u32; 2] {
+    value.map_or([width, height], |size| {
+        let (w, h) = crate::preview::parse_size(Some(size));
+        [w, h]
+    })
+}
+
+fn number_flag(args: &[String], name: &str) -> Option<u64> {
+    parse_flag(args, name).and_then(|text| text.parse().ok())
+}
+
+fn start_playback(args: &[String], video: &str) {
+    if let Some(start) = number_flag(args, paper_control::START_MS_ARG) {
+        let anchor = number_flag(args, paper_control::ANCHOR_MS_ARG);
+        crate::decode::start_at(
+            video,
+            std::time::Duration::from_millis(start),
+            anchor,
+            transition_not_before(args),
+        );
+    }
+}
+
 fn parse_idle_secs(value: Option<&str>) -> u32 {
     value.and_then(|text| text.parse::<u32>().ok()).unwrap_or(0)
 }
 
-fn renderer_path(explicit: Option<&str>, kwin: bool, transition: bool) -> &str {
+const SHARED_PATH_SURFACES: usize = 1;
+const SHARED_PATH: &str = "shared";
+const DMABUF_PATH: &str = "dmabuf-present";
+
+fn renderer_path(explicit: Option<&str>, kwin: bool, transition: bool, surfaces: usize) -> &str {
+    let multi_surface = surfaces > SHARED_PATH_SURFACES;
     if transition {
-        return "dmabuf-present";
+        return DMABUF_PATH;
     }
     match explicit {
+        Some(SHARED_PATH) if multi_surface => {
+            tracing::warn!(
+                surfaces,
+                "skwd-wall-vk: the shared path drives one surface, using dmabuf-present"
+            );
+            DMABUF_PATH
+        }
         Some("cpu") | None => {
-            if kwin {
-                "shared"
+            if kwin && !multi_surface {
+                SHARED_PATH
             } else {
-                "dmabuf-present"
+                DMABUF_PATH
             }
         }
         Some(path) => path,
@@ -99,7 +172,33 @@ fn control_stdin_enabled(args: &[String]) -> bool {
 }
 
 fn transition_hold_enabled(args: &[String]) -> bool {
-    args.iter().any(|arg| arg == "--transition-hold")
+    args.iter().any(|arg| arg == paper_control::transitions::HOLD_ARG)
+}
+
+fn transition_not_before(args: &[String]) -> Option<u64> {
+    number_flag(args, paper_control::transitions::NOT_BEFORE_ARG)
+}
+
+fn start_fade(options: &[String]) -> Option<StartFade> {
+    let from = parse_flag(options, "--transition-from")?;
+    let shader = parse_flag(options, paper_control::transitions::SHADER_ARG);
+    let requested = |name: &str| options.iter().any(|arg| arg == name);
+    let overlay = !requested("--persist");
+    let held = transition_hold_enabled(options);
+    Some(StartFade {
+        from: from.to_string(),
+        shader: shader.map(String::from),
+        duration_ms: duration_flag(
+            options,
+            shader.unwrap_or(paper_control::transitions::DEFAULT_EFFECT),
+        ),
+        overlay,
+        held,
+        reports_end: held && (overlay || requested(paper_control::transitions::REPORT_END_ARG)),
+        not_before_ms: transition_not_before(options),
+        from_still: None,
+        to_still: None,
+    })
 }
 
 pub(crate) fn run() -> Result<()> {
@@ -123,14 +222,10 @@ pub(crate) fn run() -> Result<()> {
             parse_flag(opts, flag).and_then(|text| text.parse::<f32>().ok()).unwrap_or(fallback)
         };
         let (width, height) = crate::preview::parse_size(parse_flag(opts, "--size"));
-        let frames =
-            parse_flag(opts, "--frames").and_then(|text| text.parse::<u32>().ok()).unwrap_or(1);
-        let warmup =
-            parse_flag(opts, "--warmup").and_then(|text| text.parse::<u32>().ok()).unwrap_or(0);
         let out = parse_flag(opts, "--out")
             .map(std::path::PathBuf::from)
             .context("scene-dump requires --out")?;
-        let properties = parse_flag(opts, "--scene-properties")
+        let properties = parse_flag(opts, paper_control::SCENE_PROPERTIES_ARG)
             .map(super::scene::parse_scene_properties)
             .unwrap_or_default();
         let fill = parse_flag(opts, "--fill-mode")
@@ -141,14 +236,17 @@ pub(crate) fn run() -> Result<()> {
             dir: &args[2],
             properties: &properties,
             size: (width, height),
-            frames,
-            warmup,
-            real_time: opts.iter().any(|opt| opt == REAL_TIME_FLAG),
-            dt: number("--dt", 1.0 / 30.0),
-            time0: number("--time0", 0.0),
+            timeline: dump_timeline(opts),
             daytime: number("--daytime", 0.5),
             out_dir: &out,
         });
+    }
+    #[cfg(feature = "shared-device")]
+    if args.get(1).map(String::as_str) == Some(SCENE_CLIP) {
+        let [_, _, dir, options @ ..] = args.as_slice() else { usage() };
+        return super::scene::preview_clip::run(&super::scene::preview_clip::Request::parse(
+            dir, options,
+        )?);
     }
     #[cfg(feature = "shared-device")]
     if args.iter().any(|arg| arg == "--video-stream") {
@@ -161,7 +259,9 @@ pub(crate) fn run() -> Result<()> {
         let fps =
             parse_flag(&args[3..], "--stream-fps").and_then(|text| text.parse().ok()).unwrap_or(30);
         let transition_from = parse_flag(&args[3..], "--transition-from");
-        let shader = parse_flag(&args[3..], "--shader").unwrap_or("fade");
+        let shader =
+            parse_flag(&args[STREAM_ARGUMENT_START..], paper_control::transitions::SHADER_ARG)
+                .unwrap_or("fade");
         let duration_ms = duration_flag(&args[3..], shader);
         let mute = parse_flag(&args[3..], "--mute").is_none_or(|value| value == "true");
         let volume = parse_flag(&args[3..], "--volume")
@@ -172,38 +272,39 @@ pub(crate) fn run() -> Result<()> {
         let write_header = !args[3..].iter().any(|arg| arg == "--stream-no-header");
         set_fill_mode(fill);
         let (width, height) = crate::preview::parse_size(parse_flag(&args[3..], "--stream-size"));
-        let targets = stream_targets(&args[3..], paused);
+        let mut targets = stream_targets(&args[STREAM_ARGUMENT_START..], paused);
         if args[3..].iter().any(|arg| arg == "--scene") {
-            anyhow::ensure!(!targets.is_empty(), "scene stream requires --stream-fd");
-            let properties = parse_flag(&args[3..], "--scene-properties")
-                .map(super::scene::parse_scene_properties)
-                .unwrap_or_default();
-            return super::scene::stream_scene(&args[2], &properties, targets, mute, volume);
+            if targets.is_empty() {
+                targets.push(cpu_stream(
+                    &args[STREAM_ARGUMENT_START..],
+                    width,
+                    height,
+                    fps,
+                    paused,
+                ));
+            }
+            let properties =
+                parse_flag(&args[STREAM_ARGUMENT_START..], paper_control::SCENE_PROPERTIES_ARG)
+                    .map(super::scene::parse_scene_properties)
+                    .unwrap_or_default();
+            let start = number_flag(&args[STREAM_ARGUMENT_START..], paper_control::START_MS_ARG);
+            return super::scene::stream_scene(
+                &args[2],
+                &properties,
+                targets,
+                mute,
+                volume,
+                start,
+                write_header,
+            );
         }
+        start_playback(&args, &args[2]);
         return if targets.is_empty() {
-            let mut stream = crate::preview::StreamTarget::single(
-                crate::preview::NO_SOCKET,
-                width,
-                height,
-                fps,
-                paused,
-            );
-            let stream_args = &args[STREAM_ARGUMENT_START..];
-            parse_flag(stream_args, paper_control::stream::CONNECTOR)
-                .or_else(|| parse_flag(stream_args, STREAM_OUTPUT))
-                .unwrap_or_default()
-                .clone_into(&mut stream.connector);
-            stream.logical = parse_flag(stream_args, paper_control::stream::LOGICAL).map_or(
-                [width, height],
-                |size| {
-                    let (w, h) = crate::preview::parse_size(Some(size));
-                    [w, h]
-                },
-            );
+            let stream = cpu_stream(&args[STREAM_ARGUMENT_START..], width, height, fps, paused);
             crate::preview::video_stream(&args[2], &stream, write_header)
         } else {
-            crate::preview::dmabuf_video_stream(
-                &args[2],
+            crate::preview::dmabuf_video_stream(crate::preview::VideoStream {
+                path: &args[2],
                 targets,
                 transition_from,
                 shader,
@@ -211,7 +312,7 @@ pub(crate) fn run() -> Result<()> {
                 mute,
                 volume,
                 write_header,
-            )
+            })
         };
     }
     #[cfg(feature = "shared-device")]
@@ -220,7 +321,9 @@ pub(crate) fn run() -> Result<()> {
             usage();
         }
         let from = parse_flag(&args[3..], "--transition-from").unwrap_or(&args[2]);
-        let shader = parse_flag(&args[3..], "--shader").unwrap_or("fade");
+        let shader =
+            parse_flag(&args[STREAM_ARGUMENT_START..], paper_control::transitions::SHADER_ARG)
+                .unwrap_or("fade");
         let duration_ms = duration_flag(&args[3..], shader);
         let frame_ms: u64 = parse_flag(&args[3..], "--preview-frame-ms")
             .and_then(|text| text.parse().ok())
@@ -239,14 +342,35 @@ pub(crate) fn run() -> Result<()> {
             .and_then(|text| text.parse::<FillMode>().ok())
             .unwrap_or_default();
         set_fill_mode(fill);
+        let analysis: Option<paper_control::AnalysisTake> =
+            std::env::var(paper_control::ANALYSIS_ENV)
+                .ok()
+                .map(|value| serde_json::from_str(&value))
+                .transpose()?;
+        let photos = [from, args[2].as_str()];
+        let options = &args[STREAM_ARGUMENT_START..];
+        let size = crate::preview::parse_size(parse_flag(options, "--preview-size"));
+        let looks: paper_control::transitions::SideLooks =
+            parse_flag(options, paper_control::transitions::LOOKS_ARG)
+                .map(serde_json::from_str)
+                .transpose()?
+                .unwrap_or_default();
         let preview = crate::preview::Preview {
+            media: preview_media(options, analysis.as_ref(), photos),
+            looks: [&looks.from, &looks.to].map(|look| look.as_ref().and_then(scene_look)),
             from,
             to: &args[2],
             shader,
-            size: crate::preview::parse_size(parse_flag(&args[3..], "--preview-size")),
+            size,
             duration_ms,
+            not_before_ms: transition_not_before(options),
             frame_interval,
             drawing: preview_drawing(shader, std::env::var(paper_control::DRAWING_ENV).ok())?,
+            analysis,
+            widgets: ctl::startup_widgets(),
+            connector: parse_flag(options, paper_control::stream::CONNECTOR).unwrap_or_default(),
+            logical: logical_size(parse_flag(options, paper_control::stream::LOGICAL), size),
+            grounds: paper_control::stream::WIDGET_GROUNDS.map(|flag| parse_flag(options, flag)),
         };
         if let Some(socket) =
             parse_flag(&args[3..], "--stream-fd").and_then(|value| value.parse().ok())
@@ -268,7 +392,8 @@ pub(crate) fn run() -> Result<()> {
             usage();
         }
         let layer = parse_flag(&args[3..], "--layer");
-        let shader = parse_flag(&args[3..], "--shader");
+        let shader =
+            parse_flag(&args[STREAM_ARGUMENT_START..], paper_control::transitions::SHADER_ARG);
         let duration_ms =
             duration_flag(&args[3..], shader.unwrap_or(paper_control::transitions::DEFAULT_EFFECT));
         let fill = parse_flag(&args[3..], "--fill-mode")
@@ -276,12 +401,22 @@ pub(crate) fn run() -> Result<()> {
             .unwrap_or_default();
         set_fill_mode(fill);
         tracing::info!(outputs = entries.len(), fill = ?fill, "starting skwd-wall-vk (multi)");
-        return super::multi::run_multi(&entries, layer, idle_secs, shader, duration_ms);
+        return super::multi::run_multi(
+            &entries,
+            layer,
+            idle_secs,
+            super::multi::Fade {
+                shader,
+                duration_ms,
+                held: transition_hold_enabled(&args[STREAM_ARGUMENT_START..]),
+                not_before_ms: transition_not_before(&args[STREAM_ARGUMENT_START..]),
+            },
+        );
     }
     #[cfg(feature = "shared-device")]
     let scene_dir = parse_flag(&args[1..], "--scene").map(String::from);
     #[cfg(feature = "shared-device")]
-    let scene_properties = parse_flag(&args[1..], "--scene-properties")
+    let scene_properties = parse_flag(&args[1..], paper_control::SCENE_PROPERTIES_ARG)
         .map(super::scene::parse_scene_properties)
         .unwrap_or_default();
     let (output, video) = (&args[1], &args[2]);
@@ -293,18 +428,7 @@ pub(crate) fn run() -> Result<()> {
     {
         volume = vol.min(100);
     }
-    let persist = args[3..].iter().any(|arg| arg == "--persist");
-    let shader = parse_flag(&args[3..], "--shader");
-    let start_fade = parse_flag(&args[3..], "--transition-from").map(|from| StartFade {
-        from: from.to_string(),
-        shader: shader.map(String::from),
-        duration_ms: duration_flag(
-            &args[3..],
-            shader.unwrap_or(paper_control::transitions::DEFAULT_EFFECT),
-        ),
-        overlay: !persist,
-        held: transition_hold_enabled(&args[3..]),
-    });
+    let start_fade = start_fade(&args[STREAM_ARGUMENT_START..]);
     let layer = parse_flag(&args[3..], "--layer");
     let fill = parse_flag(&args[3..], "--fill-mode")
         .and_then(|text| text.parse::<FillMode>().ok())
@@ -322,8 +446,15 @@ pub(crate) fn run() -> Result<()> {
 
     #[cfg(feature = "shared-device")]
     if let Some(dir) = scene_dir {
-        let result =
-            super::scene::run_scene(&mut target, &dir, &scene_properties, mute, volume, start_fade);
+        let result = super::scene::run_scene(
+            &mut target,
+            &dir,
+            &scene_properties,
+            mute,
+            volume,
+            start_fade,
+            number_flag(&args[STREAM_ARGUMENT_START..], paper_control::START_MS_ARG),
+        );
         if let Err(err) = &result {
             tracing::error!("skwd-wall-vk: scene render failed: {err:#}");
         }
@@ -332,6 +463,7 @@ pub(crate) fn run() -> Result<()> {
     target.set_content_type(
         wayland_protocols::wp::content_type::v1::client::wp_content_type_v1::Type::Video,
     );
+    start_playback(&args, video);
     let result = dispatch_path(&mut target, video, mute, volume, start_fade);
     if result.is_err()
         && let Some(perr) = target.conn.protocol_error()
@@ -345,6 +477,46 @@ pub(crate) fn run() -> Result<()> {
         );
     }
     result
+}
+
+#[cfg(feature = "shared-device")]
+fn preview_media<'a>(
+    args: &'a [String],
+    analysis: Option<&paper_control::AnalysisTake>,
+    photos: [&str; 2],
+) -> [Option<crate::preview::media::Native<'a>>; 2] {
+    let recorded = |photo: &str| {
+        let media = analysis?.analysis.media(std::path::Path::new(photo));
+        media.map(crate::preview::media::Native::Recorded)
+    };
+    let media = |flag, properties: Option<&str>| {
+        parse_flag(args, flag).map(|path| {
+            crate::preview::media::Native::Probed(crate::preview::media::Media {
+                path,
+                properties: properties
+                    .map(super::scene::parse_scene_properties)
+                    .unwrap_or_default(),
+            })
+        })
+    };
+    [
+        media(paper_control::transitions::FROM_MEDIA_ARG, None).or_else(|| recorded(photos[0])),
+        media(
+            paper_control::transitions::TO_MEDIA_ARG,
+            parse_flag(args, paper_control::SCENE_PROPERTIES_ARG),
+        )
+        .or_else(|| recorded(photos[1])),
+    ]
+}
+
+#[cfg(feature = "shared-device")]
+fn scene_look(
+    look: &paper_control::transitions::SceneLook,
+) -> Option<crate::preview::media::Media<'_>> {
+    Some(crate::preview::media::Media {
+        path: look.scene.to_str()?,
+        properties: paper_scene::effects::parse_property_overrides(&look.properties),
+    })
 }
 
 #[cfg(feature = "shared-device")]
@@ -374,7 +546,12 @@ fn dispatch_path(
         let cuts_only = std::env::var("SKWD_PAPER_TRANSITIONS").as_deref() == Ok("0");
         let explicit_path = std::env::var("SKWD_VK_PATH").ok();
         let kwin = wayland::is_kwin_session();
-        let path = renderer_path(explicit_path.as_deref(), kwin, start_fade.is_some());
+        let path = renderer_path(
+            explicit_path.as_deref(),
+            kwin,
+            start_fade.is_some() || target.hidden,
+            target.surface_count(),
+        );
         tracing::info!(kwin, path, "skwd-wall-vk renderer policy");
         match path {
             "shared" => return run_shared(target, video, mute, volume),

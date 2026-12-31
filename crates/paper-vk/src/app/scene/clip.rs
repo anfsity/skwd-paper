@@ -25,7 +25,7 @@ impl Clipping {
         &mut self,
         renderer: &mut vk::Renderer,
         puppet: &Puppet,
-        textures: &mut Vec<vk::SceneTexture>,
+        textures: &mut super::SceneTextures,
         order: Option<&Sorter>,
     ) -> Option<vk::PuppetClip> {
         if puppet.mask_textures.is_empty() {
@@ -72,7 +72,7 @@ pub(super) fn bytes(indices: &[u16]) -> Vec<u8> {
 fn sources(
     renderer: &mut vk::Renderer,
     puppet: &Puppet,
-    textures: &mut Vec<vk::SceneTexture>,
+    textures: &mut super::SceneTextures,
 ) -> Result<Vec<vk::ClipSource>> {
     puppet
         .mask_textures

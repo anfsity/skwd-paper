@@ -460,7 +460,7 @@ fn load_binds_image_ordinal() {
     let definition = br#"{"renderer":[{"name":"sprite"}],"emitter":[{"name":"boxrandom","rate":0},{"name":"layerimage","rate":10}]}"#;
     let bytes = crate::tests::build_pkg(&[("particles/source.json", definition)]);
     let pkg = crate::pkg::Package::parse(bytes).unwrap();
-    let assets = crate::effects::Assets::discover(Some("/nonexistent"));
+    let assets = crate::effects::Assets::new(None);
     let context = LoadContext {
         pkg: &pkg,
         assets: &assets,

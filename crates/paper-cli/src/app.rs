@@ -2,8 +2,8 @@ use crate::cli::{Command, FillModeArg, KindArg, LayerArg};
 use anyhow::{Context, Result, anyhow};
 use paper_control::{
     ApplyRequest, Assignment, AudioSetRequest, CapabilitiesRequest, FillMode, Layer, PauseRequest,
-    RendererPolicy, Request, RequestParams, Source, SourceKind, StatusRequest, StopRequest,
-    TransitionPolicy, is_video_path,
+    PlasmaAssignment, RendererPolicy, Request, RequestParams, Source, SourceKind, StatusRequest,
+    StopRequest, TransitionPolicy, is_video_path,
 };
 use std::io::Read;
 use std::path::Path;
@@ -51,18 +51,11 @@ pub(crate) fn run() -> Result<()> {
             reset_decode_cache: args.reset_decode_cache,
         })),
         Command::PresentPlasma(args) => {
-            let assignment: Assignment =
+            let plasma: PlasmaAssignment =
                 serde_json::from_str(&args.assignment).context("decode Plasma assignment")?;
-            let mut validated = assignment.clone();
-            let transition = validated.transition.take();
-            ApplyRequest { assignments: vec![validated], replace_all: false, policy: None }
-                .validate()
-                .map_err(|error| anyhow!(error.to_string()))?;
-            if let Some(transition) = transition {
-                transition.validate().map_err(|error| anyhow!(error.to_string()))?;
-            }
+            validate_plasma(&plasma)?;
             let streams = crate::backend::plasma_streams(&args)?;
-            crate::backend::present_plasma(&assignment, &streams)
+            crate::backend::present_plasma(&plasma, &streams)
         }
     }
 }
@@ -103,14 +96,16 @@ fn apply_request(args: crate::cli::ApplyArgs) -> Result<ApplyRequest> {
         || args.transition_from.is_some()
         || args.effect.is_some()
         || args.duration_ms.is_some()
+        || !args.colours.is_empty()
     {
         assignment.transition = Some(TransitionPolicy {
-            drawing_source: None,
-            drawing: None,
-            fps: None,
             from: args.transition_from,
             effect: args.effect,
             duration_ms: args.duration_ms,
+            colours: (!args.colours.is_empty()).then(|| {
+                paper_control::transitions::TransitionColours(args.colours.into_iter().collect())
+            }),
+            ..TransitionPolicy::default()
         });
     }
     let policy = args
@@ -225,6 +220,25 @@ fn send(params: RequestParams) -> Result<()> {
     if let Some(error) = response.get("error") {
         let message = error.get("message").and_then(serde_json::Value::as_str).unwrap_or("failed");
         return Err(anyhow!(message.to_string()));
+    }
+    Ok(())
+}
+
+fn validate_plasma(plasma: &PlasmaAssignment) -> Result<()> {
+    let mut validated = plasma.assignment.clone();
+    let transition = validated.transition.take();
+    let policy = plasma
+        .scene
+        .clone()
+        .map(|scene| RendererPolicy { scene: Some(scene), ..RendererPolicy::default() });
+    ApplyRequest { assignments: vec![validated], replace_all: false, policy }
+        .validate()
+        .map_err(|error| anyhow!(error.to_string()))?;
+    for transition in transition.iter().chain(plasma.transitions.values()) {
+        plasma
+            .assignment
+            .check_transition(transition)
+            .map_err(|error| anyhow!(error.to_string()))?;
     }
     Ok(())
 }

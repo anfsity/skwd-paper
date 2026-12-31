@@ -44,6 +44,7 @@ scene.on('update', () => { thisLayer.text = calls.join(','); });
     );
     assert!(host.needs_media());
     assert!(host.animated());
+    host.set_cursor(super::Cursor { screen: None, world: Some([960.0, 540.0, -995.0]) });
     host.pointer([0.5; 2], [true, false, false], vec![]).unwrap();
     host.pointer([0.5; 2], [false; 3], vec![]).unwrap();
     host.resize_screen([800, 600]);

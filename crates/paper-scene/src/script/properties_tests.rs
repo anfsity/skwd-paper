@@ -14,7 +14,7 @@ fn layer_values_and_shader_uniforms_update_without_accepting_effect_topology() {
     for name in ["opacity", "color", "tint"] {
         assert!(
             bindings
-                .update(&Properties::new(), &Properties::from([(name.into(), vec![0.5])]))
+                .update(&Properties::new(), &Properties::from([(name.into(), vec![0.5].into())]))
                 .is_some(),
             "{name}"
         );
@@ -22,7 +22,7 @@ fn layer_values_and_shader_uniforms_update_without_accepting_effect_topology() {
     for name in ["effect", "unknown"] {
         assert!(
             bindings
-                .update(&Properties::new(), &Properties::from([(name.into(), vec![0.5])]))
+                .update(&Properties::new(), &Properties::from([(name.into(), vec![0.5].into())]))
                 .is_none(),
             "{name}"
         );
@@ -34,7 +34,7 @@ fn one_unsupported_binding_requires_a_full_reload() {
     let scene = json!({"objects":[{"id":1,"alpha":{"user":"shared","value":1},"size":{"user":"shared","value":"100 100"}}]});
     assert!(
         bindings(&scene, &Value::Null)
-            .update(&Properties::new(), &Properties::from([("shared".into(), vec![2.0])]))
+            .update(&Properties::new(), &Properties::from([("shared".into(), vec![2.0].into())]))
             .is_none()
     );
 }
@@ -46,18 +46,18 @@ fn shared_asset_dependencies_and_unknown_assets_require_a_reload() {
     bindings.restrict_assets(Some(&BTreeSet::from(["opacity".into()])));
     assert!(
         bindings
-            .update(&Properties::new(), &Properties::from([("opacity".into(), vec![0.5])]))
+            .update(&Properties::new(), &Properties::from([("opacity".into(), vec![0.5].into())]))
             .is_none()
     );
     assert!(
         bindings
-            .update(&Properties::new(), &Properties::from([("tint".into(), vec![0.5])]))
+            .update(&Properties::new(), &Properties::from([("tint".into(), vec![0.5].into())]))
             .is_some()
     );
     bindings.restrict_assets(None);
     assert!(
         bindings
-            .update(&Properties::new(), &Properties::from([("tint".into(), vec![0.5])]))
+            .update(&Properties::new(), &Properties::from([("tint".into(), vec![0.5].into())]))
             .is_none()
     );
 }
@@ -68,12 +68,12 @@ fn particle_and_sound_ancestry_stays_on_the_full_reload_path() {
     let bindings = bindings(&scene, &Value::Null);
     assert!(
         bindings
-            .update(&Properties::new(), &Properties::from([("language".into(), vec![2.0])]))
+            .update(&Properties::new(), &Properties::from([("language".into(), vec![2.0].into())]))
             .is_none()
     );
     assert!(
         bindings
-            .update(&Properties::new(), &Properties::from([("clock".into(), vec![0.0])]))
+            .update(&Properties::new(), &Properties::from([("clock".into(), vec![0.0].into())]))
             .is_some()
     );
 }
@@ -83,9 +83,9 @@ fn clearing_overrides_restores_authored_defaults() {
     let project = json!({"general":{"properties":{"opacity":{"type":"slider","value":0.75}}}});
     let scene = json!({"objects":[{"alpha":{"user":"opacity","value":1}}]});
     let bindings = bindings(&scene, &project);
-    let changed = Properties::from([("opacity".into(), vec![0.25])]);
+    let changed = Properties::from([("opacity".into(), vec![0.25].into())]);
     let desired = bindings.desired(&Properties::new());
-    assert_eq!(desired["opacity"], vec![0.75]);
+    assert_eq!(desired["opacity"], vec![0.75].into());
     let update = bindings.update(&changed, &desired).unwrap();
     assert_eq!(update["values"], json!([["/objects/0/alpha", 0.75]]));
 }
@@ -109,7 +109,7 @@ fn package_assets_can_disable_an_otherwise_safe_property() {
     bindings.restrict_package(&package);
     assert!(
         bindings
-            .update(&Properties::new(), &Properties::from([("opacity".into(), vec![0.5])]))
+            .update(&Properties::new(), &Properties::from([("opacity".into(), vec![0.5].into())]))
             .is_none()
     );
 }
@@ -126,7 +126,7 @@ fn shader_mapping_requires_reload() {
     bindings.restrict_package(&package);
     assert!(
         bindings
-            .update(&Properties::new(), &Properties::from([("opacity".into(), vec![0.5])]))
+            .update(&Properties::new(), &Properties::from([("opacity".into(), vec![0.5].into())]))
             .is_none()
     );
 }
@@ -143,7 +143,7 @@ fn folded_scene_not_restricted() {
     bindings.restrict_package(&package);
     assert!(
         bindings
-            .update(&Properties::new(), &Properties::from([("opacity".into(), vec![0.5])]))
+            .update(&Properties::new(), &Properties::from([("opacity".into(), vec![0.5].into())]))
             .is_some()
     );
 }
@@ -158,7 +158,22 @@ fn instance_bindings_require_reload() {
     ]});
     let bindings = bindings(&scene, &Value::Null);
     for (name, accepted) in [("strength", false), ("opacity", true)] {
-        let update = Properties::from([(name.into(), vec![0.5])]);
+        let update = Properties::from([(name.into(), vec![0.5].into())]);
         assert_eq!(bindings.update(&Properties::new(), &update).is_some(), accepted);
     }
+}
+
+#[test]
+fn text_combo_updates_live() {
+    let scene = json!({"objects":[{"id":1,"image":"layer.json","visible":{"user":{"name":"style","condition":"light"},"value":false}}]});
+    let project = json!({"general":{"properties":{"style":{"type":"combo","value":"dark",
+        "options":[{"label":"Dark","value":"dark"},{"label":"Light","value":"light"}]}}}});
+    let bindings = bindings(&scene, &project);
+    let current = bindings.desired(&Properties::new());
+    let desired = bindings.desired(&crate::effects::parse_property_overrides(
+        json!({"style": "light"}).as_object().unwrap(),
+    ));
+    let update = bindings.update(&current, &desired).expect("live update");
+    assert_eq!(update["changed"]["style"]["value"], "light");
+    assert_eq!(update["values"], json!([["/objects/0/visible", true]]));
 }

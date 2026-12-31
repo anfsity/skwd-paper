@@ -8,6 +8,7 @@ const SWING: Rotation = Rotation {
     tip: [0.0, 100.0, 0.0],
     locked: [true, true, false],
     limits: None,
+    torque: None,
     rigid: false,
 };
 
@@ -45,7 +46,7 @@ fn lagging_tip_swings() {
     let mut swing = Swing::default();
     let lag = 0.2_f32;
     let previous = [-100.0 * lag.sin(), 100.0 * lag.cos(), 0.0];
-    swing.step(&SWING, 1.0 / 60.0, previous, [0.0; 3], None);
+    swing.step(&SWING, 1.0 / 60.0, previous, None);
     assert!(swing.euler[2] > 0.0 && swing.euler[2] < lag);
     assert_eq!(swing.euler[..2], [0.0, 0.0]);
 }
@@ -58,7 +59,7 @@ fn stiffness_restores_rest() {
             &crate::matrix::model_matrix([0.0; 3], [1.0; 3], swing.euler),
             SWING.tip,
         );
-        swing.step(&SWING, 1.0 / 60.0, [x, y, z], [0.0; 3], None);
+        swing.step(&SWING, 1.0 / 60.0, [x, y, z], None);
     }
     assert!(swing.euler[2].abs() < 1e-3, "{:?}", swing.euler);
     assert!(swing.finite());
@@ -69,10 +70,10 @@ fn limits_clamp_swing() {
     let limited = Rotation { limits: Some([[0.0, 0.0, -0.05], [0.0, 0.0, 0.05]]), ..SWING };
     let mut swing = Swing::default();
     for _ in 0..30 {
-        swing.step(&limited, 1.0 / 60.0, [-100.0, 0.0, 0.0], [0.0; 3], None);
+        swing.step(&limited, 1.0 / 60.0, [-100.0, 0.0, 0.0], None);
         assert!(swing.euler[2].abs() <= 0.05, "{:?}", swing.euler);
     }
-    assert!((swing.euler[2] - 0.05).abs() < 1e-6);
+    assert!((swing.euler[2] - 0.049_345_5).abs() < 1e-5, "{:?}", swing.euler);
 }
 
 #[test]
@@ -89,13 +90,15 @@ fn free_swing(limits: Option<[[f32; 3]; 2]>) -> Swing {
         tip: [30.0, 80.0, 20.0],
         locked: [false; 3],
         limits,
+        torque: None,
         rigid: false,
     };
     let mut swing = Swing::default();
     for frame in 0..12_u8 {
         let phase = f32::from(frame);
         let previous = [60.0 * (phase * 0.3).cos(), 70.0, 40.0 * (phase * 0.5).sin()];
-        swing.step(&rotation, 1.0 / 60.0, previous, [1.0, -2.0, 0.5], None);
+        let behind = [previous[0] - 1.0, previous[1] + 2.0, previous[2] - 0.5];
+        swing.step(&rotation, 1.0 / 60.0, behind, None);
     }
     swing
 }
@@ -103,9 +106,9 @@ fn free_swing(limits: Option<[[f32; 3]; 2]>) -> Swing {
 #[test]
 fn free_swing_golden() {
     let swing = free_swing(None);
-    assert!(close(&swing.euler, &[-1.178_572_9, 0.029_084_92, 1.511_797_7]), "{:?}", swing.euler);
+    assert!(close(&swing.euler, &[-0.470_866_9, 0.122_885_5, 0.872_813_5]), "{:?}", swing.euler);
     assert!(
-        close(&swing.velocity, &[0.997_955_44, -0.010_784_549, -0.062_081_5, 0.010_692_583]),
+        close(&swing.velocity, &[0.999_037_5, 0.021_032_4, 0.007_953_1, -0.037_663]),
         "{:?}",
         swing.velocity
     );
@@ -114,9 +117,9 @@ fn free_swing_golden() {
 #[test]
 fn limited_swing_golden() {
     let swing = free_swing(Some([[-0.1, -0.05, -0.2], [0.1, 0.05, 0.2]]));
-    assert!(close(&swing.euler, &[-0.1, 0.048_437_12, 0.2]), "{:?}", swing.euler);
+    assert!(close(&swing.euler, &[-0.091_184_1, 0.045_984_5, 0.180_127_4]), "{:?}", swing.euler);
     assert!(
-        close(&swing.velocity, &[0.999_950_6, 0.001_087_237, -0.009_731_959, 0.001_718_103_3]),
+        close(&swing.velocity, &[0.999_952_5, 0.004_075_9, -0.000_987_8, -0.008_794_5]),
         "{:?}",
         swing.velocity
     );
@@ -128,25 +131,25 @@ fn rigid_ignores_stiffness() {
     let free = Rotation { rigid: true, stiffness: 0.0, ..SWING };
     let mut swings = [Swing::default(), Swing::default()];
     for _ in 0..4 {
-        swings[0].step(&rigid, 1.0 / 60.0, [-100.0, 40.0, 0.0], [0.0; 3], None);
-        swings[1].step(&free, 1.0 / 60.0, [-100.0, 40.0, 0.0], [0.0; 3], None);
+        swings[0].step(&rigid, 1.0 / 60.0, [-100.0, 40.0, 0.0], None);
+        swings[1].step(&free, 1.0 / 60.0, [-100.0, 40.0, 0.0], None);
     }
     assert_eq!(swings[0].euler, swings[1].euler);
     assert_ne!(swings[0].euler[2], 0.0);
 }
 
 #[test]
-fn rigid_locks_after_limits() {
+fn rigid_locks_like_free() {
     let limits = Some([[-0.01, 0.0, 0.0], [0.01, 0.0, 0.0]]);
     let tip = [0.0, 0.0, 100.0];
     let free = Rotation { locked: [true, false, false], limits, tip, ..SWING };
     let rigid = Rotation { rigid: true, ..free };
     let mut swing = Swing::default();
-    swing.step(&free, 1.0 / 60.0, [0.0, 100.0, 100.0], [0.0; 3], None);
+    swing.step(&free, 1.0 / 60.0, [0.0, 100.0, 100.0], None);
     let mut locked = Swing::default();
-    locked.step(&rigid, 1.0 / 60.0, [0.0, 100.0, 100.0], [0.0; 3], None);
+    locked.step(&rigid, 1.0 / 60.0, [0.0, 100.0, 100.0], None);
     assert_eq!((swing.euler[0], locked.euler[0]), (0.0, 0.0));
-    assert_ne!(swing.velocity, locked.velocity);
+    assert_eq!(swing.velocity, locked.velocity);
 }
 
 #[test]
@@ -155,9 +158,9 @@ fn gravity_bends_target() {
     let rotation = Rotation { tip, locked: [false; 3], rigid: true, ..SWING };
     let mut swing = Swing::default();
     let pull = Some([0.0, -5.0, 0.0]);
-    swing.step(&rotation, 1.0 / 60.0, tip, [0.0; 3], pull);
+    swing.step(&rotation, 1.0 / 60.0, tip, pull);
     assert!(swing.euler[2] < 0.0, "{:?}", swing.euler);
     let mut along = Swing::default();
-    along.step(&rotation, 1.0 / 60.0, tip, [0.0; 3], Some([-5.0, 0.0, 0.0]));
+    along.step(&rotation, 1.0 / 60.0, tip, Some([-5.0, 0.0, 0.0]));
     assert_eq!(along.euler, [0.0; 3]);
 }

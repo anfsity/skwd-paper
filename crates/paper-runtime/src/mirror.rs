@@ -1,5 +1,5 @@
 use std::io;
-use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::path::Path;
 
 pub const PACKET: usize = 64;
@@ -7,10 +7,12 @@ pub const MAX_PLANES: usize = 2;
 const MAGIC: &[u8; WORD] = b"SKDM";
 const WORD: usize = 4;
 const WIDE: usize = 8;
-const CONTROL: usize = 64;
+pub(crate) const CONTROL: usize = 64;
 const SHM_FLAG: u8 = 1;
 pub const AR24: u32 = u32::from_le_bytes(*b"AR24");
 pub const XR24: u32 = u32::from_le_bytes(*b"XR24");
+pub const AB24: u32 = u32::from_le_bytes(*b"AB24");
+pub const XB24: u32 = u32::from_le_bytes(*b"XB24");
 
 mod at {
     pub const KIND: usize = 4;
@@ -32,6 +34,7 @@ mod kind {
     pub const SHOW: u8 = 2;
     pub const FORGET: u8 = 3;
     pub const RELEASE: u8 = 4;
+    pub const FAIL: u8 = 5;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,12 +60,27 @@ pub struct Layout {
     pub plane_count: u8,
 }
 
+impl Layout {
+    pub fn shm(width: u32, height: u32, fourcc: u32, plane: Plane) -> Self {
+        Self {
+            width,
+            height,
+            fourcc,
+            modifier: 0,
+            memory: Memory::Shm,
+            planes: [plane, Plane::default()],
+            plane_count: 1,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Message {
     Buffer { id: u8, layout: Layout },
     Show { id: u8, source: [u32; 4] },
     Forget { id: u8 },
     Release { id: u8 },
+    Fail,
 }
 
 fn put(bytes: &mut [u8; PACKET], at: usize, value: u32) {
@@ -112,6 +130,7 @@ impl Message {
                 bytes[at::KIND] = kind::RELEASE;
                 bytes[at::ID] = id;
             }
+            Message::Fail => bytes[at::KIND] = kind::FAIL,
         }
         bytes
     }
@@ -159,6 +178,7 @@ impl Message {
             },
             kind::FORGET => Message::Forget { id },
             kind::RELEASE => Message::Release { id },
+            kind::FAIL => Message::Fail,
             _ => return None,
         })
     }
@@ -265,6 +285,23 @@ impl Link {
             }
             return Err(if sent < 0 { error } else { io::ErrorKind::WriteZero.into() });
         }
+    }
+
+    pub fn send_still(
+        &mut self,
+        layout: Layout,
+        source: [u32; 4],
+        pixels: &[u8],
+    ) -> io::Result<()> {
+        let mut memory = crate::shm::SharedMemory::new(pixels.len())?;
+        memory.bytes().copy_from_slice(pixels);
+        let id = self.next_id();
+        self.send(&Message::Buffer { id, layout }, &[memory.as_fd()])?;
+        self.send(&Message::Show { id, source }, &[])
+    }
+
+    pub fn refuse(&self) -> io::Result<()> {
+        self.send(&Message::Fail, &[])
     }
 
     pub fn drain(&self) -> io::Result<Vec<u8>> {

@@ -2,7 +2,7 @@ use paper_scene::effects::Assets;
 use paper_scene::pkg::Package;
 
 fn main() {
-    let assets = Assets::discover(None);
+    let assets = Assets::new(None);
     for dir in std::env::args().skip(1) {
         let path = std::path::Path::new(&dir);
         let Ok(pkg) = Package::open(&path.join("scene.pkg")) else { continue };

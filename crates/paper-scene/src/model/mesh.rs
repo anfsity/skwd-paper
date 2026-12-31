@@ -7,6 +7,7 @@ const VERSION16: &str = "MDLV0016";
 const VERSION17: &str = "MDLV0017";
 const VERSION21: &str = "MDLV0021";
 const VERSION23: &str = "MDLV0023";
+const VERSION26: &str = "MDLV0026";
 const HEADER_BYTES: usize = 9;
 pub(crate) const POSITION_UV: u32 = 9;
 pub(crate) const SKINNED: u32 = 0x0180_000f;
@@ -19,7 +20,7 @@ const WEIGHT_OFFSET: usize = BONE_OFFSET + 4 * size_of::<u32>();
 const POSITION_NORMAL_UV: u32 = 11;
 pub(crate) const POSITION_NORMAL_TANGENT_UV: u32 = 15;
 const POSITION_NORMAL_TANGENT_UVS: u32 = 39;
-const POSITION_UV_FLOATS: usize = 5;
+pub(crate) const POSITION_UV_FLOATS: usize = 5;
 const POSITION_NORMAL_UV_FLOATS: usize = 8;
 const POSITION_NORMAL_TANGENT_UV_FLOATS: usize = 12;
 const POSITION_NORMAL_TANGENT_UVS_FLOATS: usize = 14;
@@ -30,7 +31,6 @@ const MAX_PATH_BYTES: usize = 4096;
 const TRIANGLE_INDICES: usize = 3;
 const PART_TRAILER_BYTES: usize = 6;
 const SHORT_PART_TRAILER_BYTES: usize = 2;
-const UNNAMED_PART_FLAG: u32 = 0x400;
 const NARROW_INDICES: u32 = 0;
 const WIDE_INDICES: u32 = 1;
 const VECTOR_COMPONENTS: usize = 3;
@@ -114,6 +114,7 @@ pub struct Part {
     pub indices: Indices,
     pub bounds: Option<([f32; 3], [f32; 3])>,
     pub skin: Option<Vec<u8>>,
+    pub flags: u32,
 }
 
 #[derive(Clone)]
@@ -197,6 +198,7 @@ impl ModelData {
                     indices: Indices::U16((0..count).map(|index| index as u16).collect()),
                     bounds: None,
                     skin: None,
+                    flags: 0,
                 })
             })
             .collect::<Result<Vec<_>>>()?;
@@ -212,21 +214,22 @@ enum Version {
     V17,
     V21,
     V23,
+    V26,
 }
 
 impl Version {
     fn bounds(self) -> bool {
-        matches!(self, Self::V17 | Self::V21 | Self::V23)
+        matches!(self, Self::V17 | Self::V21 | Self::V23 | Self::V26)
     }
 
     fn format_word(self) -> bool {
-        matches!(self, Self::V16 | Self::V17 | Self::V21 | Self::V23)
+        matches!(self, Self::V16 | Self::V17 | Self::V21 | Self::V23 | Self::V26)
     }
 
     fn part_trailer_bytes(self) -> usize {
         match self {
             Self::V21 => SHORT_PART_TRAILER_BYTES,
-            Self::V23 => PART_TRAILER_BYTES,
+            Self::V23 | Self::V26 => PART_TRAILER_BYTES,
             _ => 0,
         }
     }
@@ -289,9 +292,9 @@ fn part(
     let materials =
         (0..skins).map(|_| reader.nul_string(MAX_PATH_BYTES)).collect::<Result<Vec<_>>>()?;
     ensure!(materials.iter().all(|name| !name.is_empty()), "empty mesh material");
-    let index_flags = reader.u32()?;
-    let ignored = if version == Version::V23 { UNNAMED_PART_FLAG } else { 0 };
-    let index_width = match index_flags & !ignored {
+    let flags = reader.u32()?;
+    let ignored = if version == Version::V23 { crate::puppet::morph::NORMAL_DELTAS } else { 0 };
+    let index_width = match flags & !ignored {
         NARROW_INDICES => size_of::<u16>(),
         WIDE_INDICES => size_of::<u32>(),
         _ => return Err(anyhow!("mesh metadata unsupported")),
@@ -340,7 +343,12 @@ fn part(
         _ => VertexFormat::Standard,
     };
     let skin = skin.map(|(start, end)| data[start..end].to_vec());
-    Ok(Part { format, materials, vertices, indices, bounds, skin })
+    Ok(Part { format, materials, vertices, indices, bounds, skin, flags })
+}
+
+pub(crate) fn skinned(data: &[u8]) -> bool {
+    let mut reader = Reader::new(data);
+    reader.nul_string(HEADER_BYTES).is_ok() && reader.u32().is_ok_and(|format| format == SKINNED)
 }
 
 pub fn parse(data: &[u8]) -> Result<Mesh> {
@@ -353,6 +361,7 @@ pub fn parse(data: &[u8]) -> Result<Mesh> {
         VERSION17 => Version::V17,
         VERSION21 => Version::V21,
         VERSION23 => Version::V23,
+        VERSION26 => Version::V26,
         value => return Err(anyhow!("mesh version {value} unsupported")),
     };
     let format = reader.u32()?;
@@ -363,17 +372,25 @@ pub fn parse(data: &[u8]) -> Result<Mesh> {
     let parts = (0..count)
         .map(|_| part(&mut reader, data, version, format, skins))
         .collect::<Result<Vec<_>>>()?;
+    if version == Version::V26 {
+        let flags = reader.u32()?;
+        let records = reader.u32()?;
+        ensure!(flags == 0 && records == 0, "mesh model records unsupported");
+    }
     let rig = if format == SKINNED {
         ensure!(
-            matches!(version, Version::V21 | Version::V23),
+            matches!(version, Version::V21 | Version::V23 | Version::V26),
             "skeletal mesh version unsupported"
         );
-        let (rig, _) = crate::puppet::rig(data, reader.pos(), count, true)?;
+        let layout = crate::puppet::Layout::Spatial(&parts);
+        let (rig, _) = crate::puppet::rig(data, reader.pos(), layout)?;
         ensure!(rig.bones.len() <= MAX_BONES, "skeletal mesh bone budget exceeded");
         ensure!(
-            rig.animations.iter().all(|clip| clip.morph.is_none()
-                && clip.channels.tracks.is_empty()
-                && clip.alpha.tracks.iter().all(Option::is_none)),
+            rig.animations
+                .iter()
+                .all(|clip| (clip.morph.is_none() || !rig.skinned_shapes.is_empty())
+                    && clip.channels.tracks.is_empty()
+                    && clip.alpha.tracks.iter().all(Option::is_none)),
             "skeletal mesh animation channels unsupported"
         );
         ensure!(rig.skipped_constraints == 0, CONSTRAINTS_UNSUPPORTED);

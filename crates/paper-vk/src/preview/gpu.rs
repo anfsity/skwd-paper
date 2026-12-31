@@ -21,8 +21,12 @@ pub(crate) fn stream(preview: &Preview, socket: RawFd) -> Result<()> {
         send_packet(socket, &packet(5, slot as u8, 0, 0, 0, 0, 0), Some(semaphores[slot].fd))?;
     }
     let duration = std::time::Duration::from_millis(preview.duration_ms.max(MIN_DURATION_MS));
+    let timing = paper_control::transitions::TakeTiming::worker(Some(preview.shader));
     let interval = preview.frame_interval;
-    let started = Instant::now();
+    let stream = preview.target(socket);
+    let mut widgets = widgets::Widgets::stream(socket);
+    let mut swap = widgets::LookSwap::start(&mut widgets, preview.looks(&stream)?);
+    let mut started = Instant::now();
     let mut frames = 0;
     let mut consumer_wait = std::time::Duration::ZERO;
     let mut render_time = std::time::Duration::ZERO;
@@ -47,15 +51,21 @@ pub(crate) fn stream(preview: &Preview, socket: RawFd) -> Result<()> {
         let progress = if frames == 0 {
             0.0
         } else {
-            (started.elapsed().as_secs_f32() / duration.as_secs_f32()).min(1.0)
+            timing.progress((started.elapsed().as_secs_f32() / duration.as_secs_f32()).min(1.0))
         };
+        swap.update(&mut widgets, progress);
+        widgets.sync(preview.widgets.as_ref(), &stream, &mut renderer)?;
         pair.render(&mut renderer, &targets[slot], &mut exports[slot], progress, false)?;
         renderer.wait_render()?;
         render_time += render_started.elapsed();
         renderer.complete_external_signal(&semaphores[slot])?;
+        widgets.publish(&stream, slot)?;
         send_packet(socket, &packet(2, slot as u8, 0, 0, 0, 0, 0), None)?;
         free[slot] = false;
         frames += 1;
+        if frames == 1 && preview.wait_start() {
+            started = Instant::now();
+        }
         if progress >= 1.0 {
             break;
         }

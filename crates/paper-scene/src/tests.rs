@@ -776,7 +776,7 @@ fn property_overrides_replace_baked() {
             ("materials/bg.json", br#"{"passes":[{"shader":"flat"}]}"#),
         ]);
         let package = pkg::Package::parse(bytes).unwrap();
-        let assets = effects::Assets::discover(Some("")).with_overrides(overrides);
+        let assets = effects::Assets::new(None).with_overrides(overrides);
         model::load_with(&package, &assets).unwrap()
     };
 
@@ -904,7 +904,7 @@ fn scalar_property_broadcast() {
             ("materials/bg.json", br#"{"passes":[{"shader":"flat"}]}"#),
         ]);
         let package = pkg::Package::parse(bytes).unwrap();
-        let assets = effects::Assets::discover(Some("")).with_overrides(overrides);
+        let assets = effects::Assets::new(None).with_overrides(overrides);
         model::load_with(&package, &assets).unwrap()
     };
 
@@ -965,8 +965,7 @@ fn passthrough_util_layers_sample_the_scene_and_need_effects() {
         ("shaders/e.frag", b"uniform sampler2D g_Texture0;\nvoid main() { gl_FragColor = vec4(1.0); }\n"),
     ]);
     let package = pkg::Package::parse(bytes).unwrap();
-    let scene =
-        model::load_with(&package, &effects::Assets::discover(Some("/nonexistent"))).unwrap();
+    let scene = model::load_with(&package, &effects::Assets::new(None)).unwrap();
 
     let ids: Vec<&str> = scene.layers.iter().map(|layer| layer.id.as_str()).collect();
     assert_eq!(ids, ["1", "2", "4", "6"]);
@@ -1011,8 +1010,7 @@ fn copy_command_passes_become_named_target_copies() {
         ("shaders/passthrough.frag", b"varying vec2 v_TexCoord;\nuniform sampler2D g_Texture0;\nvoid main() { gl_FragColor = texSample2D(g_Texture0, v_TexCoord); }\n"),
     ]);
     let package = pkg::Package::parse(bytes).unwrap();
-    let scene =
-        model::load_with(&package, &effects::Assets::discover(Some("/nonexistent"))).unwrap();
+    let scene = model::load_with(&package, &effects::Assets::new(None)).unwrap();
 
     let passes = &scene.layers[0].effects[0].passes;
     let names: Vec<&str> = passes.iter().map(|pass| pass.name.as_str()).collect();
@@ -1040,8 +1038,7 @@ fn color_blend_modes_append_a_scene_blend_pass() {
         ),
     ]);
     let package = pkg::Package::parse(bytes).unwrap();
-    let scene =
-        model::load_with(&package, &effects::Assets::discover(Some("/nonexistent"))).unwrap();
+    let scene = model::load_with(&package, &effects::Assets::new(None)).unwrap();
 
     assert!(scene.skipped.is_empty(), "{:?}", scene.skipped);
     let overlay = &scene.layers[0];
@@ -1069,8 +1066,9 @@ fn puppet_blend_pass() {
         b"vec3 ApplyBlending(const int mode, in vec3 A, in vec3 B, in float opacity) { return mix(A, B, opacity); }\n",
     )]);
     let package = pkg::Package::parse(bytes).unwrap();
-    let assets = effects::Assets::discover(Some("/nonexistent"));
-    let blend = effects::color_blend_effect(&package, &assets, 9, None, true).unwrap();
+    let assets = effects::Assets::new(None);
+    let blend =
+        effects::color_blend_effect(&package, &assets, 9, None, effects::BlendRoute::Mesh).unwrap();
     assert_eq!(blend.name, effects::COLOR_BLEND_MESH_EFFECT);
     let pass = &blend.passes[0];
     assert_eq!(pass.name, effects::COLOR_BLEND_MESH_SHADER);
@@ -1300,8 +1298,7 @@ fn solid_layers_are_flagged_and_combo_keys_are_upper_cased() {
         ("shaders/e.frag", b"uniform sampler2D g_Texture0;\nvoid main() { gl_FragColor = vec4(float(VERSION), float(MODE), 0.0, 1.0); }\n"),
     ]);
     let package = pkg::Package::parse(bytes).unwrap();
-    let scene =
-        model::load_with(&package, &effects::Assets::discover(Some("/nonexistent"))).unwrap();
+    let scene = model::load_with(&package, &effects::Assets::new(None)).unwrap();
     assert!(scene.layers[0].solid);
     assert!(scene.layers[1].solid);
     assert!(scene.layers[0].effects.is_empty());
@@ -1327,8 +1324,7 @@ fn slot_textures_define_their_engine_format_combo() {
         ("shaders/e.frag", b"uniform sampler2D g_Texture0;\nuniform sampler2D g_Texture1;\nvoid main() { gl_FragColor = vec4(1.0); }\n"),
     ]);
     let package = pkg::Package::parse(bytes).unwrap();
-    let scene =
-        model::load_with(&package, &effects::Assets::discover(Some("/nonexistent"))).unwrap();
+    let scene = model::load_with(&package, &effects::Assets::new(None)).unwrap();
     let pass = &scene.layers[0].effects[0].passes[0];
     let slot = pass.textures[1].as_ref().expect("normal map loaded");
     assert_eq!(slot.pixels.format, tex::PixelFormat::Bc3);
@@ -1360,7 +1356,7 @@ fn particle_sprite_texture_defines_tex0format_instead_of_remapping_channels() {
         ),
     ]);
     let package = pkg::Package::parse(bytes).unwrap();
-    let assets = effects::Assets::discover(Some("/nonexistent"));
+    let assets = effects::Assets::new(None);
     let context = crate::particles::LoadContext {
         pkg: &package,
         assets: &assets,
@@ -1418,7 +1414,7 @@ void main() { gl_Position = vec4(a_Position, 1.0); }
         ("shaders/genericparticle.frag", frag),
     ]);
     let package = pkg::Package::parse(bytes).unwrap();
-    let assets = effects::Assets::discover(Some("/nonexistent"));
+    let assets = effects::Assets::new(None);
     let context = crate::particles::LoadContext {
         pkg: &package,
         assets: &assets,
@@ -1464,8 +1460,7 @@ fn shader_version_matches_engine() {
         ("shaders/d.frag", frag),
     ]);
     let package = pkg::Package::parse(bytes).unwrap();
-    let scene =
-        model::load_with(&package, &effects::Assets::discover(Some("/nonexistent"))).unwrap();
+    let scene = model::load_with(&package, &effects::Assets::new(None)).unwrap();
     let pass = &scene.layers[0].effects[0].passes[0];
     let hlsl = &pass.hlsl.as_ref().expect("hlsl pair").fragment;
     assert!(pass.fragment.source.contains("float k = 2.0;"), "{}", pass.fragment.source);
@@ -1490,8 +1485,7 @@ fn each_backend_receives_its_own_dialect_branch() {
         ("shaders/d.frag", frag),
     ]);
     let package = pkg::Package::parse(bytes).unwrap();
-    let scene =
-        model::load_with(&package, &effects::Assets::discover(Some("/nonexistent"))).unwrap();
+    let scene = model::load_with(&package, &effects::Assets::new(None)).unwrap();
     let pass = &scene.layers[0].effects[0].passes[0];
     let hlsl = pass.hlsl.as_ref().expect("hlsl pair");
     assert!(hlsl.fragment.contains("float k = 1.0;"), "{}", hlsl.fragment);
@@ -1532,8 +1526,7 @@ fn fluid_like_pkg() -> Vec<u8> {
 fn fbo_declarations_keep_size_format_wrap_clear_unique_and_conditions() {
     use effects::{FboFormat, FboSize};
     let package = pkg::Package::parse(fluid_like_pkg()).unwrap();
-    let scene =
-        model::load_with(&package, &effects::Assets::discover(Some("/nonexistent"))).unwrap();
+    let scene = model::load_with(&package, &effects::Assets::new(None)).unwrap();
     let effect = &scene.layers[0].effects[0];
     let names: Vec<&str> = effect.fbos.iter().map(|fbo| fbo.name.as_str()).collect();
     assert_eq!(names, ["_rt_V1", "_rt_V2", "_rt_Curl", "_rt_Tiles", "_rt_Odd"]);
@@ -1560,8 +1553,7 @@ fn fbo_declarations_keep_size_format_wrap_clear_unique_and_conditions() {
 #[test]
 fn swap_commands_become_steps_and_conditions_gate_passes_and_binds() {
     let package = pkg::Package::parse(fluid_like_pkg()).unwrap();
-    let scene =
-        model::load_with(&package, &effects::Assets::discover(Some("/nonexistent"))).unwrap();
+    let scene = model::load_with(&package, &effects::Assets::new(None)).unwrap();
     let effect = &scene.layers[0].effects[0];
     assert_eq!(effect.passes.len(), 2, "lighting-gated pass dropped");
     assert_eq!(effect.swaps.len(), 1);
@@ -1589,8 +1581,7 @@ fn engine_global_shadow_atlas_defaults_do_not_become_binds() {
         ("shaders/s.frag", b"uniform sampler2D g_Texture0;\nuniform sampler2D g_Texture1; // {\"hidden\":true,\"default\":\"_rt_Local\"}\nuniform sampler2DComparison g_Texture6; // {\"hidden\":true,\"default\":\"_rt_shadowAtlas\"}\nvoid main() { gl_FragColor = texSample2D(g_Texture0, vec2(0.5)) + texSample2D(g_Texture1, vec2(0.5)); }\n"),
     ]);
     let package = pkg::Package::parse(bytes).unwrap();
-    let scene =
-        model::load_with(&package, &effects::Assets::discover(Some("/nonexistent"))).unwrap();
+    let scene = model::load_with(&package, &effects::Assets::new(None)).unwrap();
     let pass = &scene.layers[0].effects[0].passes[0];
     let bound: Vec<usize> = pass.binds.iter().map(|(slot, _)| *slot).collect();
     assert!(bound.contains(&1), "{bound:?}");
@@ -1604,7 +1595,8 @@ fn legacy_image_materials_ignore_object_tint_and_use_material_constants() {
         {"id":1,"name":"legacy","image":"models/legacy.json","origin":"100 100 0","size":"10 10","color":"1 0 0","alpha":0.5},
         {"id":2,"name":"consts","image":"models/consts.json","origin":"100 100 0","size":"10 10","color":"1 0 0","alpha":0.5},
         {"id":3,"name":"versioned","image":"models/versioned.json","origin":"100 100 0","size":"10 10","color":"1 0 0","alpha":0.5},
-        {"id":4,"name":"modern","image":"models/modern.json","origin":"100 100 0","size":"10 10","color":"1 0 0","alpha":0.5}]}"#;
+        {"id":4,"name":"modern","image":"models/modern.json","origin":"100 100 0","size":"10 10","color":"1 0 0","alpha":0.5},
+        {"id":5,"name":"lowercase","image":"models/lowercase.json","origin":"100 100 0","size":"10 10","color":"1 0 0","alpha":0.5}]}"#;
     let bytes = build_pkg(&[
         ("scene.json", scene),
         ("models/legacy.json", br#"{"material":"materials/legacy.json"}"#),
@@ -1615,11 +1607,12 @@ fn legacy_image_materials_ignore_object_tint_and_use_material_constants() {
         ("materials/versioned.json", br#"{"passes":[{"shader":"genericimage2","combos":{"VERSION":2},"textures":["mask"]}]}"#),
         ("models/modern.json", br#"{"material":"materials/modern.json"}"#),
         ("materials/modern.json", br#"{"passes":[{"shader":"genericimage4","textures":["mask"]}]}"#),
+        ("models/lowercase.json", br#"{"material":"materials/lowercase.json"}"#),
+        ("materials/lowercase.json", br#"{"passes":[{"shader":"genericimage2","combos":{"version":2},"textures":["mask"]}]}"#),
         ("materials/mask.tex", &mask),
     ]);
     let package = pkg::Package::parse(bytes).unwrap();
-    let model =
-        model::load_with(&package, &effects::Assets::discover(Some("/nonexistent"))).unwrap();
+    let model = model::load_with(&package, &effects::Assets::new(None)).unwrap();
     let by_name = |name: &str| model.layers.iter().find(|layer| layer.name == name).unwrap();
     assert_eq!(by_name("legacy").color, [1.0, 1.0, 1.0]);
     assert!((by_name("legacy").alpha - 1.0).abs() < 1e-6);
@@ -1629,11 +1622,13 @@ fn legacy_image_materials_ignore_object_tint_and_use_material_constants() {
     assert!((by_name("versioned").alpha - 0.5).abs() < 1e-6);
     assert_eq!(by_name("modern").color, [1.0, 0.0, 0.0]);
     assert!((by_name("modern").alpha - 0.5).abs() < 1e-6);
+    assert_eq!(by_name("lowercase").color, [1.0, 0.0, 0.0]);
+    assert!((by_name("lowercase").alpha - 0.5).abs() < 1e-6);
 }
 
 #[test]
 fn bloom_scenes_get_the_engine_bloom_chain_as_a_final_passthrough_layer() {
-    let assets = effects::Assets::discover(None);
+    let assets = effects::Assets::new(None);
     if assets.read("materials/util/downsample_quarter_bloom.json").is_none() {
         return;
     }
@@ -1688,8 +1683,10 @@ fn media_thumbnail_layers_keep_transparent_slots_for_playback() {
         ("materials/mask.tex", &mask),
     ]);
     let package = pkg::Package::parse(bytes).unwrap();
-    let model =
-        model::load_with(&package, &effects::Assets::discover(Some("/nonexistent"))).unwrap();
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir(root.path().join("shaders")).unwrap();
+    let assets = effects::Assets::discover(root.path().to_str(), None);
+    let model = model::load_with(&package, &assets).unwrap();
     assert_eq!(model.layers.len(), 2);
     assert!(model.skipped.is_empty(), "{:?}", model.skipped);
     assert_eq!(model.layers[1].texture.system_texture, Some(model::MediaTexture::Current));
@@ -1715,12 +1712,8 @@ fn passes_whose_vertex_shader_ignores_the_projection_draw_an_ndc_quad() {
     ]);
     let package = pkg::Package::parse(bytes).unwrap();
     let object = package.find_json("scene.json").unwrap().unwrap()["objects"][0].clone();
-    let (effects, skipped) = effects::load_effects(
-        &package,
-        &effects::Assets::discover(Some("/nonexistent")),
-        &object,
-        false,
-    );
+    let (effects, skipped) =
+        effects::load_effects(&package, &effects::Assets::new(None), &object, false);
     assert_eq!(effects.len(), 2, "{skipped:?}");
     assert!(!effects::PassMeta::of(&effects[0].passes[0]).ndc());
     assert!(effects::PassMeta::of(&effects[1].passes[0]).ndc());
@@ -1876,7 +1869,7 @@ fn atlas_material_flags() {
 #[test]
 fn scene_bounds_admission() {
     let particle = br#"{"renderer":[{"name":"sprite"}],"emitter":[{"name":"sphererandom"}],"operator":[{"name":"collisionbounds","collisionbehavior":"stop"}]}"#;
-    let assets = effects::Assets::discover(Some("/nonexistent"));
+    let assets = effects::Assets::new(None);
     let cases = [
         (serde_json::json!({"id":2,"particle":"particles/bounds.json","origin":"5 0 0"}), true),
         (serde_json::json!({"id":2,"parent":1,"particle":"particles/bounds.json"}), false),

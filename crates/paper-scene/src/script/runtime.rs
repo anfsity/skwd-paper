@@ -1,4 +1,4 @@
-use super::budget::{Budget, Limits};
+use super::budget::{Budget, Clock, Limits};
 use super::source;
 use crate::model::MESH_FIELD;
 use anyhow::{Result, anyhow};
@@ -21,6 +21,12 @@ const DRAIN_LIFECYCLE: &str = "__drainLifecycle";
 const DRAIN_CREATED: &str = "__drainCreated";
 const RELEASE_LAYERS: &str = "__releaseLayers";
 const VALIDATE_IMAGE: &str = "__validateImage";
+const RESOLVE_KEYFRAMES: &str = "__resolveKeyframes";
+const ADOPT_KEYFRAMES: &str = "__adoptKeyframes";
+const CREATED_CONTROL: &str = "__createdControl";
+const SET_CREATED_KEYFRAMES: &str = "__setCreatedKeyframes";
+const KEYFRAME_VALUE: &str = "__keyframe";
+const CREATED_KEYFRAME_VALUE: &str = "__createdKeyframe";
 const EFFECT_MATERIALS: &str = "__effectMaterials";
 const DRAIN_CAMERA: &str = "__drainCamera";
 const CREATE_MODEL: &str = "__createModel";
@@ -31,6 +37,9 @@ const MAX_SCENE_OBJECTS_JS: &str = "__maxSceneObjects";
 const MISSING_IMAGE_RESOURCES: &str = "SceneScript dynamic image creation requires resources";
 const RETIRE_LAYERS: &str = "__retireLayers";
 const PREPARE_MODULE: &str = "__prepareModule";
+const DRAIN_BINDINGS: &str = "__drainBindings";
+const SET_SCRIPT_PROPERTIES: &str = "__setScriptProperties";
+const CREATED_BINDING_LIMIT: &str = "SceneScript binding limit reached";
 const PENDING_WORK: &str = "__timers.size > 0 || __pendingLayers.size > 0 || __commands.length > 0 || __hasListeners('update')";
 const EMIT_EVENT: &str = "__emit";
 const INIT_EVENT: &str = "init";
@@ -81,6 +90,9 @@ const PUPPET_BONE_GET: &str = "__puppetBoneGet";
 const PUPPET_MORPH: &str = "__puppetMorph";
 const PUPPET_BONE_SET: &str = "__puppetBoneSet";
 const PUPPET_SPRING_STEP: &str = "__puppetSpringStep";
+const PUPPET_PHYSICS: &str = "__puppetPhysics";
+pub const SCENE_FRAME_DT_MIN: f32 = 0.0001;
+pub const SCENE_FRAME_DT_MAX: f32 = 0.1;
 const PUPPET_ENDED: &str = "__puppetEnded";
 const PUPPET_EVENT: &str = "__puppetEvent";
 const SET_PUPPETS: &str = "__setPuppets";
@@ -115,10 +127,19 @@ pub struct Load<'a> {
     pub storage: Option<super::Storage>,
     pub images: Option<crate::model::ImageResources>,
     pub keyframes: Option<&'a crate::keyframe::Bindings>,
+    pub authored: Option<&'a Value>,
     pub screen_resolution: Option<[u32; 2]>,
     pub sprites: Option<&'a [(usize, Vec<f32>)]>,
     pub puppets: Option<crate::puppet::playback::Playback>,
     pub limits: Limits,
+    #[cfg(test)]
+    pub(crate) clock: Clock,
+}
+
+#[derive(Default)]
+pub struct Cursor {
+    pub screen: Option<[f32; 2]>,
+    pub world: Option<[f32; 3]>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -318,6 +339,7 @@ pub struct SceneScripts {
     created: Rc<RefCell<Vec<(usize, crate::model::PreparedImage)>>>,
     created_particles: Rc<RefCell<Vec<(usize, crate::model::ParticleLayer)>>>,
     created_models: Rc<RefCell<Vec<(usize, crate::model::PreparedModel)>>>,
+    created_sounds: Rc<RefCell<Vec<(usize, crate::sound::SceneSound)>>>,
     created_slots: Vec<usize>,
     destroyed: Vec<usize>,
     retired_slots: BTreeSet<usize>,
@@ -325,6 +347,7 @@ pub struct SceneScripts {
     images: Option<Rc<crate::model::ImageResources>>,
     attachment_poses: Rc<RefCell<HashMap<(String, String), crate::puppet::AttachmentPose>>>,
     puppets: Rc<RefCell<crate::puppet::playback::Playback>>,
+    created_keyframes: Rc<RefCell<crate::keyframe::Bindings>>,
     general: Vec<(String, Value)>,
     effect_resets: Vec<usize>,
     context: Context,
@@ -338,6 +361,9 @@ pub struct SceneScripts {
     disabled: bool,
     audio_registered: bool,
     work_pending: bool,
+    started: Instant,
+    frametime: f32,
+    cursor: Cursor,
 }
 
 #[derive(serde::Serialize)]
@@ -348,18 +374,31 @@ struct AttachmentInfo<'a> {
     depth: f32,
 }
 
+fn push_keyframes(
+    update: &Function<'_>,
+    bindings: &crate::keyframe::Bindings,
+) -> rquickjs::Result<()> {
+    for (index, values, count) in bindings.values() {
+        update.call::<_, ()>((index, values[0], values[1], values[2], values[3], count))?;
+    }
+    Ok(())
+}
+
 fn js_error(ctx: &Ctx<'_>, error: &rquickjs::Error) -> anyhow::Error {
     let detail = ctx.catch();
     anyhow!("{error}: {detail:?}")
 }
 
 fn drain_jobs(ctx: &Ctx<'_>, deadline: &Budget) -> rquickjs::Result<()> {
-    while ctx.execute_pending_job() {
-        if Instant::now() >= deadline.get() {
+    loop {
+        let drained = ctx.drain_jobs();
+        if deadline.exhausted() {
             return Err(Exception::throw_message(ctx, JOB_BUDGET_EXHAUSTED));
         }
+        if drained.is_ok() {
+            return Ok(());
+        }
     }
-    Ok(())
 }
 
 fn effect_visibility_slot(path: &str) -> Option<usize> {
@@ -430,6 +469,10 @@ impl SceneScripts {
         source::present(scene) && source::needs_runtime(scene, "")
     }
 
+    pub fn calls(scene: &Value, name: &str) -> bool {
+        source::any_source(scene, &|source| source.contains(name))
+    }
+
     pub fn strip(scene: &mut Value, props: &crate::model::Properties) {
         source::collect(scene, "", &mut Vec::new(), props);
     }
@@ -466,10 +509,16 @@ impl SceneScripts {
         runtime.set_memory_limit(HEAP_LIMIT);
         runtime.set_max_stack_size(512 * 1024);
         let limits = options.limits;
-        let deadline = Budget::new(limits.load);
+        #[cfg(not(test))]
+        let deadline = Budget::new(limits.load, Clock::Real);
+        #[cfg(test)]
+        let deadline = Budget::new(limits.load, options.clock.clone());
         let interrupt = deadline.clone();
-        runtime.set_interrupt_handler(Some(Box::new(move || Instant::now() >= interrupt.get())));
+        runtime.set_interrupt_handler(Some(Box::new(move || interrupt.exhausted())));
         let context = Context::full(&runtime).map_err(|e| anyhow!("SceneScript context: {e}"))?;
+        #[cfg(test)]
+        options.clock.bind(&context)?;
+        let started = deadline.now();
         let mut host = Self {
             property_bindings,
             properties_changed: false,
@@ -480,6 +529,7 @@ impl SceneScripts {
             created: Rc::new(RefCell::new(Vec::new())),
             created_particles: Rc::new(RefCell::new(Vec::new())),
             created_models: Rc::new(RefCell::new(Vec::new())),
+            created_sounds: Rc::new(RefCell::new(Vec::new())),
             created_slots: Vec::new(),
             destroyed: Vec::new(),
             retired_slots: BTreeSet::new(),
@@ -487,6 +537,7 @@ impl SceneScripts {
             images: options.images.map(Rc::new),
             attachment_poses: Rc::new(RefCell::new(HashMap::new())),
             puppets: Rc::new(RefCell::new(options.puppets.unwrap_or_default())),
+            created_keyframes: Rc::default(),
             general: Vec::new(),
             effect_resets: Vec::new(),
             context,
@@ -501,10 +552,19 @@ impl SceneScripts {
             disabled: false,
             audio_registered: false,
             work_pending: false,
+            started,
+            frametime: 0.0,
+            cursor: Cursor::default(),
         };
         let load = host.deadline.enter();
-        let prepared =
-            host.setup(scene, &original, props, options.screen_resolution).and_then(|()| {
+        let prepared = host
+            .setup(
+                scene,
+                options.authored.unwrap_or(&original[OBJECTS_FIELD]),
+                props,
+                options.screen_resolution,
+            )
+            .and_then(|()| {
                 if let Some(sprites) = options.sprites {
                     host.set_sprites(sprites);
                 }
@@ -519,13 +579,33 @@ impl SceneScripts {
             return Ok(None);
         }
         host.scene = scene.clone();
+        let mut evaluated = Vec::with_capacity(bindings.len());
         for (index, binding) in bindings.iter().enumerate() {
-            if let Err(error) = host.compile(index, binding) {
-                host.disable_module(index);
-                if !host.deadline.exhausted() {
-                    host.diagnostics.push(format!("{}: {error:#}", binding.path));
-                    continue;
+            let properties =
+                host.property_bindings.initial_script(&binding.properties, &host.properties);
+            match host.evaluate(index, binding, &properties) {
+                Ok(()) => evaluated.push(index),
+                Err(error) => {
+                    host.disable_module(index);
+                    if !host.deadline.exhausted() {
+                        host.diagnostics.push(format!("{}: {error:#}", binding.path));
+                        continue;
+                    }
+                    host.stop(format!("{} stopped scripts: {error:#}", binding.path));
                 }
+            }
+            if host.deadline.exhausted() {
+                host.stop(LOAD_BUDGET_EXHAUSTED.to_owned());
+                break;
+            }
+        }
+        for index in evaluated {
+            if host.disabled {
+                break;
+            }
+            let binding = &bindings[index];
+            if let Err(error) = host.init(index, &binding.path) {
+                host.disable_module(index);
                 host.stop(format!("{} stopped scripts: {error:#}", binding.path));
             }
             if host.deadline.exhausted() {
@@ -545,6 +625,7 @@ impl SceneScripts {
             }
         }
         if !host.disabled {
+            host.apply_script_texts();
             host.apply_user_properties();
             host.apply_general_settings();
         }
@@ -570,7 +651,7 @@ impl SceneScripts {
     fn setup(
         &self,
         scene: &Value,
-        original: &Value,
+        authored: &Value,
         props: &crate::model::Properties,
         screen_resolution: Option<[u32; 2]>,
     ) -> Result<()> {
@@ -579,6 +660,7 @@ impl SceneScripts {
         let created = self.created.clone();
         let created_particles = self.created_particles.clone();
         let created_models = self.created_models.clone();
+        let created_sounds = self.created_sounds.clone();
         let images = self.images.clone();
         let deadline = self.deadline.clone();
         let resources_budget = self.deadline.clone();
@@ -612,11 +694,20 @@ impl SceneScripts {
                     Function::new(ctx.clone(), move |json: String, slot: usize| -> String {
                         let result = (|| -> std::result::Result<Vec<f32>, String> {
                             let _work = resources_budget.host().map_err(str::to_owned)?;
+                            let scene = serde_json::from_str::<Value>(&json)
+                                .map_err(|error| error.to_string())?;
+                            let object = &scene[OBJECTS_FIELD][slot];
+                            if crate::model::ImageResources::sound_layer(object) {
+                                if let Some(sound) =
+                                    images.as_ref().and_then(|images| images.sound(object))
+                                {
+                                    created_sounds.borrow_mut().push((slot, sound));
+                                }
+                                return Ok(Vec::new());
+                            }
                             let images = images
                                 .as_ref()
                                 .ok_or_else(|| MISSING_IMAGE_RESOURCES.to_owned())?;
-                            let scene = serde_json::from_str::<Value>(&json)
-                                .map_err(|error| error.to_string())?;
                             if scene[OBJECTS_FIELD][slot].get(MESH_FIELD).is_some() {
                                 let model = images
                                     .load_model(&scene, slot)
@@ -635,9 +726,12 @@ impl SceneScripts {
                                 created_particles.borrow_mut().push((slot, particle));
                                 return Ok(Vec::new());
                             }
-                            let image = images
+                            let Some(image) = images
                                 .load(&scene, slot)
-                                .map_err(|error| format!("SceneScript dynamic image: {error:#}"))?;
+                                .map_err(|error| format!("SceneScript dynamic image: {error:#}"))?
+                            else {
+                                return Ok(Vec::new());
+                            };
                             let times =
                                 image.layer.atlas_frames().map_or_else(Vec::new, |frames| {
                                     frames.iter().map(|frame| frame.time).collect()
@@ -652,6 +746,7 @@ impl SceneScripts {
                 self.bind_models(&ctx)?;
                 self.bind_videos(&ctx)?;
                 self.bind_attachments(&ctx)?;
+                self.bind_keyframes(&ctx)?;
                 ctx.eval::<(), _>(include_str!("bootstrap.js"))?;
                 ctx.globals().set(MATRIX_ATAN2, Function::new(ctx.clone(), libm::atan2)?)?;
                 ctx.eval::<(), _>(include_str!("matrix.js"))?;
@@ -663,10 +758,9 @@ impl SceneScripts {
                 }
                 let setup: Function = ctx.globals().get("__setup")?;
                 let values = self.property_bindings.user_properties(props);
-                let layers: Vec<String> =
-                    original[OBJECTS_FIELD].as_array().map_or_else(Vec::new, |objects| {
-                        objects.iter().map(Value::to_string).collect()
-                    });
+                let layers: Vec<String> = authored.as_array().map_or_else(Vec::new, |objects| {
+                    objects.iter().map(Value::to_string).collect()
+                });
                 setup.call::<_, ()>((
                     layers,
                     resolved.to_string(),
@@ -704,6 +798,42 @@ impl SceneScripts {
                         images.effect_materials(&object).map_err(|error| error.to_string())
                     })();
                 serde_json::to_string(&result).expect("effect materials")
+            })?,
+        )
+    }
+
+    fn bind_keyframes(&self, ctx: &Ctx<'_>) -> rquickjs::Result<()> {
+        let budget = self.deadline.clone();
+        ctx.globals().set(
+            RESOLVE_KEYFRAMES,
+            Function::new(ctx.clone(), move |ctx: Ctx<'_>, json: String| {
+                let resolved = budget.host().map_err(anyhow::Error::msg).and_then(|_work| {
+                    let mut object = serde_json::from_str::<Value>(&json)?;
+                    crate::keyframe::resolve(&mut object)?;
+                    Ok(object.to_string())
+                });
+                resolved.map_err(|error| Exception::throw_message(&ctx, &format!("{error:#}")))
+            })?,
+        )?;
+        let budget = self.deadline.clone();
+        let created = self.created_keyframes.clone();
+        ctx.globals().set(
+            ADOPT_KEYFRAMES,
+            Function::new(ctx.clone(), move |ctx: Ctx<'_>, slot: usize, json: String| {
+                let adopted = budget.host().map_err(anyhow::Error::msg).and_then(|_work| {
+                    let mut object = serde_json::from_str::<Value>(&json)?;
+                    let mut created = created.try_borrow_mut()?;
+                    created.adopt(slot, &mut object)?;
+                    Ok(serde_json::to_string(&created.descriptors())?)
+                });
+                adopted.map_err(|error| Exception::throw_message(&ctx, &format!("{error:#}")))
+            })?,
+        )?;
+        let created = self.created_keyframes.clone();
+        ctx.globals().set(
+            CREATED_CONTROL,
+            Function::new(ctx.clone(), move |index: usize, op: usize, value: f32| {
+                created.borrow().clocks.borrow_mut().command(index, op, value)
             })?,
         )
     }
@@ -836,11 +966,14 @@ impl SceneScripts {
         );
     }
 
-    fn compile(&mut self, index: usize, binding: &source::Binding) -> Result<()> {
-        let mut properties = binding.properties.clone();
-        source::resolve_wrappers(&mut properties, &self.properties);
-        let (has_update, init_error) = self.context.with(|ctx| {
-            let result = (|| -> rquickjs::Result<(bool, Option<anyhow::Error>)> {
+    fn evaluate(
+        &mut self,
+        index: usize,
+        binding: &source::Binding,
+        properties: &Value,
+    ) -> Result<()> {
+        let has_update = self.context.with(|ctx| {
+            let result = (|| -> rquickjs::Result<bool> {
                 let layer = binding.layer.map_or("undefined".to_owned(), |i| format!("__layers[{i}]"));
                 let source = format!("let thisLayer = {layer}; let thisObject = __scriptObject({}); const createScriptProperties = () => __createScriptProperties({properties}, {index});\n{}", serde_json::to_string(&binding.path).unwrap(), binding.source);
                 if binding.source.contains(BONE_WORLD_METHODS) {
@@ -854,23 +987,85 @@ impl SceneScripts {
                 let has_update = namespace.get::<_, rquickjs::Value>("update")?.is_function();
                 let register: Function = ctx.globals().get("__register")?;
                 register.call::<_, ()>((index, namespace, binding.path.as_str()))?;
-                let invoke: Function = ctx.globals().get("__invoke")?;
-                let init_error =
-                    invoke.call::<_, ()>((index, "init")).err().map(|error| js_error(&ctx, &error));
-                Ok((has_update, init_error))
+                Ok(has_update)
             })();
             result.map_err(|e| js_error(&ctx,&e))
         })?;
-        if let Some(error) = init_error {
-            if self.deadline.exhausted() {
-                return Err(error);
-            }
-            self.diagnostics.push(format!("{}: {error:#}", binding.path));
-        }
         if has_update {
             self.updates.push(index);
         }
         Ok(())
+    }
+
+    fn init(&mut self, index: usize, path: &str) -> Result<()> {
+        let failed = self.context.with(|ctx| {
+            ctx.globals()
+                .get::<_, Function>("__invoke")
+                .and_then(|invoke| invoke.call::<_, ()>((index, INIT_EVENT)))
+                .err()
+                .map(|error| js_error(&ctx, &error))
+        });
+        let Some(error) = failed else { return Ok(()) };
+        if self.deadline.exhausted() {
+            return Err(error);
+        }
+        self.diagnostics.push(format!("{path}: {error:#}"));
+        Ok(())
+    }
+
+    fn compile_created(&mut self) -> Result<()> {
+        loop {
+            let pending: String = self.context.with(|ctx| {
+                ctx.globals()
+                    .get::<_, Function>(DRAIN_BINDINGS)
+                    .and_then(|drain| drain.call(()))
+                    .map_err(|error| js_error(&ctx, &error))
+            })?;
+            let pending: Vec<(String, String, Value)> = serde_json::from_str(&pending)?;
+            if pending.is_empty() {
+                return Ok(());
+            }
+            for (path, source, properties) in pending {
+                let index = self.bindings;
+                if index >= MAX_SCRIPT_BINDINGS {
+                    self.diagnostics.push(format!("{path}: {CREATED_BINDING_LIMIT}"));
+                    continue;
+                }
+                self.bindings += 1;
+                let layer = path
+                    .strip_prefix(OBJECTS_PREFIX)
+                    .and_then(|rest| rest.split('/').next().and_then(|slot| slot.parse().ok()));
+                let properties =
+                    self.property_bindings.current_script(&properties, &self.properties);
+                let binding = source::Binding { path, source, layer, properties };
+                let compiled = self
+                    .evaluate(index, &binding, &binding.properties)
+                    .and_then(|()| self.init(index, &binding.path));
+                if let Err(error) = compiled {
+                    self.disable_module(index);
+                    self.diagnostics.push(format!("{}: {error:#}", binding.path));
+                }
+            }
+        }
+    }
+
+    fn apply_script_texts(&mut self) {
+        let texts = self.property_bindings.script_texts(&self.properties);
+        if texts.is_empty() {
+            return;
+        }
+        let json = Value::from(texts).to_string();
+        let _entry = self.deadline.enter();
+        let result = self.context.with(|ctx| {
+            ctx.json_parse(json)
+                .and_then(|texts| {
+                    ctx.globals().get::<_, Function>(SET_SCRIPT_PROPERTIES)?.call::<_, ()>((texts,))
+                })
+                .map_err(|error| js_error(&ctx, &error))
+        });
+        if let Err(error) = result {
+            self.diagnostics.push(format!("applyUserProperties: {error:#}"));
+        }
     }
 
     fn apply_user_properties(&mut self) {
@@ -978,9 +1173,7 @@ impl SceneScripts {
                 ctx.globals().set(
                     TIMELINE_CONTROL,
                     Function::new(ctx.clone(), move |index: usize, op: usize, value: f32| {
-                        crate::keyframe::Control::ALL
-                            .get(op)
-                            .and_then(|op| clocks.borrow_mut().control(index, *op, value))
+                        clocks.borrow_mut().command(index, op, value)
                     })?,
                 )?;
                 ctx.globals().get::<_, Function>("__setKeyframes")?.call::<_, ()>((paths,))
@@ -1008,6 +1201,7 @@ impl SceneScripts {
         let bone_get = self.puppets.clone();
         let bone_set = self.puppets.clone();
         let springs = self.puppets.clone();
+        let physics = self.puppets.clone();
         let morph = self.puppets.clone();
         let shapes = serde_json::to_string(&self.puppets.borrow().morph_descriptors())?;
         self.context
@@ -1105,6 +1299,16 @@ impl SceneScripts {
                     })?,
                 )?;
                 ctx.globals().set(
+                    PUPPET_PHYSICS,
+                    Function::new(
+                        ctx.clone(),
+                        move |slot: usize, bone: Option<u16>, json: String| {
+                            let impulse = serde_json::from_str(&json).ok();
+                            physics.borrow_mut().bone_physics(slot, bone, impulse)
+                        },
+                    )?,
+                )?;
+                ctx.globals().set(
                     PUPPET_MORPH,
                     Function::new(
                         ctx.clone(),
@@ -1158,27 +1362,27 @@ impl SceneScripts {
         self.puppets.borrow().bone_revision(object)
     }
 
-    pub fn sync_keyframes(&mut self, bindings: &crate::keyframe::Bindings) {
-        if self.disabled || bindings.is_empty() {
-            return;
+    pub fn sync_keyframes(&mut self, bindings: &crate::keyframe::Bindings) -> bool {
+        if self.disabled {
+            return false;
+        }
+        let created = self.created_keyframes.clone();
+        let changed = created.borrow_mut().apply(&mut self.scene, bindings.time());
+        let created = created.borrow();
+        if bindings.is_empty() && created.is_empty() {
+            return changed;
         }
         let _entry = self.deadline.enter();
         let result = self.context.with(|ctx| {
-            ctx.globals()
-                .get::<_, Function>("__keyframe")
-                .and_then(|update| {
-                    for (index, values, count) in bindings.values() {
-                        update.call::<_, ()>((
-                            index, values[0], values[1], values[2], values[3], count,
-                        ))?;
-                    }
-                    Ok(())
-                })
+            let globals = ctx.globals();
+            push_keyframes(&globals.get(KEYFRAME_VALUE)?, bindings)
+                .and_then(|()| push_keyframes(&globals.get(CREATED_KEYFRAME_VALUE)?, &created))
                 .map_err(|error| js_error(&ctx, &error))
         });
         if let Err(error) = result {
             self.stop(format!("keyframe values stopped: {error:#}"));
         }
+        changed
     }
 
     pub fn set_sprites(&mut self, sprites: &[(usize, Vec<f32>)]) {
@@ -1314,6 +1518,13 @@ impl SceneScripts {
             .collect()
     }
 
+    pub fn take_created_sounds(&mut self) -> Vec<(usize, crate::sound::SceneSound)> {
+        std::mem::take(&mut *self.created_sounds.borrow_mut())
+            .into_iter()
+            .filter(|(slot, _)| self.created_slots.binary_search(slot).is_ok())
+            .collect()
+    }
+
     pub fn visit_created_passes(&self, mut visit: impl FnMut(&crate::effects::EffectPass)) {
         for (_, model) in self.created_models.borrow().iter() {
             model.layer.materials.iter().for_each(|material| visit(&material.pass));
@@ -1390,7 +1601,9 @@ impl SceneScripts {
                 .map_err(|error| js_error(&ctx, &error))
         })?;
         let released: Vec<usize> = serde_json::from_str(&released)?;
+        let mut timelines = false;
         for slot in released {
+            timelines |= self.created_keyframes.borrow_mut().release(slot);
             if !self.retired_slots.remove(&slot) {
                 return Err(anyhow!("SceneScript released object slot is invalid"));
             }
@@ -1407,7 +1620,16 @@ impl SceneScripts {
             self.effect_resets.retain(|value| *value != slot);
             self.vacant_slots.insert(slot);
         }
-        Ok(())
+        if !timelines {
+            return Ok(());
+        }
+        let descriptors = serde_json::to_string(&self.created_keyframes.borrow().descriptors())?;
+        self.context.with(|ctx| {
+            ctx.globals()
+                .get::<_, Function>(SET_CREATED_KEYFRAMES)
+                .and_then(|refresh| refresh.call::<_, ()>((descriptors,)))
+                .map_err(|error| js_error(&ctx, &error))
+        })
     }
 
     pub fn accept_layer_order(&mut self, order: Vec<usize>) {
@@ -1526,7 +1748,10 @@ impl SceneScripts {
         let result = self.context.with(|ctx| {
             ctx.globals()
                 .get::<_, Function>("__pointer")
-                .and_then(|f| f.call::<_, ()>((position[0], position[1], buttons.to_vec(), hits)))
+                .and_then(|f| {
+                    let (cursor, world) = self.cursor_args(position);
+                    f.call::<_, ()>((cursor, world, buttons.to_vec(), hits))
+                })
                 .map_err(|e| js_error(&ctx, &e))
         });
         if let Err(error) = result {
@@ -1538,15 +1763,42 @@ impl SceneScripts {
 
     pub fn animated(&self) -> bool {
         !self.disabled
-            && (!self.updates.is_empty() || self.work_pending || self.puppets.borrow().animated())
+            && (!self.updates.is_empty()
+                || self.work_pending
+                || self.puppets.borrow().animated()
+                || self.created_keyframes.borrow().animated())
     }
 
     pub fn heap_bytes(&self) -> usize {
         self.runtime.memory_usage().memory_used_size.max(0) as usize
     }
 
+    pub fn set_cursor(&mut self, cursor: Cursor) {
+        self.cursor = cursor;
+    }
+
+    fn cursor_args(&self, pointer: [f32; 2]) -> (Vec<f32>, Option<Vec<f32>>) {
+        let screen = self.cursor.screen.unwrap_or(pointer);
+        (vec![pointer[0], pointer[1], screen[0], screen[1]], self.cursor.world.map(Vec::from))
+    }
+
+    pub fn start_clock(&mut self) {
+        self.started = self.deadline.now();
+    }
+
     pub fn tick(&mut self, time: f32, dt: f32, pointer: [f32; 2]) -> Result<bool> {
         Ok(self.frame(time, dt, pointer, true))
+    }
+
+    fn frametime(&mut self, dt: f32) -> f32 {
+        if dt > 0.0 {
+            self.frametime = dt.clamp(SCENE_FRAME_DT_MIN, SCENE_FRAME_DT_MAX);
+        }
+        if self.frametime > 0.0 {
+            return self.frametime;
+        }
+        let elapsed = self.deadline.now().saturating_duration_since(self.started);
+        elapsed.as_secs_f32().clamp(SCENE_FRAME_DT_MIN, SCENE_FRAME_DT_MAX)
     }
 
     fn frame(&mut self, time: f32, dt: f32, pointer: [f32; 2], updates: bool) -> bool {
@@ -1560,6 +1812,9 @@ impl SceneScripts {
         }
         let ended = self.puppets.borrow_mut().take_ended();
         let events = self.puppets.borrow_mut().take_events();
+        let first = updates && time == 0.0 && dt <= 0.0 && self.frametime <= 0.0;
+        let frametime = if updates { self.frametime(dt) } else { dt };
+        let runtime = if first { frametime } else { time };
         let started = Instant::now();
         let _entry = self.deadline.enter();
         let expected = if updates { self.updates.len() } else { 0 };
@@ -1568,7 +1823,8 @@ impl SceneScripts {
         let result = self.context.clone().with(|ctx| {
             let result = (|| -> rquickjs::Result<()> {
                 let frame: Function = ctx.globals().get("__frame")?;
-                frame.call::<_, ()>((time, dt, pointer[0], pointer[1], updates))?;
+                let (cursor, world) = self.cursor_args(pointer);
+                frame.call::<_, ()>((runtime, dt, frametime, cursor, world, updates))?;
                 if !events.is_empty() {
                     let callback: Function = ctx.globals().get(PUPPET_EVENT)?;
                     for event in events {
@@ -1583,7 +1839,7 @@ impl SceneScripts {
                 }
                 let invoke: Function = ctx.globals().get("__invoke")?;
                 for &index in if updates { &self.updates[..] } else { &[] } {
-                    if Instant::now() >= self.deadline.get() {
+                    if self.deadline.exhausted() {
                         break;
                     }
                     invoked += 1;
@@ -1598,12 +1854,12 @@ impl SceneScripts {
                 if updates {
                     ctx.globals().get::<_, Function>(EMIT_EVENT)?.call::<_, ()>((UPDATE_EVENT,))?;
                 }
-                if Instant::now() >= self.deadline.get() {
+                if self.deadline.exhausted() {
                     return Ok(());
                 }
                 let timers: Function = ctx.globals().get("__tickTimers")?;
                 timers.call::<_, ()>(())?;
-                if Instant::now() >= self.deadline.get() {
+                if self.deadline.exhausted() {
                     return Err(Exception::throw_message(&ctx, JOB_BUDGET_EXHAUSTED));
                 }
                 ctx.globals().get::<_, Function>(RETIRE_LAYERS)?.call::<_, ()>(())
@@ -1671,6 +1927,9 @@ impl SceneScripts {
 
     fn drain(&mut self) -> Result<bool> {
         let _entry = self.deadline.enter();
+        if !self.disabled {
+            self.compile_created()?;
+        }
         let created: String = self.context.with(|ctx| {
             ctx.globals()
                 .get::<_, Function>(DRAIN_CREATED)

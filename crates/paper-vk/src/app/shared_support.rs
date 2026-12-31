@@ -1,6 +1,11 @@
 use super::readiness::signal_ready;
 use super::shared_upload::poll_ignoring_swap;
-use crate::timing::{VideoClock, due};
+pub(super) use crate::decode::SendFrame;
+pub(super) use crate::frame_source::{
+    FrameSlot, draw_source, ensure_frame_slot, is_cpu_frame, is_vulkan_frame, needs_frame_slot,
+    src_of,
+};
+use crate::timing::{PresentLatency, RefreshClock, VideoClock, due};
 use crate::{ctl, decode, vk, wayland};
 use anyhow::{Context, Result};
 use std::time::{Duration, Instant};
@@ -25,7 +30,7 @@ pub(super) fn hold_transition(
 ) -> Result<()> {
     ctl.set_paused(true);
     let frozen_at = ctl.frozen_at;
-    while ctl.paused && !ctl.freeze_pending() && ctl.drawing_photo.is_none() {
+    while ctl.paused && !ctl.freeze_pending() && ctl.take_photo.is_none() {
         if wait(ctl)? {
             break;
         }
@@ -35,12 +40,13 @@ pub(super) fn hold_transition(
     Ok(())
 }
 
-pub(super) struct SendFrame(pub(super) decode::RenderFrame, pub(super) f64);
-
 pub(super) struct FadeState {
     pub(super) drawing: Option<paper_control::DrawingTransition>,
     pub(super) drawing_texture: Option<super::drawing::DrawingTexture>,
+    pub(super) analysis: Option<paper_control::AnalysisTake>,
+    pub(super) analysis_maps: Option<[crate::vk::AnalysisMaps; 2]>,
     pub(super) rx: std::sync::mpsc::Receiver<SendFrame>,
+    pub(super) skip: decode::SkipAhead,
     pub(super) abort: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub(super) worker: Option<std::thread::JoinHandle<()>>,
     pub(super) cur: (decode::RenderFrame, f64),
@@ -49,15 +55,24 @@ pub(super) struct FadeState {
     pub(super) speed: f64,
     pub(super) t0: Instant,
     pub(super) dur_ms: u64,
+    pub(super) timing: paper_control::transitions::TakeTiming,
     pub(super) uvs: Vec<[f32; 4]>,
     pub(super) style: Option<i32>,
     pub(super) effect: Option<usize>,
+    pub(super) seed: f32,
     pub(super) still_b: bool,
     pub(super) first_frame: bool,
+    pub(super) not_before_ms: Option<u64>,
     pub(super) path: String,
+    pub(super) timeline: Option<decode::Timeline>,
+    pub(super) span: Option<(f64, f64)>,
 }
 
 impl FadeState {
+    pub(super) fn holds_photos(&self) -> bool {
+        self.drawing.is_some() || self.analysis.is_some()
+    }
+
     pub(super) fn cancel(mut self) {
         self.abort.store(true, std::sync::atomic::Ordering::Relaxed);
         drop(self.rx);
@@ -92,18 +107,37 @@ impl FadeState {
         if self.dur_ms == 0 {
             return 1.0;
         }
-        (self.t0.elapsed().as_millis() as f32 / self.dur_ms as f32).clamp(0.0, 1.0)
+        self.timing.progress((self.t0.elapsed().as_millis() as f32 / self.dur_ms as f32).min(1.0))
     }
 
     pub(super) fn note_committed(&mut self, presented_at: Instant) {
         if self.first_frame {
-            self.t0 = presented_at;
+            let pulled = Instant::now();
+            if let Some(timeline) = self.timeline.take() {
+                self.catch_up(timeline);
+            }
+            self.t0 = presented_at + pulled.elapsed();
             self.pts0 = self.cur.1;
         }
         self.first_frame = false;
     }
+
+    fn catch_up(&mut self, timeline: decode::Timeline) {
+        let mut chased = None;
+        while timeline.behind(self.cur.1, Instant::now()) {
+            let Some(left) = decode::chase_left(&mut chased, Instant::now()) else {
+                return;
+            };
+            let next = self.queued.take().or_else(|| {
+                self.rx.recv_timeout(left).ok().map(|SendFrame(frame, pts)| (frame, pts))
+            });
+            let Some(next) = next else {
+                return;
+            };
+            self.cur = next;
+        }
+    }
 }
-unsafe impl Send for SendFrame {}
 
 pub(super) fn run_shared_vsync(
     target: &mut wayland::Target,
@@ -113,14 +147,21 @@ pub(super) fn run_shared_vsync(
     mut ctl: ctl::Ctl,
 ) -> Result<()> {
     let speed = env_speed();
+    let mut refresh = RefreshClock::new(target.refresh_period_at(0));
     tracing::info!(
-        "skwd-wall-vk: vsync-locked presentation, display-clock advance, speed {speed}x"
+        "skwd-wall-vk: vsync-locked presentation, display-clock advance, speed {speed}x, refresh {:.2} Hz",
+        refresh.period().recip()
     );
-    let (tx, rx) = std::sync::mpsc::sync_channel::<SendFrame>(1);
-    decode_thread(dec, tx, "decode thread");
+    let loop_length = dec.loop_length();
+    let origin = dec.origin();
+    let mut playhead = crate::playhead::Report::new(origin, loop_length, speed);
+    ctl.clock.set_timeline(loop_length, speed);
+    let Feed { rx, .. } = Feed::start(dec, "decode thread");
     let SendFrame(frame, pts) = rx.recv().context("first frame")?;
-    let mut vclock = VideoClock::new(pts);
-    let mut refresh_period = 1.0 / 144.0;
+    let mut vclock = VideoClock::new(pts, loop_length);
+    let mut latency = PresentLatency::default();
+    ctl.clock.align(pts - origin, paper_control::monotonic_ns());
+    let mut step = refresh.period();
     let mut current = (frame, pts);
     let mut slot: Option<FrameSlot> = None;
     let mut pending: Option<(decode::RenderFrame, f64)> = None;
@@ -142,25 +183,35 @@ pub(super) fn run_shared_vsync(
         let idle_should_pause = target.app.idle && draws > 0;
         if !idle_should_pause && idle_paused {
             idle_paused = false;
-            if let Some(audio) = &mut ctl.audio {
-                audio.set_pause(ctl.paused);
-            }
+            ctl.idle(false);
         }
         if (draws > 0 && ctl.paused && !ctl.freeze_pending()) || idle_should_pause {
             if idle_should_pause && !idle_paused {
                 idle_paused = true;
-                if let Some(audio) = &mut ctl.audio {
-                    audio.set_pause(true);
-                }
+                ctl.idle(true);
             }
+            playhead.hold();
             target.dispatch_wait_events(Instant::now() + Duration::from_secs(30))?;
             continue;
         }
-        vclock.tick(refresh_period, speed);
+        vclock.tick(step, speed);
+        let now = paper_control::monotonic_ns();
+        let refresh_ns = (refresh.period() * paper_audio::NANOS_PER_SECOND) as u64;
+        latency.presented(target.app.surfaces[0].feedbacks.drain(..), refresh_ns);
+        let ahead = latency.ahead(&ctl.clock, vclock.aim() - origin, now) * speed;
+        vclock.follow(ahead, refresh.period() * speed);
         advanced += pump_frames(&rx, &mut pending, &mut current, &mut vclock)?;
+        let requested = target.request_presentation_feedback_at(0);
         draw_source(renderer, &mut slot, &current.0, current.1, uv)?;
+        if requested {
+            latency.drawn(now);
+        }
+        playhead.shown(current.1, paper_control::monotonic_ns());
         draws += 1;
-        timing_tick(&mut refresh_period, &mut last_draw, &mut intervals, timing);
+        if refresh.report(target.presented_period_at(0)) {
+            tracing::info!("skwd-wall-vk: presented refresh {:.2} Hz", refresh.period().recip());
+        }
+        step = timing_tick(&mut refresh, &mut last_draw, &mut intervals, timing);
         if draws == 1 {
             tracing::info!("skwd-wall-vk: first vsync-locked frame presented");
             signal_ready();
@@ -203,192 +254,61 @@ pub(super) fn env_speed() -> f64 {
         .unwrap_or(1.0)
 }
 
-pub(super) fn decode_thread(
+pub(super) fn wait_until_due(
+    target: &mut wayland::Target,
+    ctl: &ctl::Ctl,
+    due: Instant,
+) -> Result<bool> {
+    loop {
+        let now = Instant::now();
+        if now >= due || target.app.closed {
+            return Ok(true);
+        }
+        target.dispatch_until(due.min(now + crate::timing::LAG_LIMIT))?;
+        if ctl.pending() {
+            return Ok(false);
+        }
+    }
+}
+
+pub(super) struct Feed {
+    pub(super) rx: std::sync::mpsc::Receiver<SendFrame>,
+    pub(super) skip: decode::SkipAhead,
+}
+
+impl Feed {
+    pub(super) fn start(dec: decode::AnyDecoder, tag: &'static str) -> Self {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<SendFrame>(1);
+        let skip = decode::SkipAhead::default();
+        let seeks = skip.clone();
+        std::thread::spawn(move || decode_frames(dec, &tx, tag, &seeks));
+        Self { rx, skip }
+    }
+}
+
+pub(super) fn decode_frames(
     mut dec: decode::AnyDecoder,
-    tx: std::sync::mpsc::SyncSender<SendFrame>,
-    tag: &'static str,
+    tx: &std::sync::mpsc::SyncSender<SendFrame>,
+    tag: &str,
+    skip: &decode::SkipAhead,
 ) {
-    std::thread::spawn(move || {
-        loop {
-            match dec.next_render() {
-                Ok((frame, pts)) => {
-                    if tx.send(SendFrame(frame, pts)).is_err() {
-                        return;
-                    }
-                }
-                Err(err) => {
-                    tracing::info!("skwd-wall-vk: {tag}: {err:?}");
+    let mut seeking = true;
+    loop {
+        if seeking && let Err(error) = skip.apply(&mut dec) {
+            tracing::warn!("skwd-wall-vk: {tag}: catch-up seek failed, playing on: {error:#}");
+            seeking = false;
+        }
+        match dec.next_render() {
+            Ok((frame, pts)) => {
+                if tx.send(SendFrame(frame, pts)).is_err() {
                     return;
                 }
             }
-        }
-    });
-}
-
-enum FrameBacking {
-    Upload(vk::UploadPath),
-    Imported(vk::FrameImages),
-}
-
-pub(super) struct FrameSlot {
-    backing: FrameBacking,
-    pub(super) pts: f64,
-    pub(super) dims: (u32, u32),
-}
-
-impl FrameSlot {
-    pub(super) fn destroy(self, renderer: &vk::Renderer) {
-        match self.backing {
-            FrameBacking::Upload(upload) => renderer.destroy_upload_path(upload),
-            FrameBacking::Imported(frame) => renderer.destroy_frame(frame),
-        }
-    }
-
-    pub(super) fn imported(&self) -> bool {
-        matches!(self.backing, FrameBacking::Imported(_))
-    }
-
-    fn source(&self) -> vk::Src<'_> {
-        match &self.backing {
-            FrameBacking::Upload(upload) => vk::Src::Views(upload.luma_view, upload.chroma_view),
-            FrameBacking::Imported(frame) => vk::Src::Imported(frame),
-        }
-    }
-}
-
-pub(super) fn is_vulkan_frame(frame: &ffmpeg_the_third::frame::Video) -> bool {
-    frame.format() == ffmpeg_the_third::format::Pixel::VULKAN
-}
-
-pub(super) fn is_vaapi_frame(frame: &ffmpeg_the_third::frame::Video) -> bool {
-    frame.format() == ffmpeg_the_third::format::Pixel::VAAPI
-}
-
-pub(super) fn is_cpu_frame(frame: &ffmpeg_the_third::frame::Video) -> bool {
-    !is_vulkan_frame(frame) && !is_vaapi_frame(frame)
-}
-
-pub(super) fn needs_frame_slot(frame: &ffmpeg_the_third::frame::Video) -> bool {
-    !is_vulkan_frame(frame)
-}
-
-pub(super) fn src_of<'a>(
-    frame: &'a decode::RenderFrame,
-    slot: Option<&'a FrameSlot>,
-) -> vk::Src<'a> {
-    if needs_frame_slot(frame)
-        && let Some(slot) = slot
-    {
-        return slot.source();
-    }
-    vk::Src::Avvk(frame)
-}
-
-fn try_import_vaapi(
-    rend: &vk::Renderer,
-    frame: &decode::RenderFrame,
-    dims: (u32, u32),
-) -> Result<vk::FrameImages> {
-    let mapped = frame.mapped_frame().context("VAAPI frame has no DRM-PRIME mapping")?;
-    mapped.wait_ready()?;
-    rend.import_nv12(dims.0, dims.1, &mapped.luma, &mapped.chroma)
-        .context("import VAAPI DRM-PRIME frame")
-}
-
-fn upload_cpu(
-    slot: &mut Option<FrameSlot>,
-    rend: &vk::Renderer,
-    frame: &ffmpeg_the_third::frame::Video,
-    pts: f64,
-) -> Result<()> {
-    let dims = (frame.width(), frame.height());
-    if !slot
-        .as_ref()
-        .is_some_and(|slot| slot.dims == dims && matches!(slot.backing, FrameBacking::Upload(_)))
-    {
-        if let Some(stale) = slot.take() {
-            stale.destroy(rend);
-        }
-        *slot = Some(FrameSlot {
-            backing: FrameBacking::Upload(rend.create_upload_path(dims.0, dims.1)?),
-            pts: f64::NEG_INFINITY,
-            dims,
-        });
-    }
-    let Some(FrameSlot { backing: FrameBacking::Upload(upload), pts: uploaded_pts, .. }) = slot
-    else {
-        return Err(anyhow::anyhow!("upload slot unavailable"));
-    };
-    if *uploaded_pts != pts {
-        rend.upload_nv12(upload, frame.data(0), frame.stride(0), frame.data(1), frame.stride(1))?;
-        *uploaded_pts = pts;
-    }
-    Ok(())
-}
-
-pub(super) fn ensure_frame_slot(
-    slot: &mut Option<FrameSlot>,
-    rend: &vk::Renderer,
-    frame: &decode::RenderFrame,
-    pts: f64,
-) -> Result<()> {
-    if !is_vaapi_frame(frame) {
-        return upload_cpu(slot, rend, frame, pts);
-    }
-    let dims = (frame.width(), frame.height());
-    if slot
-        .as_ref()
-        .is_some_and(|slot| slot.dims == dims && matches!(slot.backing, FrameBacking::Upload(_)))
-    {
-        let transferred = decode::transfer_hardware_nv12(frame.video())?;
-        return upload_cpu(slot, rend, &transferred, pts);
-    }
-    if slot.as_ref().is_some_and(|slot| slot.pts == pts && slot.dims == dims) {
-        return Ok(());
-    }
-    if let Some(stale) = slot.take() {
-        stale.destroy(rend);
-    }
-    match try_import_vaapi(rend, frame, dims) {
-        Ok(imported) => {
-            static LOGGED: std::sync::atomic::AtomicBool =
-                std::sync::atomic::AtomicBool::new(false);
-            if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                tracing::info!(
-                    target: "skwd_wall::video_path",
-                    "skwd-wall-vk: path = VAAPI DRM-PRIME -> Vulkan import"
-                );
+            Err(err) => {
+                tracing::info!("skwd-wall-vk: {tag}: {err:?}");
+                return;
             }
-            *slot = Some(FrameSlot { backing: FrameBacking::Imported(imported), pts, dims });
-            Ok(())
         }
-        Err(error) => {
-            tracing::info!(
-                target: "skwd_wall::video_path",
-                "skwd-wall-vk: VAAPI DRM-PRIME import unavailable ({error:#}), using CPU transfer"
-            );
-            let transferred = decode::transfer_hardware_nv12(frame.video())?;
-            upload_cpu(slot, rend, &transferred, pts)
-        }
-    }
-}
-
-pub(super) fn draw_source(
-    renderer: &mut vk::Renderer,
-    slot: &mut Option<FrameSlot>,
-    frame: &decode::RenderFrame,
-    pts: f64,
-    uv: [f32; 4],
-) -> Result<()> {
-    if is_vulkan_frame(frame) {
-        return renderer.draw_avvk(frame.video(), uv);
-    }
-    ensure_frame_slot(slot, renderer, frame, pts)?;
-    match &slot.as_ref().context("frame slot")?.backing {
-        FrameBacking::Upload(upload) => {
-            renderer.draw_views(upload.luma_view, upload.chroma_view, uv, false)
-        }
-        FrameBacking::Imported(frame) => renderer.draw(frame, uv),
     }
 }
 
@@ -464,21 +384,19 @@ pub(super) fn pump_frames(
 }
 
 pub(super) fn timing_tick(
-    refresh_period: &mut f64,
+    refresh: &mut RefreshClock,
     last_draw: &mut Option<Instant>,
     intervals: &mut Vec<f64>,
     timing: bool,
-) {
+) -> f64 {
     let now = Instant::now();
-    if let Some(prev) = *last_draw {
+    let step = last_draw.map_or(refresh.period(), |prev| {
         let secs = now.duration_since(prev).as_secs_f64();
-        if (secs - *refresh_period).abs() < *refresh_period * 0.2 {
-            *refresh_period = *refresh_period * 0.995 + secs * 0.005;
-        }
         if timing {
             intervals.push(secs * 1000.0);
         }
-    }
+        refresh.step(secs)
+    });
     *last_draw = Some(now);
     if timing && intervals.len() >= 720 {
         intervals.sort_by(f64::total_cmp);
@@ -492,10 +410,11 @@ pub(super) fn timing_tick(
             pct(0.90),
             pct(0.99),
             iv[iv.len() - 1],
-            *refresh_period * 1000.0
+            refresh.period() * 1000.0
         );
         intervals.clear();
     }
+    step
 }
 
 #[cfg(test)]
@@ -511,6 +430,7 @@ mod transition_tests {
         tx.send(SendFrame(frame(1.0).0, 1.0)).unwrap();
         FadeState {
             rx,
+            skip: decode::SkipAhead::default(),
             abort: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             worker: None,
             cur: frame(0.0),
@@ -519,15 +439,85 @@ mod transition_tests {
             speed: 1.0,
             t0: Instant::now() - staged_for,
             dur_ms: 600,
+            timing: paper_control::transitions::TakeTiming::Full,
             uvs: Vec::new(),
             style: None,
             effect: None,
+            seed: 0.0,
             drawing: None,
             drawing_texture: None,
+            analysis: None,
+            analysis_maps: None,
             still_b: false,
             first_frame: true,
+            not_before_ms: None,
             path: String::new(),
+            timeline: None,
+            span: None,
         }
+    }
+
+    fn anchored(rx: std::sync::mpsc::Receiver<SendFrame>, late: Duration) -> FadeState {
+        let start =
+            paper_audio::Start { seconds: SWAP_START, anchor: Instant::now().checked_sub(late) };
+        FadeState {
+            rx,
+            cur: frame(SWAP_START),
+            timeline: Some(decode::Timeline { start, origin: 0.0, duration: SWAP_DURATION }),
+            ..state(Duration::ZERO)
+        }
+    }
+
+    fn anchored_state(late: Duration) -> FadeState {
+        let (tx, rx) = std::sync::mpsc::sync_channel(SWAP_FRAMES);
+        for index in 1..=SWAP_FRAMES {
+            let pts = SWAP_START + index as f64 / SWAP_RATE;
+            tx.send(SendFrame(frame(pts).0, pts)).unwrap();
+        }
+        anchored(rx, late)
+    }
+
+    const SWAP_FRAMES: usize = 12;
+    const SWAP_START: f64 = 2.0;
+    const SWAP_RATE: f64 = 30.0;
+    const SWAP_DURATION: f64 = 10.0;
+    const SWAP_SLACK: Duration = Duration::from_millis(100);
+
+    #[test]
+    fn swap_commit_catches_up() {
+        let late = Duration::from_millis(150);
+        let began = Instant::now();
+        let mut fade = anchored_state(late);
+        fade.note_committed(Instant::now());
+        let target = SWAP_START + late.as_secs_f64();
+        let latest = target + began.elapsed().as_secs_f64() + SWAP_RATE.recip();
+        let shown = fade.cur.1;
+        assert!(shown + decode::PTS_TOLERANCE >= target && shown <= latest, "{shown} by {latest}");
+        assert_eq!(fade.pts0, shown);
+    }
+
+    #[test]
+    fn silent_decoder_bounded() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let mut fade = anchored(rx, Duration::from_millis(150));
+        let sender = std::thread::spawn(move || {
+            std::thread::sleep(decode::LEAD_IN_LIMIT * 4);
+            drop(tx);
+        });
+        let began = Instant::now();
+        fade.note_committed(Instant::now());
+        let waited = began.elapsed();
+        sender.join().unwrap();
+        assert!(waited < decode::LEAD_IN_LIMIT + SWAP_SLACK, "{waited:?}");
+        assert_eq!(fade.cur.1, SWAP_START);
+    }
+
+    #[test]
+    fn unanchored_swap_unmoved() {
+        let mut fade = anchored_state(Duration::from_millis(150));
+        fade.timeline = None;
+        fade.note_committed(Instant::now());
+        assert_eq!(fade.cur.1, SWAP_START);
     }
 
     #[test]
@@ -542,6 +532,20 @@ mod transition_tests {
     }
 
     #[test]
+    fn fade_uses_reveal_clock() {
+        let mut fade = state(Duration::from_millis(7500));
+        fade.first_frame = false;
+        fade.dur_ms = 10_000;
+        fade.timing = paper_control::transitions::TakeTiming::for_snapshot(
+            paper_control::SourceKind::Video,
+            Some(&paper_control::TransitionPolicy::default()),
+        );
+        assert_eq!(fade.progress(None), 1.0);
+        fade.timing = paper_control::transitions::TakeTiming::Full;
+        assert!(fade.progress(None) < 0.8);
+    }
+
+    #[test]
     fn held_photo_keeps_clock() {
         let mut fade = Some(state(Duration::from_secs(8)));
         let started = fade.as_ref().unwrap().t0;
@@ -552,7 +556,7 @@ mod transition_tests {
         hold_transition(&mut ctl, &mut fade, |_| {
             polls += 1;
             assert_eq!(polls, 1);
-            sender.send(paper_control::PaperCommand::drawing_photo("/cache/new.ppm")).unwrap();
+            sender.send(paper_control::PaperCommand::take_photo("/cache/new.ppm")).unwrap();
             sender.send(paper_control::PaperCommand::snapshot("/cache/ack.ppm", "DP-1")).unwrap();
             Ok(false)
         })

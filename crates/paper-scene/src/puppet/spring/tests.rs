@@ -7,29 +7,70 @@ pub(super) fn close(left: &[f32], right: &[f32]) -> bool {
 
 #[test]
 fn release_order() {
-    let parameters = Translation { stiffness: 8.0, friction: 2.0, inertia: 0.5, maximum: 0.0 };
+    let parameters = Translation {
+        stiffness: 8.0,
+        friction: 2.0,
+        inertia: 0.5,
+        maximum: 0.0,
+        locked: [false; 3],
+    };
     let mut state = State::default();
-    let first = state.step(parameters, 0.125, [0.0; 3], [8.0, 0.0, 0.0], 1.0);
-    assert_eq!(first, [3.5, 0.0, 0.0]);
-    assert_eq!(state.velocity, [-3.0, 0.0, 0.0]);
-    let second = state.step(parameters, 0.125, [0.0; 3], first, 1.0);
-    assert_eq!(second, [2.6875, 0.0, 0.0]);
-    assert_eq!(state.velocity, [-4.875, 0.0, 0.0]);
+    let first = state.step(parameters, 0.125, &crate::matrix::IDENTITY, [8.0, 0.0, 0.0], 1.0);
+    assert!(close(&first, &[3.757_576, 0.0, 0.0]), "{first:?}");
+    assert!(close(&state.velocity, &[-2.909_091, 0.0, 0.0]), "{:?}", state.velocity);
+    let second = state.step(parameters, 0.125, &crate::matrix::IDENTITY, first, 1.0);
+    assert!(close(&second, &[3.177_227, 0.0, 0.0]), "{second:?}");
+    assert!(close(&state.velocity, &[-4.782_369, 0.0, 0.0]), "{:?}", state.velocity);
 }
 
 #[test]
 fn displacement_limit() {
-    let parameters = Translation { stiffness: 8.0, friction: 2.0, inertia: 0.5, maximum: 2.0 };
+    let parameters = Translation {
+        stiffness: 8.0,
+        friction: 2.0,
+        inertia: 0.5,
+        maximum: 2.0,
+        locked: [false; 3],
+    };
     let mut state = State::default();
-    assert_eq!(state.step(parameters, 0.125, [0.0; 3], [8.0, 0.0, 0.0], 1.0), [2.0, 0.0, 0.0]);
-    assert_eq!(state.velocity, [-3.0, 0.0, 0.0]);
+    assert_eq!(
+        state.step(parameters, 0.125, &crate::matrix::IDENTITY, [8.0, 0.0, 0.0], 1.0),
+        [2.0, 0.0, 0.0]
+    );
+    assert!(close(&state.velocity, &[-2.909_091, 0.0, 0.0]), "{:?}", state.velocity);
+}
+
+#[test]
+fn clamp_drops_outward_velocity() {
+    let parameters = Translation {
+        stiffness: 0.0,
+        friction: 0.0,
+        inertia: 0.0,
+        maximum: 2.0,
+        locked: [false; 3],
+    };
+    let mut state = State { offset: [0.0; 3], velocity: [40.0, 30.0, 0.0] };
+    let moved = state.step(parameters, 0.125, &crate::matrix::IDENTITY, [0.0; 3], 1.0);
+    assert!(close(&moved, &[1.6, 1.2, 0.0]), "{moved:?}");
+    assert!(close(&state.velocity, &[0.0; 3]), "{:?}", state.velocity);
+    let mut inward = State { offset: [3.0, 0.0, 0.0], velocity: [-1.0, 4.0, 0.0] };
+    inward.step(parameters, 0.0, &crate::matrix::IDENTITY, [3.0, 0.0, 0.0], 1.0);
+    assert_eq!(inward.offset, [2.0, 0.0, 0.0]);
+    assert_eq!(inward.velocity, [-1.0, 4.0, 0.0]);
 }
 
 #[test]
 fn saturated_damping() {
-    let parameters = Translation { stiffness: 8.0, friction: 16.0, inertia: 0.5, maximum: 0.0 };
+    let parameters = Translation {
+        stiffness: 8.0,
+        friction: 16.0,
+        inertia: 0.5,
+        maximum: 0.0,
+        locked: [false; 3],
+    };
     let mut state = State::default();
-    assert_eq!(state.step(parameters, 0.125, [0.0; 3], [8.0, 0.0, 0.0], 1.0), [3.5, 0.0, 0.0]);
+    let moved = state.step(parameters, 0.125, &crate::matrix::IDENTITY, [8.0, 0.0, 0.0], 1.0);
+    assert!(close(&moved, &[3.757_576, 0.0, 0.0]), "{moved:?}");
     assert_eq!(state.velocity, [0.0; 3]);
 }
 
@@ -44,7 +85,7 @@ fn reflected_scale() {
 
 #[test]
 fn resting_hierarchy_storage() {
-    let mesh = crate::puppet::tests::hierarchy_fixture();
+    let mut mesh = crate::puppet::tests::hierarchy_fixture();
     let definitions = [super::Definition {
         bone: 0,
         translation: Some(Translation {
@@ -52,10 +93,12 @@ fn resting_hierarchy_storage() {
             friction: 2.0,
             inertia: 0.5,
             maximum: 2.0,
+            locked: [false; 3],
         }),
         rotation: None,
         gravity: None,
     }];
+    mesh.springs = definitions.to_vec();
     let mut spring = super::Simulation::new(mesh.bones.len(), &definitions);
     let storage = (spring.particles.as_ptr(), spring.corrections.as_ptr());
     let owner = crate::matrix::model_matrix([100.0, 200.0, 7.0], [2.0, 3.0, 1.0], [0.0; 3]);
@@ -65,10 +108,14 @@ fn resting_hierarchy_storage() {
     for _ in 0..100 {
         world.copy_from_slice(&initial);
         spring.step(
-            &definitions,
-            &mesh.bones,
+            &mesh,
             &mut world,
-            &super::Frame { dt: 0.125, owner: &owner, scale: super::owner_scale(&owner) },
+            &super::Frame {
+                dt: 0.125,
+                owner: &owner,
+                scale: super::owner_scale(&owner),
+                samples: &[],
+            },
         );
         assert_eq!(world, initial);
         assert_eq!((spring.particles.as_ptr(), spring.corrections.as_ptr()), storage);
@@ -77,7 +124,7 @@ fn resting_hierarchy_storage() {
 
 #[test]
 fn damping_overflow_rejected() {
-    let mesh = crate::puppet::tests::hierarchy_fixture();
+    let mut mesh = crate::puppet::tests::hierarchy_fixture();
     let definitions = [super::Definition {
         bone: 0,
         translation: Some(Translation {
@@ -85,10 +132,12 @@ fn damping_overflow_rejected() {
             friction: -f32::MAX,
             inertia: 0.5,
             maximum: 2.0,
+            locked: [false; 3],
         }),
         rotation: None,
         gravity: None,
     }];
+    mesh.springs = definitions.to_vec();
     let mut spring = super::Simulation::new(mesh.bones.len(), &definitions);
     spring.particles[0].basis =
         Some(crate::matrix::model_matrix([80.0, 0.0, 0.0], [1.0; 3], [0.0; 3]));
@@ -96,10 +145,9 @@ fn damping_overflow_rejected() {
     let mut world = Vec::new();
     crate::puppet::sampled_world(&mesh, &[], &mut world, None).unwrap();
     assert!(!spring.step(
-        &definitions,
-        &mesh.bones,
+        &mesh,
         &mut world,
-        &super::Frame { dt: 0.125, owner: &owner, scale: 1.0 }
+        &super::Frame { dt: 0.125, owner: &owner, scale: 1.0, samples: &[] }
     ));
     assert!(spring.particles[0].state.offset.iter().all(|value| value.is_finite()));
     assert!(spring.particles[0].state.velocity.iter().any(|value| !value.is_finite()));
@@ -108,7 +156,7 @@ fn damping_overflow_rejected() {
 #[test]
 fn animated_spring_rates() {
     use crate::puppet::{AnimationLayer, layer_samples, sampled_world, skin_samples};
-    let mesh = crate::puppet::parse(&crate::puppet::tests::fixture()).unwrap();
+    let mut mesh = crate::puppet::parse(&crate::puppet::tests::fixture()).unwrap();
     let definitions = [super::Definition {
         bone: 0,
         translation: Some(Translation {
@@ -116,6 +164,7 @@ fn animated_spring_rates() {
             friction: 0.0,
             inertia: 0.5,
             maximum: 0.0,
+            locked: [false; 3],
         }),
         rotation: None,
         gravity: None,
@@ -123,6 +172,7 @@ fn animated_spring_rates() {
     let owner = crate::matrix::model_matrix([0.0; 3], [1.0; 3], [0.0; 3]);
     for (rate, expected) in [(0.0, 0.0), (0.5, 2.5), (2.0, 10.0)] {
         let layers = [AnimationLayer { visible: true, id: 1, rate, blend: 1.0, additive: true }];
+        mesh.springs = definitions.to_vec();
         let mut spring = super::Simulation::new(mesh.bones.len(), &definitions);
         let mut world = Vec::new();
         for time in [0.0, 1.0 / 60.0] {
@@ -130,10 +180,9 @@ fn animated_spring_rates() {
             let mut pose = skin_samples(&mesh, &samples);
             sampled_world(&mesh, &samples, &mut world, None).unwrap();
             assert!(spring.step(
-                &definitions,
-                &mesh.bones,
+                &mesh,
                 &mut world,
-                &super::Frame { dt: 1.0 / 60.0, owner: &owner, scale: 1.0 }
+                &super::Frame { dt: 1.0 / 60.0, owner: &owner, scale: 1.0, samples: &[] }
             ));
             assert!(spring.skin(&mesh, &mut pose));
             if time > 0.0 {
@@ -146,7 +195,7 @@ fn animated_spring_rates() {
 
 #[test]
 fn changed_owner_scope() {
-    let mesh = crate::puppet::tests::hierarchy_fixture();
+    let mut mesh = crate::puppet::tests::hierarchy_fixture();
     let definitions = [super::Definition {
         bone: 0,
         translation: Some(Translation {
@@ -154,10 +203,12 @@ fn changed_owner_scope() {
             friction: 2.0,
             inertia: 0.5,
             maximum: 2.0,
+            locked: [false; 3],
         }),
         rotation: None,
         gravity: None,
     }];
+    mesh.springs = definitions.to_vec();
     let mut spring = super::Simulation::new(mesh.bones.len(), &definitions);
     let mut world = Vec::new();
     for (angles, supported) in [
@@ -170,20 +221,23 @@ fn changed_owner_scope() {
         crate::puppet::sampled_world(&mesh, &[], &mut world, None).unwrap();
         assert_eq!(super::owner_supported(&owner), supported);
         assert!(spring.step(
-            &definitions,
-            &mesh.bones,
+            &mesh,
             &mut world,
-            &super::Frame { dt: 0.125, owner: &owner, scale: super::owner_scale(&owner) }
+            &super::Frame {
+                dt: 0.125,
+                owner: &owner,
+                scale: super::owner_scale(&owner),
+                samples: &[]
+            }
         ));
     }
     let mut projective = crate::matrix::IDENTITY;
     projective[3] = 0.5;
     let before = world.clone();
     assert!(!spring.step(
-        &definitions,
-        &mesh.bones,
+        &mesh,
         &mut world,
-        &super::Frame { dt: 0.125, owner: &projective, scale: 1.0 }
+        &super::Frame { dt: 0.125, owner: &projective, scale: 1.0, samples: &[] }
     ));
     assert_eq!(world, before);
 }
@@ -214,16 +268,19 @@ fn engine_switch_rules() {
         r#"{"se":false,"t":true,"r":false,"re":false}"#,
         r#"{"re":true,"ge":true,"la":true,"lt":true}"#,
         r#"{"r":true,"ikg":true,"ikr":true,"ikse":true,"raz":true,"tax":true}"#,
+        r#"{"ik":true}"#,
+        r#"{"ikce":true}"#,
     ] {
         assert!(matches!(super::constraint(inert), super::Constraint::Inactive), "{inert}");
     }
-    for unsupported in [r#"{"ik":true}"#, r#"{"ikce":true}"#, r#"{"se":true,"t":true}"#] {
-        assert!(matches!(super::constraint(unsupported), super::Constraint::Unsupported));
-    }
+    assert!(matches!(super::constraint(r#"{"se":true,"t":true}"#), super::Constraint::Unsupported));
     for extra in [
         serde_json::json!({"future":true,"la":true,"lt":true,"ikg":true}),
         serde_json::json!({"tax":false,"tay":null,"taz":true}),
         serde_json::json!({"tax":false,"tay":true}),
+        serde_json::json!({"ik":true,"ikse":true}),
+        serde_json::json!({"ikce":true}),
+        serde_json::json!({"tax":false,"tay":true,"taz":true}),
     ] {
         assert!(
             matches!(
@@ -237,9 +294,6 @@ fn engine_switch_rules() {
         serde_json::json!({"r":true}),
         serde_json::json!({"ge":true}),
         serde_json::json!({"ge":true,"gd":"1 2"}),
-        serde_json::json!({"ik":true,"ikse":true}),
-        serde_json::json!({"ikce":true}),
-        serde_json::json!({"tax":false,"tay":true,"taz":true}),
     ] {
         assert!(matches!(with(extra.clone()), super::Constraint::Unsupported), "{extra}");
     }
@@ -247,6 +301,26 @@ fn engine_switch_rules() {
         let mut metadata = translation.clone();
         metadata.as_object_mut().unwrap().remove(missing);
         assert!(matches!(super::constraint(&metadata.to_string()), super::Constraint::Unsupported));
+    }
+}
+
+#[test]
+fn inertia_clamps() {
+    for (inertia, expected) in [(150, 0.0), (-50, 1.0), (30, 0.7)] {
+        let metadata = serde_json::json!({
+            "se":true,"t":true,"ts":200,"tf":10,"ti":inertia,"tm":200,
+            "r":true,"rs":50,"rf":40,"ri":inertia,"tp":"0 1000 0"
+        });
+        let super::Constraint::Spring {
+            translation: Some(translation),
+            rotation: Some(rotation),
+            ..
+        } = super::constraint(&metadata.to_string())
+        else {
+            panic!("{metadata}")
+        };
+        assert!((translation.inertia - expected).abs() < 1e-6, "{inertia}");
+        assert!((rotation.inertia - expected).abs() < 1e-6, "{inertia}");
     }
 }
 
@@ -274,6 +348,7 @@ fn rotation_spring_parse() {
             tip: [0.0, 1000.0, 0.0],
             locked: [true, true, false],
             limits: None,
+            torque: None,
             rigid: false,
         }
     );
@@ -292,7 +367,6 @@ fn rotation_spring_parse() {
 #[test]
 fn rotation_spring_rejects() {
     for extra in [
-        serde_json::json!({"lt":true}),
         serde_json::json!({"la":true,"lamin":null}),
         serde_json::json!({"tp":"0 1000"}),
         serde_json::json!({"rs":null}),
@@ -312,6 +386,7 @@ fn swing_rig(translation: Option<Translation>) -> (crate::puppet::Mesh, [super::
             tip: [10.0, 0.0, 0.0],
             locked: [true, true, false],
             limits: None,
+            torque: None,
             rigid: false,
         }),
         gravity: None,
@@ -328,20 +403,21 @@ fn lifted(rest: &[crate::matrix::Mat4]) -> Vec<crate::matrix::Mat4> {
 }
 
 const FRAME: super::Frame<'static> =
-    super::Frame { dt: 1.0 / 60.0, owner: &crate::matrix::IDENTITY, scale: 1.0 };
+    super::Frame { dt: 1.0 / 60.0, owner: &crate::matrix::IDENTITY, scale: 1.0, samples: &[] };
 
 #[test]
 fn swinging_hierarchy() {
-    let (mesh, definitions) = swing_rig(None);
+    let (mut mesh, definitions) = swing_rig(None);
+    mesh.springs = definitions.to_vec();
     let mut spring = super::Simulation::new(mesh.bones.len(), &definitions);
     let mut rest = Vec::new();
     crate::puppet::sampled_world(&mesh, &[], &mut rest, None).unwrap();
     let mut world = rest.clone();
-    assert!(spring.step(&definitions, &mesh.bones, &mut world, &FRAME));
+    assert!(spring.step(&mesh, &mut world, &FRAME));
     assert_eq!(world, rest);
     let lifted = lifted(&rest);
     world.clone_from(&lifted);
-    assert!(spring.step(&definitions, &mesh.bones, &mut world, &FRAME));
+    assert!(spring.step(&mesh, &mut world, &FRAME));
     assert!(world[0][1] < 0.0);
     assert!(close(&world[0][12..15], &lifted[0][12..15]));
     let local = mat4_mul(&mat4_inverse(&lifted[0]).unwrap(), &lifted[1]);
@@ -363,16 +439,23 @@ fn swinging_hierarchy() {
 
 #[test]
 fn combined_bone_motion() {
-    let translation = Translation { stiffness: 8.0, friction: 2.0, inertia: 0.5, maximum: 0.0 };
-    let (mesh, definitions) = swing_rig(Some(translation));
+    let translation = Translation {
+        stiffness: 8.0,
+        friction: 2.0,
+        inertia: 0.5,
+        maximum: 0.0,
+        locked: [false; 3],
+    };
+    let (mut mesh, definitions) = swing_rig(Some(translation));
+    mesh.springs = definitions.to_vec();
     let mut spring = super::Simulation::new(mesh.bones.len(), &definitions);
     let mut rest = Vec::new();
     crate::puppet::sampled_world(&mesh, &[], &mut rest, None).unwrap();
     let mut world = rest.clone();
-    assert!(spring.step(&definitions, &mesh.bones, &mut world, &FRAME));
+    assert!(spring.step(&mesh, &mut world, &FRAME));
     let lifted = lifted(&rest);
     world.clone_from(&lifted);
-    assert!(spring.step(&definitions, &mesh.bones, &mut world, &FRAME));
+    assert!(spring.step(&mesh, &mut world, &FRAME));
     assert!(world[0][1] < 0.0);
     assert!((0.0..lifted[0][13]).contains(&world[0][13]), "{:?}", &world[0][12..15]);
     let local = mat4_mul(&mat4_inverse(&lifted[0]).unwrap(), &lifted[1]);
@@ -381,38 +464,40 @@ fn combined_bone_motion() {
 
 #[test]
 fn recorded_teleport_rests() {
-    let (mesh, definitions) = swing_rig(None);
+    let (mut mesh, definitions) = swing_rig(None);
+    mesh.springs = definitions.to_vec();
     let mut spring = super::Simulation::new(mesh.bones.len(), &definitions);
     let mut rest = Vec::new();
     crate::puppet::sampled_world(&mesh, &[], &mut rest, None).unwrap();
     let mut world = rest.clone();
-    assert!(spring.step(&definitions, &mesh.bones, &mut world, &FRAME));
+    assert!(spring.step(&mesh, &mut world, &FRAME));
     let lifted = lifted(&rest);
     spring.record(&definitions, 0, &lifted[0]);
     world.clone_from(&lifted);
-    assert!(spring.step(&definitions, &mesh.bones, &mut world, &FRAME));
+    assert!(spring.step(&mesh, &mut world, &FRAME));
     assert_eq!(world, lifted);
 }
 
 #[test]
 fn singular_bone_passes() {
-    let (mesh, definitions) = swing_rig(None);
+    let (mut mesh, definitions) = swing_rig(None);
+    mesh.springs = definitions.to_vec();
     let mut spring = super::Simulation::new(mesh.bones.len(), &definitions);
     let mut rest = Vec::new();
     crate::puppet::sampled_world(&mesh, &[], &mut rest, None).unwrap();
     let mut world = rest.clone();
-    assert!(spring.step(&definitions, &mesh.bones, &mut world, &FRAME));
+    assert!(spring.step(&mesh, &mut world, &FRAME));
     let mut hidden = rest.clone();
     hidden[0] = mat4_mul(&hidden[0], &model_matrix([0.0; 3], [1.0, 0.0, 1.0], [0.0; 3]));
     for _ in 0..2 {
         let mut world = hidden.clone();
-        assert!(spring.step(&definitions, &mesh.bones, &mut world, &FRAME));
+        assert!(spring.step(&mesh, &mut world, &FRAME));
         assert_eq!(world[0], hidden[0]);
     }
     let shown = lifted(&rest);
     for _ in 0..2 {
         let mut world = shown.clone();
-        assert!(spring.step(&definitions, &mesh.bones, &mut world, &FRAME));
+        assert!(spring.step(&mesh, &mut world, &FRAME));
         assert_eq!(world, shown);
     }
 }
@@ -475,20 +560,31 @@ fn gravity_rigid_metadata() {
 
 #[test]
 fn gravity_accelerates_offset() {
-    let parameters = Translation { stiffness: 0.0, friction: 0.0, inertia: 0.0, maximum: 0.0 };
+    let parameters = Translation {
+        stiffness: 0.0,
+        friction: 0.0,
+        inertia: 0.0,
+        maximum: 0.0,
+        locked: [false; 3],
+    };
     let mut state = State::default();
     let gravity = super::Gravity { direction: [0.0, -1.0, 0.0], mass: 2.0 };
     state.fall(gravity, 0.5);
     assert_eq!(state.velocity, [0.0, -1000.0, 0.0]);
-    let moved = state.step(parameters, 0.5, [0.0; 3], [0.0; 3], 1.0);
+    let moved = state.step(parameters, 0.5, &crate::matrix::IDENTITY, [0.0; 3], 1.0);
     assert_eq!(moved, [0.0, -500.0, 0.0]);
 }
 
 #[test]
-fn gravity_owner_scale() {
+fn gravity_ignores_scale() {
     let owner = model_matrix([0.0; 3], [2.0; 3], [0.0; 3]);
-    let (mesh, [mut definition]) =
-        swing_rig(Some(Translation { stiffness: 0.0, friction: 0.0, inertia: 0.5, maximum: 0.0 }));
+    let (mut mesh, [mut definition]) = swing_rig(Some(Translation {
+        stiffness: 0.0,
+        friction: 0.0,
+        inertia: 0.5,
+        maximum: 0.0,
+        locked: [false; 3],
+    }));
     let rotation = definition.rotation.as_mut().unwrap();
     rotation.stiffness = 0.0;
     rotation.friction = 0.0;
@@ -496,13 +592,158 @@ fn gravity_owner_scale() {
     rotation.rigid = true;
     definition.gravity = Some(super::Gravity { direction: [0.0, -1.0, 0.0], mass: 3.0 });
     let definitions = [definition];
-    let frame = super::Frame { dt: 1.0 / 60.0, owner: &owner, scale: 2.0 };
-    let mut spring = super::Simulation::new(mesh.bones.len(), &definitions);
+    mesh.springs = definitions.to_vec();
     let mut rest = Vec::new();
     crate::puppet::sampled_world(&mesh, &[], &mut rest, None).unwrap();
-    let mut world = rest.clone();
-    assert!(spring.step(&definitions, &mesh.bones, &mut world, &frame));
-    let mut world = rest.clone();
-    assert!(spring.step(&definitions, &mesh.bones, &mut world, &frame));
-    assert!(close(&[world[0][1], world[0][13]], &[-0.013_734_1, -0.416_666_7]), "{:?}", world[0]);
+    let swing = |scale: f32| {
+        let frame = super::Frame { dt: 1.0 / 60.0, owner: &owner, scale, samples: &[] };
+        let mut spring = super::Simulation::new(mesh.bones.len(), &definitions);
+        let mut world = rest.clone();
+        assert!(spring.step(&mesh, &mut world, &frame));
+        let mut world = rest.clone();
+        assert!(spring.step(&mesh, &mut world, &frame));
+        world[0]
+    };
+    let world = swing(2.0);
+    assert_eq!(world, swing(1.0));
+    assert!(close(&[world[1], world[13]], &[0.023_751_9, -0.416_666_7]), "{world:?}");
+}
+
+#[test]
+fn locked_axes_project() {
+    let turned = model_matrix([0.0; 3], [1.0; 3], [0.0, 0.0, std::f32::consts::FRAC_PI_2]);
+    for (locked, kept) in [
+        ([true, false, false], [0.0, 2.0, 3.0]),
+        ([false, true, true], [1.0, 0.0, 0.0]),
+        ([true, true, true], [0.0, 0.0, 0.0]),
+    ] {
+        let mut state = State { offset: [1.0, 2.0, 3.0], velocity: [1.0, 2.0, 3.0] };
+        state.lock(locked, &crate::matrix::IDENTITY);
+        assert_eq!(state.offset, kept, "{locked:?}");
+        assert_eq!(state.velocity, kept, "{locked:?}");
+    }
+    let mut state = State { offset: [1.0, 2.0, 3.0], velocity: [0.0; 3] };
+    state.lock([true, false, false], &turned);
+    assert!(close(&state.offset, &[1.0, 0.0, 3.0]), "{:?}", state.offset);
+}
+
+#[test]
+fn locked_spring_parse() {
+    let metadata = r#"{"se":true,"t":true,"ts":300,"tf":5,"ti":30,"tm":200,"tax":false,"tay":true,"taz":true}"#;
+    let super::Constraint::Spring { translation: Some(translation), .. } =
+        super::constraint(metadata)
+    else {
+        panic!("{metadata}");
+    };
+    assert_eq!(translation.locked, [true, false, false]);
+}
+
+#[derive(serde::Deserialize)]
+struct Vector {
+    name: String,
+    meta: serde_json::Value,
+    dt: f32,
+    child_bind_translation: [f32; 3],
+    rows: Vec<VectorRow>,
+}
+
+#[derive(serde::Deserialize)]
+struct VectorRow {
+    owner: [f32; 3],
+    euler: [f32; 3],
+    velocity: [f32; 4],
+}
+
+#[test]
+fn we_spring_vectors() {
+    const TOLERANCE: f32 = 2e-6;
+    let near = |left: &[f32], right: &[f32]| {
+        left.iter().zip(right).all(|(left, right)| (left - right).abs() < TOLERANCE)
+    };
+    let vectors: Vec<Vector> =
+        serde_json::from_str(include_str!("../../fixtures/rotation-spring.json")).unwrap();
+    for vector in vectors {
+        let super::Constraint::Spring { translation, rotation, gravity } =
+            super::constraint(&vector.meta.to_string())
+        else {
+            panic!("{}", vector.name);
+        };
+        let definition = super::Definition { bone: 1, translation, rotation, gravity };
+        let start = model_matrix(vector.child_bind_translation, [1.0; 3], [0.0; 3]);
+        let mut particle = super::Particle::default();
+        for (step, row) in vector.rows.iter().enumerate() {
+            let owner = model_matrix(row.owner, [1.0; 3], [0.0; 3]);
+            let frame = super::Frame { dt: vector.dt, owner: &owner, scale: 1.0, samples: &[] };
+            assert!(particle.settle(&definition, &start, &frame).is_some());
+            let swing = &particle.swing;
+            assert!(
+                near(&swing.euler, &row.euler) && near(&swing.velocity, &row.velocity),
+                "{} step {step}: {:?} {:?}",
+                vector.name,
+                swing.euler,
+                swing.velocity
+            );
+        }
+    }
+}
+
+#[test]
+fn impulse_targets_bone() {
+    let definitions = [1, 3].map(|bone| super::Definition {
+        bone,
+        translation: None,
+        rotation: None,
+        gravity: None,
+    });
+    let mut simulation = super::Simulation::new(4, &definitions);
+    let push = super::Impulse { linear: [1.0, 2.0, 3.0], angular: [0.0, 0.0, 90.0] };
+    simulation.impulse(&definitions, Some(3), push);
+    assert_eq!(simulation.particles[0].state.velocity, [0.0; 3]);
+    assert_eq!(simulation.particles[1].state.velocity, [1.0, 2.0, 3.0]);
+    let half = std::f32::consts::FRAC_1_SQRT_2;
+    assert!(close(&simulation.particles[1].swing.velocity, &[half, 0.0, 0.0, half]));
+    simulation.impulse(&definitions, None, push);
+    assert_eq!(simulation.particles[0].state.velocity, [1.0, 2.0, 3.0]);
+    assert_eq!(simulation.particles[1].state.velocity, [2.0, 4.0, 6.0]);
+    assert!(close(&simulation.particles[1].swing.velocity, &[0.0, 0.0, 0.0, 1.0]));
+}
+
+#[test]
+fn reset_keeps_basis() {
+    let definitions =
+        [super::Definition { bone: 2, translation: None, rotation: None, gravity: None }];
+    let mut simulation = super::Simulation::new(3, &definitions);
+    simulation.record(&definitions, 2, &crate::matrix::IDENTITY);
+    simulation.impulse(
+        &definitions,
+        None,
+        super::Impulse { linear: [1.0; 3], angular: [10.0, 20.0, 30.0] },
+    );
+    simulation.particles[0].state.offset = [4.0; 3];
+    simulation.particles[0].swing.euler = [0.5; 3];
+    simulation.reset(&definitions, Some(1));
+    assert_eq!(simulation.particles[0].state.velocity, [1.0; 3]);
+    simulation.reset(&definitions, Some(2));
+    let particle = &simulation.particles[0];
+    assert_eq!(particle.state.velocity, [0.0; 3]);
+    assert_eq!(particle.state.offset, [0.0; 3]);
+    assert_eq!(particle.swing.velocity, super::rotation::IDENTITY);
+    assert_eq!(particle.swing.euler, [0.0; 3]);
+    assert_eq!(particle.basis, Some(crate::matrix::IDENTITY));
+}
+
+#[test]
+fn torque_defaults_closed() {
+    let super::Constraint::Spring { rotation: Some(rotation), .. } =
+        swing_metadata(&serde_json::json!({"lt":true}))
+    else {
+        panic!("lt without ltmax rejected");
+    };
+    assert_eq!(rotation.torque, Some(0.0));
+    let mut swing = super::rotation::Swing {
+        velocity: [0.966, 0.0, 0.0, 0.259],
+        ..super::rotation::Swing::default()
+    };
+    swing.step(&rotation, 1.0 / 60.0, [0.0; 3], None);
+    assert_eq!(swing.euler, [0.0; 3]);
 }
